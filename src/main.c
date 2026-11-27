@@ -43,7 +43,6 @@ struct config {
     int clicks_menu;
     int clicks_reboot;
     int settle_ms;
-    int hold_ms;
     int pause_pilot;
     int rgb565;
     int window_percent;
@@ -53,7 +52,7 @@ struct config {
 
 static struct config g_cfg = {
     .clicks_menu = 4, .clicks_reboot = 6, .settle_ms = 900,
-    .hold_ms = 1200, .pause_pilot = 1, .rgb565 = 1, .window_percent = 50,
+    .pause_pilot = 1, .rgb565 = 1, .window_percent = 50,
     .gesture_key = 373,   /* center button opens the menu */
     .menu_key = 431,      /* inside the menu: 1 tap = OK, 2 taps = close */
 };
@@ -148,7 +147,6 @@ static void load_config(void) {
         else if (!strcmp(line, "clicks_reboot") && value >= 3) g_cfg.clicks_reboot = value;
         else if ((!strcmp(line, "settle_ms") || !strcmp(line, "tap_gap_ms") || !strcmp(line, "tap_window_ms")) && value >= 300)
             g_cfg.settle_ms = value;
-        else if (!strcmp(line, "hold_ms") && value >= 300) g_cfg.hold_ms = value;
         else if (!strcmp(line, "pause_pilot")) g_cfg.pause_pilot = value ? 1 : 0;
         else if (!strcmp(line, "rgb565")) g_cfg.rgb565 = value ? 1 : 0;
         else if (!strcmp(line, "window_percent") && value >= 30 && value <= 100) g_cfg.window_percent = value;
@@ -274,7 +272,6 @@ static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, 
     draw_screen(d, apps, count, cursor);
     osd_present(d);
 
-    int64_t mode_down_at = 0;   /* center button: quick OK, hold = close */
     int64_t alt_down_at = 0;    /* second button: 1 tap = OK, 2 taps = close */
     int alt_taps = 0;
     int64_t alt_deadline = 0;
@@ -289,27 +286,18 @@ static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, 
             struct input_event ev;
             while (read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
                 if (ev.type != EV_KEY) continue;
-                if (ev.code == KEY_CODE_MODE) {
-                    if (ev.value == 1) {
-                        mode_down_at = now_ms();
-                    } else if (ev.value == 0) {
-                        if (mode_down_at == 0) continue;   /* release of a press we never saw */
-                        int64_t held = now_ms() - mode_down_at;
-                        mode_down_at = 0;
-                        if (held >= g_cfg.hold_ms) return MENU_CLOSED;
-                        if (count > 0) {
-                            *selected = cursor;
-                            return MENU_RUN;
-                        }
+                if (ev.code == KEY_CODE_MODE && ev.value == 1) {
+                    /* center button opens the menu, so inside it just runs */
+                    if (count > 0) {
+                        *selected = cursor;
+                        return MENU_RUN;
                     }
                 } else if (ev.code == g_cfg.menu_key) {
                     if (ev.value == 1) {
                         alt_down_at = now_ms();
                     } else if (ev.value == 0) {
                         if (alt_down_at == 0) continue;   /* release of a press we never saw */
-                        int64_t held = now_ms() - alt_down_at;
                         alt_down_at = 0;
-                        if (held >= g_cfg.hold_ms) return MENU_CLOSED;
                         alt_taps++;
                         alt_deadline = now_ms() + 380;
                     }
@@ -324,9 +312,6 @@ static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, 
         }
 
         now = now_ms();
-        if (mode_down_at > 0 && now - mode_down_at >= g_cfg.hold_ms) return MENU_CLOSED;
-        if (alt_down_at > 0 && now - alt_down_at >= g_cfg.hold_ms) return MENU_CLOSED;
-
         if (alt_taps > 0 && now >= alt_deadline) {
             int taps = alt_taps;
             alt_taps = 0;
