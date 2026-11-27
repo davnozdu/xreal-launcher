@@ -1,0 +1,46 @@
+name: release-scripts
+
+# Separate release for the device-side scripts only (no ARM64 binaries): the
+# installer tree, net/player helpers, init scripts and configs. Useful when you
+# already have a binary, or when you want to read/diff the scripts on their own.
+#
+# Tag: scripts-v1.0  ->  xreal-device-scripts-scripts-v1.0.tar.gz (+ .zip)
+
+on:
+  push:
+    tags: ['scripts-*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pack the device tree
+        run: |
+          set -euo pipefail
+          ver=${GITHUB_REF_NAME:-manual}
+          mkdir -p dist
+          # one top-level directory so the archive unpacks cleanly
+          rm -rf dist/pkg && mkdir -p dist/pkg/xreal-device-scripts
+          cp -R device/. dist/pkg/xreal-device-scripts/
+          chmod +x dist/pkg/xreal-device-scripts/*.sh dist/pkg/xreal-device-scripts/opt/*.sh \
+                   dist/pkg/xreal-device-scripts/opt/init.d/* dist/pkg/xreal-device-scripts/opt/lib/*.sh
+          ( cd dist/pkg && tar czf ../xreal-device-scripts-$ver.tar.gz xreal-device-scripts )
+          ( cd dist/pkg && zip -qr ../xreal-device-scripts-$ver.zip xreal-device-scripts )
+          ( cd dist && sha256sum xreal-device-scripts-$ver.tar.gz xreal-device-scripts-$ver.zip > SHA256SUMS.txt )
+          ls -l dist
+          cat dist/SHA256SUMS.txt
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/xreal-device-scripts-*.tar.gz
+            dist/xreal-device-scripts-*.zip
+            dist/SHA256SUMS.txt
+          body_path: .github/release-body-scripts.md
