@@ -53,7 +53,7 @@ struct config {
 static struct config g_cfg = {
     .clicks_menu = 4, .clicks_reboot = 6, .settle_ms = 900,
     .hold_ms = 1200, .pause_pilot = 1, .rgb565 = 1, .window_percent = 50,
-    .gesture_key = 431,   /* second button (not +/- ), 373 = center */
+    .gesture_key = 373,   /* center button; 431 = the second (ALT) button */
 };
 
 static volatile sig_atomic_t g_stop = 0;
