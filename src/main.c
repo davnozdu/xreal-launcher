@@ -46,11 +46,12 @@ struct config {
     int hold_ms;
     int pause_pilot;
     int rgb565;
+    int window_percent;
 };
 
 static struct config g_cfg = {
     .clicks_menu = 4, .clicks_reboot = 6, .tap_gap_ms = 450,
-    .hold_ms = 1200, .pause_pilot = 1, .rgb565 = 1,
+    .hold_ms = 1200, .pause_pilot = 1, .rgb565 = 1, .window_percent = 50,
 };
 
 static volatile sig_atomic_t g_stop = 0;
@@ -145,6 +146,7 @@ static void load_config(void) {
         else if (!strcmp(line, "hold_ms") && value >= 300) g_cfg.hold_ms = value;
         else if (!strcmp(line, "pause_pilot")) g_cfg.pause_pilot = value ? 1 : 0;
         else if (!strcmp(line, "rgb565")) g_cfg.rgb565 = value ? 1 : 0;
+        else if (!strcmp(line, "window_percent") && value >= 30 && value <= 100) g_cfg.window_percent = value;
     }
     fclose(f);
 }
@@ -165,43 +167,55 @@ static int run_scan(void) {
 
 static void draw_screen(struct osd *d, const struct app_entry *apps, int count, int cursor) {
     int w = d->width, h = d->height;
-    osd_fill(d, 0, 0, w, h, 12);
-    osd_fill(d, 0, 0, w, 104, 30);
-    osd_text(d, 48, 32, "XREAL LAUNCHER", 4, 40);
+    /* The OSD layer has no alpha: everything outside the window is black, so the
+     * menu is a centred window instead of a full-screen layout. */
+    osd_fill(d, 0, 0, w, h, 4);
+
+    int pw = w * g_cfg.window_percent / 100;
+    int ph = h * g_cfg.window_percent / 100;
+    int px = (w - pw) / 2, py = (h - ph) / 2;
+
+    osd_fill(d, px - 6, py - 6, pw + 12, ph + 12, 70);   /* border */
+    osd_fill(d, px, py, pw, ph, 18);                      /* body */
+
+    int title_h = ph / 10;
+    int footer_h = ph / 12;
+    osd_fill(d, px, py, pw, title_h, 34);
+    osd_text(d, px + pw / 24, py + (title_h - 24) / 2, "XREAL LAUNCHER", 3, 24);
 
     char counter[32];
-    snprintf(counter, sizeof(counter), "%d app", count);
-    osd_text(d, w - 48 - (int)strlen(counter) * 18, 40, counter, 2, 32);
+    snprintf(counter, sizeof(counter), "%d", count);
+    osd_text(d, px + pw - pw / 24 - (int)strlen(counter) * 18, py + (title_h - 16) / 2, counter, 2, 8);
+
+    int rows_top = py + title_h + 8;
+    int rows_h = ph - title_h - footer_h - 16;
+    int row_h = 58;
+    if (row_h > rows_h / 3) row_h = rows_h / 3;
+    if (row_h < 24) row_h = 24;
+    int max_rows = rows_h / row_h;
+    if (max_rows < 1) max_rows = 1;
 
     if (count == 0) {
-        osd_text(d, 64, 200, "NO APPS", 4, 32);
-        osd_text(d, 64, 280, "put a binary into /usrdata/opt/apps", 2, 64);
-        osd_text(d, 64, 320, "or app.conf into /usrdata/opt/packages/<id>/", 2, 64);
+        osd_text(d, px + pw / 16, rows_top + 8, "NO APPS", 3, 16);
+        osd_text(d, px + pw / 16, rows_top + 60, "/usrdata/opt/apps", 2, 32);
     } else {
-        const int row_h = 96;
-        int max_rows = (h - 104 - 120) / row_h;
-        if (max_rows < 1) max_rows = 1;
         int first = 0;
         if (cursor >= max_rows) first = cursor - max_rows + 1;
         for (int i = 0; i < max_rows && first + i < count; i++) {
             int index = first + i;
-            int y = 130 + i * row_h;
-            if (index == cursor) osd_fill(d, 32, y - 8, w - 64, row_h - 8, 66);
-            osd_text(d, 64, y + 8, apps[index].name, 3, 56);
+            int y = rows_top + i * row_h;
+            if (index == cursor) osd_fill(d, px + 12, y, pw - 24, row_h - 4, 64);
+            osd_text(d, px + pw / 16, y + (row_h - 16) / 2, apps[index].name, 2, 34);
             if (apps[index].kind[0]) {
-                osd_text(d, 64 + (int)strlen(apps[index].name) * 26 + 32, y + 20, apps[index].kind, 2, 24);
-            }
-            if (apps[index].exec[0]) {
-                const char *path = apps[index].exec;
-                int len = (int)strlen(path);
-                if (len > 40) path += len - 40;
-                osd_text(d, w - 48 - (int)strlen(path) * 18, y + 24, path, 2, 40);
+                osd_text(d, px + pw - pw / 16 - (int)strlen(apps[index].kind) * 18,
+                         y + (row_h - 16) / 2, apps[index].kind, 2, 16);
             }
         }
     }
 
-    osd_fill(d, 0, h - 96, w, 96, 30);
-    osd_text(d, 48, h - 64, "+/- select    OK run    hold OK / ALT close", 2, 60);
+    osd_fill(d, px, py + ph - footer_h, pw, footer_h, 34);
+    osd_text(d, px + pw / 24, py + ph - footer_h + (footer_h - 16) / 2,
+             "+/- select   OK run   hold=close", 2, 40);
 }
 
 /* -------------------------------------------------------------- launching */
