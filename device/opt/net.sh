@@ -143,6 +143,27 @@ if [ "$1" = "--status" ]; then
     exit 0
 fi
 
+reconcile() {
+    if have_tether || try_tether; then
+        ensure_route "$(tether_router)" "$UDBUDGET_DEV"
+    elif [ -d "/sys/class/net/$PCDEV" ]; then
+        ensure_route "$(pc_gateway)" "$PCDEV"
+        ensure_dns
+    fi
+    have_default && icmp_ms "$PROBE" >/dev/null
+}
+
+# One pass and out: this is what mdev calls when the cable goes in or out, so the
+# glasses react to the event instead of polling for it.
+if [ "$1" = "--once" ]; then
+    if reconcile; then
+        log "internet OK via $(default_gw) dev $(default_dev)"
+        exit 0
+    fi
+    log "internet lost"
+    exit 1
+fi
+
 if [ -f "$PIDFILE" ]; then
     other=$(cat "$PIDFILE" 2>/dev/null)
     if [ -n "$other" ] && [ "$other" != "$$" ] && kill -0 "$other" 2>/dev/null; then
@@ -152,22 +173,16 @@ if [ -f "$PIDFILE" ]; then
 fi
 echo $$ > "$PIDFILE"
 
+
 log "start (pid=$$)"
 online=0
 while true; do
-    if have_tether || try_tether; then
-        ensure_route "$(tether_router)" "$UDBUDGET_DEV"
-    elif [ -d "/sys/class/net/$PCDEV" ]; then
-        ensure_route "$(pc_gateway)" "$PCDEV"
-        ensure_dns
-    fi
-
-    if have_default && icmp_ms "$PROBE" >/dev/null; then
+    if reconcile; then
         [ "$online" = 1 ] || { log "internet OK via $(default_gw) dev $(default_dev)"; online=1; }
-        sleep 60
+        sleep 300
     else
         [ "$online" = 1 ] && log "internet lost"
         online=0
-        sleep 15
+        sleep 30
     fi
 done

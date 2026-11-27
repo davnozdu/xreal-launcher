@@ -93,6 +93,17 @@ gh run download <run-id> -R davnozdu/xreal-launcher -n xreal-launcher-arm64 -D d
 
 ## Установка на очки
 
+```sh
+./device/push.sh --launcher dist/xreal_launcher                       # очки в маке
+./device/push.sh -h root@172.16.1.246 -p 2222 --launcher ...          # очки в телефоне
+```
+
+`device/push.sh` кладёт дерево `device/` на очки и запускает `device/install.sh`: файлы,
+права, конфиг (только если его ещё нет), правило mdev для сети, пересборка списка приложений,
+перезапуск сервисов. Повторный запуск безопасен, подробности — `device/README.md`.
+
+Вручную, если нужен только бинарник:
+
 ```
 scp dist/xreal_launcher root@169.254.1.1:/usrdata/opt/bin/xreal_launcher.new
 ssh root@169.254.1.1 'mv -f /usrdata/opt/bin/xreal_launcher.new /usrdata/opt/bin/xreal_launcher; \

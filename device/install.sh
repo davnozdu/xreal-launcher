@@ -1,0 +1,90 @@
+#!/bin/sh
+# install.sh - deploy the launcher and its helper scripts onto the glasses.
+#
+# Runs ON the device. Normally started by device/push.sh, but it can also be run
+# by hand:  sh /tmp/xl-deploy/install.sh --launcher /tmp/xreal_launcher
+#
+# Everything is idempotent: re-running it only refreshes the files, keeps the
+# existing /usrdata/xreal_launcher.conf and restarts the services.
+#
+#   --launcher PATH   install the binary built by CI (optional: scripts only)
+#   --no-restart      do not touch the running services
+
+B=/usrdata/opt
+HERE=$(cd "$(dirname "$0")" && pwd)
+LAUNCHER=""
+RESTART=1
+say() { echo "install: $*"; }
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --launcher) LAUNCHER=$2; shift 2 ;;
+        --no-restart) RESTART=0; shift ;;
+        *) shift ;;
+    esac
+done
+
+[ -d "$HERE/opt" ] || { echo "install: $HERE/opt not found"; exit 1; }
+
+mkdir -p "$B/bin" "$B/lib" "$B/init.d" "$B/packages" "$B/apps" "$B/var/log"
+
+for f in net.sh udhcpc.script net-event.sh; do
+    cp -f "$HERE/opt/$f" "$B/$f" && chmod +x "$B/$f" || exit 1
+done
+cp -f "$HERE/opt/lib/scan_apps.sh" "$B/lib/scan_apps.sh" && chmod +x "$B/lib/scan_apps.sh"
+cp -f "$HERE/opt/init.d/S45-net" "$B/init.d/S45-net" && chmod +x "$B/init.d/S45-net"
+cp -f "$HERE/opt/init.d/S50-launcher" "$B/init.d/S50-launcher" && chmod +x "$B/init.d/S50-launcher"
+
+mkdir -p "$B/packages/netstatus"
+cp -f "$HERE/opt/packages/netstatus/app.conf" "$B/packages/netstatus/app.conf"
+
+# config only on first install: never overwrite what the user tuned
+if [ ! -f /usrdata/xreal_launcher.conf ]; then
+    cp -f "$HERE/etc/xreal_launcher.conf" /usrdata/xreal_launcher.conf && say "config installed"
+fi
+
+# keytrigger.sh counted the same clicks, so it must stay disabled
+if [ -f "$B/init.d/S50-keytrigger" ]; then
+    mv -f "$B/init.d/S50-keytrigger" "$B/init.d/S50-keytrigger.off" && say "keytrigger.sh disabled"
+fi
+
+# the binary is built in CI; rename it into place because the old inode may be busy
+if [ -n "$LAUNCHER" ]; then
+    cp -f "$LAUNCHER" "$B/bin/xreal_launcher.new" && chmod +x "$B/bin/xreal_launcher.new" || exit 1
+    mv -f "$B/bin/xreal_launcher.new" "$B/bin/xreal_launcher" && say "launcher binary installed"
+fi
+
+# mdev hook: react to the cable going in instead of polling for it
+while read -r line; do
+    case "$line" in ""|\#*) continue ;; esac
+    hook=$(echo "$line" | awk '{print $NF}')
+    if grep -qF "$hook" /etc/mdev.conf 2>/dev/null; then
+        say "mdev rule for $hook already present"
+    else
+        echo "$line" >> /etc/mdev.conf && say "mdev rule for $hook added"
+    fi
+done < "$HERE/etc/mdev.conf.append"
+
+"$B/lib/scan_apps.sh" >/dev/null 2>&1 && say "app list rebuilt"
+
+if [ "$RESTART" = 1 ]; then
+    for d in /proc/[0-9]*; do
+        p=${d#/proc/}
+        c=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null)
+        case "$c" in
+            *"$B/net.sh"*|*"$B/bin/xreal_launcher"*) kill "$p" 2>/dev/null ;;
+        esac
+    done
+    sleep 1
+    rm -f /tmp/net.pid
+    "$B/bin/optctl" start S45-net >/dev/null 2>&1
+    "$B/bin/optctl" start S50-launcher >/dev/null 2>&1
+    say "services restarted"
+fi
+
+if [ ! -x "$B/bin/xreal_launcher" ]; then
+    say "NOTE: no launcher binary yet (build it in CI, then --launcher ./dist/xreal_launcher)"
+fi
+
+say "done"
+"$B/net.sh" --status
