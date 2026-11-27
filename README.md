@@ -94,23 +94,34 @@ gh run download <run-id> -R davnozdu/xreal-launcher -n xreal-launcher-arm64 -D d
 ## Установка на очки
 
 ```
-scp dist/xreal_launcher root@169.254.1.1:/usrdata/opt/bin/xreal_launcher
-ssh root@169.254.1.1 'chmod +x /usrdata/opt/bin/xreal_launcher; \
-  ln -sf /usrdata/opt/bin/xreal_launcher /usrdata/opt/bin/menu; \
-  /usrdata/opt/bin/optctl start S50-keytrigger'
+scp dist/xreal_launcher root@169.254.1.1:/usrdata/opt/bin/xreal_launcher.new
+ssh root@169.254.1.1 'mv -f /usrdata/opt/bin/xreal_launcher.new /usrdata/opt/bin/xreal_launcher; \
+  chmod +x /usrdata/opt/bin/xreal_launcher; /usrdata/opt/bin/optctl start S50-launcher'
 ```
 
-`/usrdata/opt/bin/menu` — точка входа, которую вызывает жест (см. `trigger.action` в
-репозитории `xreal-one-pro-russian`, `firmware/BOOT-HOOKS.md`). Пока лаунчер запускается
-через шелл-демон `keytrigger.sh`, они не должны работать одновременно: либо шелл-демон
-(простой вариант), либо этот бинарник (полный вариант с меню) — оба считают одни и те же
-4 нажатия.
+Копировать поверх работающего бинарника нельзя (`Text file busy`): сначала `*.new`, потом
+`mv -f` — rename подменяет имя, старый процесс доигрывает старый inode.
+
+`/usrdata/opt/init.d/S50-launcher` — сервис, который поднимается загрузочным хуком. Шелл-демон
+`keytrigger.sh` должен быть выключен (`init.d/S50-keytrigger.off`): оба считают одни и те же
+нажатия.
+
+## Диагностика кнопок
+
+`xreal_launcher --dump 240` пишет в `launcher.log` каждый `EV_KEY`, который приходит с
+`/dev/input/event0`: `dump: key 431 down` / `up, held=130 ms`. Так проверяются коды и тайминги
+без догадок. Коды, измеренные на этом устройстве: 373 — центральная, 431 — ALT, 103 — «+»,
+108 — «−».
 
 ## Статус
 
-- Собрано и проверено на устройстве: каталог, `scan_apps.sh`, `menu.list`/`menu.json`,
-  шелл-жесты 4/6 нажатий, коды кнопок (373 центр, 103 «+», 108 «-», 431 ALT), отсутствие
-  `EVIOCGRAB` у Pilot, поведение OSD в плеере (1920×1080 нативно).
-- Не проверено на железе: сам бинарник лаунчера (сборка CI + первый запуск), совместная
-  работа с Pilot при включённом `pause_pilot`, поведение OSD-слоя при живом Pilot без
-  `SIGSTOP` (плеер всегда пилота останавливает — здесь по умолчанию так же).
+- Проверено на железе: меню по 4 нажатиям центральной, окно 50% по центру, навигация «+»/«−»,
+  OK/закрытие на ALT, `scan_apps.sh` и `menu.list`/`menu.json`, запуск приложения из меню
+  (плеер стартует и падает на аудиопотоке — известная проблема самого плеера), `SIGSTOP`
+  и `SIGCONT` для Pilot, отсутствие `EVIOCGRAB` у Pilot.
+- Не проверено: перезагрузка по 6 нажатиям (код есть, жест не тестировали), работа меню при
+  живом плеере (плеер держит `EVIOCGRAB` на event0 и те же слои).
+- Грабли, на которые уже наступили: ре-отправка одного и того же OSD-буфера оставляет экран
+  замороженным (нужна ротация `current` при каждой отправке); фиксированная пауза 450 мс между
+  нажатиями дробит серию (нужен `settle_ms`); привязка ALT в меню к `gesture_key` ломает меню
+  при переносе жеста на другую кнопку (нужен отдельный `menu_key`).
