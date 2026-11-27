@@ -1,0 +1,34 @@
+name: build-arm64
+
+on:
+  push:
+    branches: ['main']
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Clang, LLD and ARM64 headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld libc6-dev-arm64-cross linux-libc-dev-arm64-cross
+          clang --version | head -1
+          ld.lld --version
+
+      - name: Build xreal_launcher (ARM64)
+        run: |
+          python3 build.py --clang clang --output dist/xreal_launcher
+          file dist/xreal_launcher
+          readelf -d dist/xreal_launcher | grep -E "NEEDED|RPATH|RUNPATH"
+          sha256sum dist/xreal_launcher > dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xreal-launcher-arm64
+          path: |
+            dist/xreal_launcher
+            dist/SHA256SUMS.txt

@@ -1,0 +1,404 @@
+/* xreal_launcher - gesture-driven app launcher for the XREAL One Pro.
+ *
+ * Runs as a daemon (started from the boot hook). It watches the temple button
+ * through EVIOCGKEY, so it works even while another process (the player) holds
+ * EVIOCGRAB on /dev/input/event0:
+ *
+ *   4 clicks on the center button      -> open the app menu
+ *   6+ clicks                          -> sync + reboot the glasses
+ *
+ * Inside the menu the device is grabbed exclusively, so Pilot and other apps do
+ * not see the navigation presses: "+"/"-" move the cursor, the center button
+ * runs the entry, holding it (or the ALT button) closes the menu.
+ *
+ * The app list is produced by /usrdata/opt/lib/scan_apps.sh into
+ * /usrdata/opt/var/menu.list and re-read every time the menu opens. */
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/input.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "keys.h"
+#include "menu.h"
+#include "osd.h"
+
+#define CONF_PATH "/usrdata/xreal_launcher.conf"
+#define MENU_LIST "/usrdata/opt/var/menu.list"
+#define SCAN_SCRIPT "/usrdata/opt/lib/scan_apps.sh"
+#define LOG_PATH "/usrdata/opt/var/log/launcher.log"
+
+struct config {
+    int clicks_menu;
+    int clicks_reboot;
+    int tap_gap_ms;
+    int hold_ms;
+    int pause_pilot;
+    int rgb565;
+};
+
+static struct config g_cfg = {
+    .clicks_menu = 4, .clicks_reboot = 6, .tap_gap_ms = 450,
+    .hold_ms = 1200, .pause_pilot = 1, .rgb565 = 1,
+};
+
+static volatile sig_atomic_t g_stop = 0;
+static pid_t g_pilot_pid = -1;
+
+static int64_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void log_msg(const char *fmt, ...) {
+    int fd = open(LOG_PATH, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return;
+    char line[400];
+    int len = snprintf(line, sizeof(line), "%lld launcher: ", (long long)(now_ms() / 1000));
+    if (len <= 0) { close(fd); return; }
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line + len, sizeof(line) - (size_t)len - 2, fmt, ap);
+    va_end(ap);
+    if (n > 0) len += n;
+    if (len < (int)sizeof(line) - 2) {
+        line[len++] = '\n';
+        line[len] = '\0';
+        ssize_t wr = write(fd, line, (size_t)len);
+        (void)wr;
+    }
+    close(fd);
+}
+
+static void on_signal(int sig) {
+    (void)sig;
+    g_stop = 1;
+}
+
+static pid_t find_pilot(void) {
+    DIR *dir = opendir("/proc");
+    if (!dir) return -1;
+    pid_t found = -1;
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+        if (de->d_name[0] < '1' || de->d_name[0] > '9') continue;
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/%.20s/comm", de->d_name);
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) continue;
+        char comm[32];
+        ssize_t n = read(fd, comm, sizeof(comm) - 1);
+        close(fd);
+        if (n <= 0) continue;
+        comm[n] = '\0';
+        if (!strcmp(comm, "pilot\n") || !strcmp(comm, "pilot")) {
+            found = (pid_t)strtol(de->d_name, NULL, 10);
+            break;
+        }
+    }
+    closedir(dir);
+    return found;
+}
+
+static void resume_pilot(void) {
+    if (g_pilot_pid > 0) {
+        kill(g_pilot_pid, SIGCONT);
+        log_msg("resumed pilot %d", (int)g_pilot_pid);
+        g_pilot_pid = -1;
+    }
+}
+
+static void pause_pilot(void) {
+    if (!g_cfg.pause_pilot) return;
+    pid_t pid = find_pilot();
+    if (pid > 0 && kill(pid, SIGSTOP) == 0) {
+        g_pilot_pid = pid;
+        log_msg("paused pilot %d", (int)pid);
+    }
+}
+
+static void load_config(void) {
+    FILE *f = fopen(CONF_PATH, "r");
+    if (!f) return;
+    char line[200];
+    while (fgets(line, sizeof(line), f)) {
+        if (line[0] == '#') continue;
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        int value = (int)strtol(eq + 1, NULL, 10);
+        if (!strcmp(line, "clicks_menu") && value >= 2) g_cfg.clicks_menu = value;
+        else if (!strcmp(line, "clicks_reboot") && value >= 3) g_cfg.clicks_reboot = value;
+        else if (!strcmp(line, "tap_gap_ms") && value >= 100) g_cfg.tap_gap_ms = value;
+        else if (!strcmp(line, "hold_ms") && value >= 300) g_cfg.hold_ms = value;
+        else if (!strcmp(line, "pause_pilot")) g_cfg.pause_pilot = value ? 1 : 0;
+        else if (!strcmp(line, "rgb565")) g_cfg.rgb565 = value ? 1 : 0;
+    }
+    fclose(f);
+}
+
+static int run_scan(void) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        execl("/bin/sh", "sh", SCAN_SCRIPT, (char *)NULL);
+        _exit(127);
+    }
+    if (pid < 0) return -1;
+    int status = 0;
+    waitpid(pid, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+/* ---------------------------------------------------------------- drawing */
+
+static void draw_screen(struct osd *d, const struct app_entry *apps, int count, int cursor) {
+    int w = d->width, h = d->height;
+    osd_fill(d, 0, 0, w, h, 12);
+    osd_fill(d, 0, 0, w, 104, 30);
+    osd_text(d, 48, 32, "XREAL LAUNCHER", 4, 40);
+
+    char counter[32];
+    snprintf(counter, sizeof(counter), "%d app", count);
+    osd_text(d, w - 48 - (int)strlen(counter) * 18, 40, counter, 2, 32);
+
+    if (count == 0) {
+        osd_text(d, 64, 200, "NO APPS", 4, 32);
+        osd_text(d, 64, 280, "put a binary into /usrdata/opt/apps", 2, 64);
+        osd_text(d, 64, 320, "or app.conf into /usrdata/opt/packages/<id>/", 2, 64);
+    } else {
+        const int row_h = 96;
+        int max_rows = (h - 104 - 120) / row_h;
+        if (max_rows < 1) max_rows = 1;
+        int first = 0;
+        if (cursor >= max_rows) first = cursor - max_rows + 1;
+        for (int i = 0; i < max_rows && first + i < count; i++) {
+            int index = first + i;
+            int y = 130 + i * row_h;
+            if (index == cursor) osd_fill(d, 32, y - 8, w - 64, row_h - 8, 66);
+            osd_text(d, 64, y + 8, apps[index].name, 3, 56);
+            if (apps[index].kind[0]) {
+                osd_text(d, 64 + (int)strlen(apps[index].name) * 26 + 32, y + 20, apps[index].kind, 2, 24);
+            }
+            if (apps[index].exec[0]) {
+                const char *path = apps[index].exec;
+                int len = (int)strlen(path);
+                if (len > 40) path += len - 40;
+                osd_text(d, w - 48 - (int)strlen(path) * 18, y + 24, path, 2, 40);
+            }
+        }
+    }
+
+    osd_fill(d, 0, h - 96, w, 96, 30);
+    osd_text(d, 48, h - 64, "+/- select    OK run    hold OK / ALT close", 2, 60);
+}
+
+/* -------------------------------------------------------------- launching */
+
+static int launch_app(const struct app_entry *a) {
+    char args[sizeof(a->args)];
+    snprintf(args, sizeof(args), "%s", a->args);
+
+    char *argv[16];
+    int argc = 0;
+    argv[argc++] = (char *)a->exec;
+    if (args[0]) {
+        char *save = NULL;
+        for (char *tok = strtok_r(args, " ", &save); tok && argc < 15; tok = strtok_r(NULL, " ", &save)) {
+            argv[argc++] = tok;
+        }
+    }
+    argv[argc] = NULL;
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (a->env[0]) {
+            char env[sizeof(a->env)];
+            snprintf(env, sizeof(env), "%s", a->env);
+            char *eq = strchr(env, '=');
+            if (eq) {
+                *eq = '\0';
+                setenv(env, eq + 1, 1);
+            }
+        }
+        execv(a->exec, argv);
+        _exit(127);
+    }
+    if (pid < 0) return -1;
+    log_msg("started %s", a->exec);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    log_msg("app finished status=%d", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ menu */
+
+enum menu_result { MENU_CLOSED = 0, MENU_RUN = 1 };
+
+static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, int *selected) {
+    int cursor = *selected;
+    if (cursor >= count) cursor = 0;
+    draw_screen(d, apps, count, cursor);
+    osd_present(d);
+
+    int64_t mode_down_at = 0;
+    int dirty = 0;
+
+    while (!g_stop) {
+        struct pollfd p = {.fd = kfd, .events = POLLIN};
+        int ready = poll(&p, 1, 80);
+        int64_t now = now_ms();
+
+        if (ready > 0) {
+            struct input_event ev;
+            while (read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+                if (ev.type != EV_KEY) continue;
+                if (ev.code == KEY_CODE_MODE) {
+                    if (ev.value == 1) {
+                        mode_down_at = now_ms();
+                    } else if (ev.value == 0) {
+                        int64_t held = now_ms() - mode_down_at;
+                        mode_down_at = 0;
+                        if (held >= g_cfg.hold_ms) return MENU_CLOSED;
+                        if (count > 0) {
+                            *selected = cursor;
+                            return MENU_RUN;
+                        }
+                    }
+                } else if (ev.code == KEY_CODE_UP && ev.value == 1) {
+                    if (count > 0) cursor = (cursor + count - 1) % count;
+                    dirty = 1;
+                } else if (ev.code == KEY_CODE_DOWN && ev.value == 1) {
+                    if (count > 0) cursor = (cursor + 1) % count;
+                    dirty = 1;
+                } else if (ev.code == KEY_CODE_ALT && ev.value == 1) {
+                    return MENU_CLOSED;
+                }
+            }
+        }
+
+        if (mode_down_at > 0 && now - mode_down_at >= g_cfg.hold_ms) return MENU_CLOSED;
+        if (dirty) {
+            draw_screen(d, apps, count, cursor);
+            osd_present(d);
+            dirty = 0;
+        }
+    }
+    return MENU_CLOSED;
+}
+
+static void open_menu(int kfd, struct app_entry *apps, int *selected) {
+    struct osd display;
+    run_scan();
+    int count = menu_load(MENU_LIST, apps, MENU_MAX_APPS);
+    if (count < 0) count = 0;
+    log_msg("menu open, apps=%d", count);
+
+    pause_pilot();
+    if (osd_open(&display, g_cfg.rgb565) != 0) {
+        log_msg("menu: osd open failed");
+        resume_pilot();
+        return;
+    }
+    keys_grab(kfd);
+
+    for (;;) {
+        int result = menu_loop(&display, kfd, apps, count, selected);
+        if (result != MENU_RUN || count == 0) break;
+        struct app_entry chosen = apps[*selected];
+        /* the app draws on the same layers, so hand the display back first */
+        keys_ungrab(kfd);
+        osd_close(&display);
+        launch_app(&chosen);
+        if (osd_open(&display, g_cfg.rgb565) != 0) {
+            log_msg("menu: reopen failed");
+            break;
+        }
+        keys_grab(kfd);
+        count = menu_load(MENU_LIST, apps, MENU_MAX_APPS);
+        if (count < 0) count = 0;
+    }
+
+    keys_ungrab(kfd);
+    osd_close(&display);
+    resume_pilot();
+    log_msg("menu closed");
+}
+
+/* ---------------------------------------------------------------- daemon */
+
+static void reboot_now(void) {
+    log_msg("reboot requested");
+    sync();
+    execl("/bin/busybox", "busybox", "reboot", (char *)NULL);
+    execl("/sbin/reboot", "reboot", (char *)NULL);
+}
+
+int main(void) {
+    struct sigaction sa = {.sa_handler = on_signal};
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+
+    load_config();
+    mkdir("/usrdata/opt/var/log", 0755);
+
+    int fd = keys_open();
+    if (fd < 0) {
+        log_msg("cannot open /dev/input/event0");
+        return 1;
+    }
+
+    static struct app_entry apps[MENU_MAX_APPS];
+    int selected = 0;
+    int taps = 0;
+    int was_down = 0;
+    int64_t tap_deadline = 0;
+
+    log_msg("started (menu=%d clicks, reboot=%d clicks)", g_cfg.clicks_menu, g_cfg.clicks_reboot);
+    while (!g_stop) {
+        int down = keys_is_down(fd, KEY_CODE_MODE);
+        int64_t now = now_ms();
+
+        if (down == 1 && !was_down) {
+            was_down = 1;
+        } else if (down == 0 && was_down) {
+            was_down = 0;
+            taps++;
+            tap_deadline = now + g_cfg.tap_gap_ms;
+        } else if (down < 0) {
+            close(fd);
+            usleep(200000);
+            fd = keys_open();
+            continue;
+        }
+
+        if (taps > 0 && now >= tap_deadline) {
+            int series = taps;
+            taps = 0;
+            if (series >= g_cfg.clicks_reboot) {
+                reboot_now();
+            } else if (series == g_cfg.clicks_menu) {
+                open_menu(fd, apps, &selected);
+            } else {
+                log_msg("series of %d ignored", series);
+            }
+        }
+        usleep(12000);
+    }
+
+    resume_pilot();
+    close(fd);
+    return 0;
+}
