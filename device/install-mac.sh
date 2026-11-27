@@ -79,21 +79,48 @@ sha256_of() {
     fi
 }
 
+# GitHub releases of the player live in a private repo, so an anonymous download
+# gets a 404 there. If the gh CLI is installed and logged in, use it (it carries
+# the token); otherwise fall back to the plain public URL, which is what works
+# for repos that are public.
+gh_download() {   # gh_download <repo> <asset> <dest>
+    command -v gh >/dev/null 2>&1 || return 1
+    gh auth status >/dev/null 2>&1 || return 1
+    dl=$(dirname "$3")
+    mkdir -p "$dl"
+    if [ -n "$TAG" ]; then
+        ( cd "$dl" && gh release download --tag "$TAG" -R "$1" -p "$2" --clobber ) >/dev/null 2>&1 || return 1
+    else
+        ( cd "$dl" && gh release download -R "$1" -p "$2" --clobber ) >/dev/null 2>&1 || return 1
+    fi
+    [ -s "$dl/$2" ] || return 1
+    [ "$dl/$2" = "$3" ] || mv -f "$dl/$2" "$3"
+    return 0
+}
+
 grab() {   # grab <repo> <asset> <dest>
     url=$(release_url "$1" "$2")
-    say "downloading $url"
-    fetch "$url" "$3" || die "download failed - is there a release yet? ($url)"
-    [ "$VERIFY" = 1 ] || return 0
-    if fetch "$(release_url "$1" SHA256SUMS.txt)" "$3.sums" 2>/dev/null; then
-        want=$(awk -v a="$2" '$0 ~ a {print $1; exit}' "$3.sums")
-        [ -n "$want" ] || want=$(awk 'NR==1 {print $1}' "$3.sums")
-        have=$(sha256_of "$3")
-        rm -f "$3.sums"
-        [ "$want" = "$have" ] || die "sha256 mismatch for $2 (want $want, got $have)"
-        say "sha256 ok for $2"
+    if gh_download "$1" "$2" "$3"; then
+        say "got $2 via gh (authenticated)"
     else
-        say "warning - no SHA256SUMS.txt in the release, skipping the check"
+        say "downloading $url"
+        fetch "$url" "$3" || die "download failed - private repo without a token, or no release yet ($url)"
     fi
+    [ "$VERIFY" = 1 ] || return 0
+
+    sums="$3.sums"
+    if gh_download "$1" SHA256SUMS.txt "$sums"; then
+        :
+    elif ! fetch "$(release_url "$1" SHA256SUMS.txt)" "$sums" 2>/dev/null; then
+        say "warning - no SHA256SUMS.txt in the release, skipping the check"
+        return 0
+    fi
+    want=$(awk -v a="$2" '$0 ~ a {print $1; exit}' "$sums")
+    [ -n "$want" ] || want=$(awk 'NR==1 {print $1}' "$sums")
+    have=$(sha256_of "$3")
+    rm -f "$sums"
+    [ "$want" = "$have" ] || die "sha256 mismatch for $2 (want $want, got $have)"
+    say "sha256 ok for $2"
 }
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/xl-install.XXXXXX")
@@ -105,7 +132,12 @@ if [ -z "$LAUNCHER" ]; then
 fi
 if [ "$NO_PLAYER" = 0 ] && [ -z "$PLAYER" ]; then
     PLAYER=$TMP/$ASSET_PLAYER
-    grab "$REPO_PLAYER" "$ASSET_PLAYER" "$PLAYER" || PLAYER=""
+    # the player repo is private: without gh/token this 404s, and that must not
+    # stop the launcher from being installed
+    if ! ( grab "$REPO_PLAYER" "$ASSET_PLAYER" "$PLAYER" ); then
+        say "player skipped (private repo, no gh login) - launcher only"
+        PLAYER=""
+    fi
 fi
 
 SSH_OPTS="-o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedAlgorithms=+ssh-rsa -o StrictHostKeyChecking=no -o ConnectTimeout=10"

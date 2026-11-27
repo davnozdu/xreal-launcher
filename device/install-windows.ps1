@@ -65,17 +65,42 @@ function Get-Sha256([string]$path) {
     (Get-FileHash -Path $path -Algorithm SHA256).Hash.ToLower()
 }
 
+function Try-Gh([string]$repo, [string]$asset, [string]$dest) {
+    # the player repo is private, so anonymous downloads 404 there; if the gh CLI
+    # is installed and logged in, it carries the token
+    if (-not (Get-Command gh.exe -ErrorAction SilentlyContinue)) { return $false }
+    & gh.exe auth status *> $null
+    if ($LASTEXITCODE -ne 0) { return $false }
+    $dir = Split-Path -Parent $dest
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
+    if ($Tag) {
+        & gh.exe release download --tag $Tag -R $repo -p $asset --clobber -D $dir *> $null
+    } else {
+        & gh.exe release download -R $repo -p $asset --clobber -D $dir *> $null
+    }
+    if ($LASTEXITCODE -ne 0) { return $false }
+    $got = Join-Path $dir $asset
+    if (-not (Test-Path $got)) { return $false }
+    if ($got -ne $dest) { Move-Item -Force $got $dest }
+    return $true
+}
+
 function Grab([string]$repo, [string]$asset, [string]$dest) {
-    $url = Get-ReleaseUrl $repo $asset
-    Say "downloading $url"
-    try { Save-Url $url $dest } catch { throw "download failed - is there a release yet? ($url)" }
+    if (Try-Gh $repo $asset $dest) {
+        Say "got $asset via gh (authenticated)"
+    } else {
+        $url = Get-ReleaseUrl $repo $asset
+        Say "downloading $url"
+        try { Save-Url $url $dest } catch { throw "download failed - private repo without a token, or no release yet ($url)" }
+    }
     if ($NoVerify) { return }
+
     $sums = "$dest.sums"
-    try {
-        Save-Url (Get-ReleaseUrl $repo "SHA256SUMS.txt") $sums
-    } catch {
-        Say "warning - no SHA256SUMS.txt in the release, skipping the check"
-        return
+    if (-not (Try-Gh $repo "SHA256SUMS.txt" $sums)) {
+        try { Save-Url (Get-ReleaseUrl $repo "SHA256SUMS.txt") $sums } catch {
+            Say "warning - no SHA256SUMS.txt in the release, skipping the check"
+            return
+        }
     }
     $line = Get-Content $sums | Where-Object { $_ -match [regex]::Escape($asset) } | Select-Object -First 1
     if (-not $line) { $line = Get-Content $sums | Select-Object -First 1 }

@@ -93,14 +93,16 @@ gh run download <run-id> -R davnozdu/xreal-launcher -n xreal-launcher-arm64 -D d
 
 ## Установка на очки
 
+Три установщика, по одному на ОС; сами скачивают релизы с GitHub и проверяют sha256:
+
 ```sh
-./device/push.sh --launcher dist/xreal_launcher                       # очки в маке
-./device/push.sh -h root@172.16.1.246 -p 2222 --launcher ...          # очки в телефоне
+./device/install-mac.sh                                     # macOS
+./device/install-linux.sh                                   # Linux
+.\device\install-windows.ps1                                # Windows (PowerShell)
 ```
 
-`device/push.sh` кладёт дерево `device/` на очки и запускает `device/install.sh`: файлы,
-права, конфиг (только если его ещё нет), правило mdev для сети, пересборка списка приложений,
-перезапуск сервисов. Повторный запуск безопасен, подробности — `device/README.md`.
+Общие флаги: `-h/--host`, `-p/--port` (2222 если очки в телефоне), `-k/--key`, `--tag v0.1.1`,
+`--launcher путь`, `--player путь`, `--no-player`, `--no-verify`. Подробности — `device/README.md`.
 
 Вручную, если нужен только бинарник:
 
