@@ -1,24 +1,29 @@
 #!/bin/sh
-# install.sh - deploy the launcher and its helper scripts onto the glasses.
+# install.sh - deploy the launcher, the player and the helper scripts to the glasses.
 #
-# Runs ON the device. Normally started by device/push.sh, but it can also be run
-# by hand:  sh /tmp/xl-deploy/install.sh --launcher /tmp/xreal_launcher
+# Runs ON the device. Normally started by install-mac.sh / install-linux.sh /
+# install-windows.ps1, which download the release binaries and copy this tree over.
 #
-# Everything is idempotent: re-running it only refreshes the files, keeps the
-# existing /usrdata/xreal_launcher.conf and restarts the services.
+#   sh install.sh --launcher /tmp/xreal_launcher --player /tmp/xreal_miniplay
+#   sh install.sh --launcher /tmp/xreal_launcher --no-player
+#   sh install.sh --no-restart
 #
-#   --launcher PATH   install the binary built by CI (optional: scripts only)
-#   --no-restart      do not touch the running services
+# Idempotent: re-running refreshes the files, keeps an existing
+# /usrdata/xreal_launcher.conf and restarts the services.
 
 B=/usrdata/opt
 HERE=$(cd "$(dirname "$0")" && pwd)
 LAUNCHER=""
+PLAYER=""
+NO_PLAYER=0
 RESTART=1
 say() { echo "install: $*"; }
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --launcher) LAUNCHER=$2; shift 2 ;;
+        --player) PLAYER=$2; shift 2 ;;
+        --no-player) NO_PLAYER=1; shift ;;
         --no-restart) RESTART=0; shift ;;
         *) shift ;;
     esac
@@ -48,10 +53,22 @@ if [ -f "$B/init.d/S50-keytrigger" ]; then
     mv -f "$B/init.d/S50-keytrigger" "$B/init.d/S50-keytrigger.off" && say "keytrigger.sh disabled"
 fi
 
-# the binary is built in CI; rename it into place because the old inode may be busy
+# binaries come from CI releases; rename into place because the old inode may be busy
 if [ -n "$LAUNCHER" ]; then
     cp -f "$LAUNCHER" "$B/bin/xreal_launcher.new" && chmod +x "$B/bin/xreal_launcher.new" || exit 1
-    mv -f "$B/bin/xreal_launcher.new" "$B/bin/xreal_launcher" && say "launcher binary installed"
+    mv -f "$B/bin/xreal_launcher.new" "$B/bin/xreal_launcher" && say "launcher installed"
+fi
+
+if [ "$NO_PLAYER" = 1 ]; then
+    if [ -d "$B/packages/player" ]; then
+        rm -rf "$B/packages/player" && say "player removed"
+    fi
+elif [ -n "$PLAYER" ]; then
+    mkdir -p "$B/packages/player"
+    cp -f "$PLAYER" "$B/packages/player/xreal_miniplay.new" && chmod +x "$B/packages/player/xreal_miniplay.new" || exit 1
+    mv -f "$B/packages/player/xreal_miniplay.new" "$B/packages/player/xreal_miniplay"
+    cp -f "$HERE/opt/packages/player/app.conf" "$B/packages/player/app.conf"
+    say "player installed"
 fi
 
 # mdev hook: react to the cable going in instead of polling for it
@@ -82,9 +99,7 @@ if [ "$RESTART" = 1 ]; then
     say "services restarted"
 fi
 
-if [ ! -x "$B/bin/xreal_launcher" ]; then
-    say "NOTE: no launcher binary yet (build it in CI, then --launcher ./dist/xreal_launcher)"
-fi
+[ -x "$B/bin/xreal_launcher" ] || say "NOTE: no launcher binary (pass --launcher, or download a release)"
 
 say "done"
 "$B/net.sh" --status

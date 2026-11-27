@@ -1,0 +1,40 @@
+name: release
+
+# Tag push (v*) builds the ARM64 launcher and attaches it to a GitHub Release, so
+# the installers can fetch it without a token:
+#   https://github.com/davnozdu/xreal-launcher/releases/latest/download/xreal_launcher
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Clang, LLD and ARM64 headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld libc6-dev-arm64-cross linux-libc-dev-arm64-cross
+          clang --version | head -1
+
+      - name: Build xreal_launcher (ARM64)
+        run: |
+          python3 build.py --clang clang --output dist/xreal_launcher
+          file dist/xreal_launcher
+          sha256sum dist/xreal_launcher > dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/xreal_launcher
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
