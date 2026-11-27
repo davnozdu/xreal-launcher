@@ -37,4 +37,4 @@ jobs:
           files: |
             dist/xreal_launcher
             dist/SHA256SUMS.txt
-          generate_release_notes: true
+          body_path: .github/release-body.md
