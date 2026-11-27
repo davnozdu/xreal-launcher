@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent
 
 STUBS = [
     ('libc.so.6', 'GLIBC_2.17', [
-        '__libc_start_main', 'printf', 'puts', 'fflush', 'fopen', 'fclose', 'fgets',
+        '__libc_start_main', 'printf', 'puts', 'fflush', 'stdout', 'fopen', 'fclose', 'fgets',
         'snprintf', 'vsnprintf', 'strtol', 'strcmp', 'strchr', 'strtok_r', 'strlen',
         'memcpy', 'memset', 'malloc', 'calloc', 'free', 'setenv',
         'open', 'read', 'write', 'close', 'ioctl', 'mkdir', 'unlink',
@@ -53,8 +53,11 @@ SOURCES = ['main.c', 'osd.c', 'keys.c', 'menu.c']
 
 def make_stub(clang, out_dir, soname, version, symbols):
     stem = out_dir / soname.replace('.', '_')
-    body = ''.join(f'void {s}(void) {{}}\n' for s in symbols)
-    stem.with_suffix('.c').write_text(body)
+    lines = []
+    for s in symbols:
+        # data symbols need a real object, not a function body
+        lines.append('void *stdout;\n' if s == 'stdout' else f'void {s}(void) {{}}\n')
+    stem.with_suffix('.c').write_text(''.join(lines))
     map_file = stem.with_suffix('.map')
     map_file.write_text(f'{version} {{ global: ' + ' '.join(f'{s};' for s in symbols) + ' local: *; };\n')
     subprocess.run([
