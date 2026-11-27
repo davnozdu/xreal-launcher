@@ -42,7 +42,7 @@
 struct config {
     int clicks_menu;
     int clicks_reboot;
-    int tap_gap_ms;
+    int settle_ms;
     int hold_ms;
     int pause_pilot;
     int rgb565;
@@ -51,7 +51,7 @@ struct config {
 };
 
 static struct config g_cfg = {
-    .clicks_menu = 4, .clicks_reboot = 6, .tap_gap_ms = 450,
+    .clicks_menu = 4, .clicks_reboot = 6, .settle_ms = 900,
     .hold_ms = 1200, .pause_pilot = 1, .rgb565 = 1, .window_percent = 50,
     .gesture_key = 431,   /* second button (not +/- ), 373 = center */
 };
@@ -144,7 +144,8 @@ static void load_config(void) {
         int value = (int)strtol(eq + 1, NULL, 10);
         if (!strcmp(line, "clicks_menu") && value >= 2) g_cfg.clicks_menu = value;
         else if (!strcmp(line, "clicks_reboot") && value >= 3) g_cfg.clicks_reboot = value;
-        else if (!strcmp(line, "tap_gap_ms") && value >= 100) g_cfg.tap_gap_ms = value;
+        else if ((!strcmp(line, "settle_ms") || !strcmp(line, "tap_gap_ms") || !strcmp(line, "tap_window_ms")) && value >= 300)
+            g_cfg.settle_ms = value;
         else if (!strcmp(line, "hold_ms") && value >= 300) g_cfg.hold_ms = value;
         else if (!strcmp(line, "pause_pilot")) g_cfg.pause_pilot = value ? 1 : 0;
         else if (!strcmp(line, "rgb565")) g_cfg.rgb565 = value ? 1 : 0;
@@ -451,10 +452,11 @@ int main(int argc, char **argv) {
     int selected = 0;
     int taps = 0;
     int was_down = 0;
-    int64_t tap_deadline = 0;
+    int64_t first_tap = 0;
+    int64_t last_tap = 0;
 
-    log_msg("started (menu=%d clicks, reboot=%d clicks, gesture key=%d)",
-            g_cfg.clicks_menu, g_cfg.clicks_reboot, g_cfg.gesture_key);
+    log_msg("started (menu=%d clicks, reboot=%d clicks, gesture key=%d, settle=%d ms)",
+            g_cfg.clicks_menu, g_cfg.clicks_reboot, g_cfg.gesture_key, g_cfg.settle_ms);
     while (!g_stop) {
         int down = keys_is_down(fd, g_cfg.gesture_key);
         int64_t now = now_ms();
@@ -463,8 +465,9 @@ int main(int argc, char **argv) {
             was_down = 1;
         } else if (down == 0 && was_down) {
             was_down = 0;
+            if (taps == 0) first_tap = now;
             taps++;
-            tap_deadline = now + g_cfg.tap_gap_ms;
+            last_tap = now;
         } else if (down < 0) {
             close(fd);
             usleep(200000);
@@ -472,7 +475,9 @@ int main(int argc, char **argv) {
             continue;
         }
 
-        if (taps > 0 && now >= tap_deadline) {
+        /* decide only when the series is over: a pause longer than settle_ms, or
+         * a series that has been running for more than 6 s without a decision */
+        if (taps > 0 && (now - last_tap >= g_cfg.settle_ms || now - first_tap > 6000)) {
             int series = taps;
             taps = 0;
             if (series >= g_cfg.clicks_reboot) {
