@@ -19,6 +19,16 @@ NO_PLAYER=0
 RESTART=1
 say() { echo "install: $*"; }
 
+# logs stay small and no dead ones: the glasses lose power when unplugged, so
+# anything unwritten is lost anyway - keeping them short is the point
+trim_log() {   # trim_log <file> [keep-lines]
+    [ -f "$1" ] || return 0
+    size=$(wc -c < "$1" 2>/dev/null || echo 0)
+    [ "$size" -gt 32768 ] || return 0
+    keep=${2:-200}
+    tail -n "$keep" "$1" > "$1.tmp" && mv -f "$1.tmp" "$1"
+}
+
 while [ $# -gt 0 ]; do
     case "$1" in
         --launcher) LAUNCHER=$2; shift 2 ;;
@@ -83,6 +93,15 @@ while read -r line; do
 done < "$HERE/etc/mdev.conf.append"
 
 "$B/lib/scan_apps.sh" >/dev/null 2>&1 && say "app list rebuilt"
+
+# the glasses are powered from the USB port: without sync an unplug can leave
+# freshly written files empty (ext4 lost the last writes)
+rm -f "$B/var/log/trigger.log"
+trim_log "$B/var/log/net.log" 200
+trim_log "$B/var/log/launcher.log" 300
+trim_log "$B/var/log/scan.log" 200
+trim_log "$B/var/log/boot.log" 200
+sync && say "synced"
 
 if [ "$RESTART" = 1 ]; then
     for d in /proc/[0-9]*; do
