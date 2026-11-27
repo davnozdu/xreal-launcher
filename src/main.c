@@ -48,12 +48,14 @@ struct config {
     int rgb565;
     int window_percent;
     int gesture_key;
+    int menu_key;
 };
 
 static struct config g_cfg = {
     .clicks_menu = 4, .clicks_reboot = 6, .settle_ms = 900,
     .hold_ms = 1200, .pause_pilot = 1, .rgb565 = 1, .window_percent = 50,
-    .gesture_key = 373,   /* center button; 431 = the second (ALT) button */
+    .gesture_key = 373,   /* center button opens the menu */
+    .menu_key = 431,      /* inside the menu: 1 tap = OK, 2 taps = close */
 };
 
 static volatile sig_atomic_t g_stop = 0;
@@ -151,6 +153,7 @@ static void load_config(void) {
         else if (!strcmp(line, "rgb565")) g_cfg.rgb565 = value ? 1 : 0;
         else if (!strcmp(line, "window_percent") && value >= 30 && value <= 100) g_cfg.window_percent = value;
         else if (!strcmp(line, "gesture_key") && value > 0) g_cfg.gesture_key = value;
+        else if (!strcmp(line, "menu_key") && value > 0) g_cfg.menu_key = value;
     }
     fclose(f);
 }
@@ -290,6 +293,7 @@ static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, 
                     if (ev.value == 1) {
                         mode_down_at = now_ms();
                     } else if (ev.value == 0) {
+                        if (mode_down_at == 0) continue;   /* release of a press we never saw */
                         int64_t held = now_ms() - mode_down_at;
                         mode_down_at = 0;
                         if (held >= g_cfg.hold_ms) return MENU_CLOSED;
@@ -298,10 +302,11 @@ static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, 
                             return MENU_RUN;
                         }
                     }
-                } else if (ev.code == g_cfg.gesture_key) {
+                } else if (ev.code == g_cfg.menu_key) {
                     if (ev.value == 1) {
                         alt_down_at = now_ms();
                     } else if (ev.value == 0) {
+                        if (alt_down_at == 0) continue;   /* release of a press we never saw */
                         int64_t held = now_ms() - alt_down_at;
                         alt_down_at = 0;
                         if (held >= g_cfg.hold_ms) return MENU_CLOSED;
@@ -455,8 +460,8 @@ int main(int argc, char **argv) {
     int64_t first_tap = 0;
     int64_t last_tap = 0;
 
-    log_msg("started (menu=%d clicks, reboot=%d clicks, gesture key=%d, settle=%d ms)",
-            g_cfg.clicks_menu, g_cfg.clicks_reboot, g_cfg.gesture_key, g_cfg.settle_ms);
+    log_msg("started (menu=%d clicks, reboot=%d clicks, gesture key=%d, menu key=%d, settle=%d ms)",
+            g_cfg.clicks_menu, g_cfg.clicks_reboot, g_cfg.gesture_key, g_cfg.menu_key, g_cfg.settle_ms);
     while (!g_stop) {
         int down = keys_is_down(fd, g_cfg.gesture_key);
         int64_t now = now_ms();
