@@ -172,6 +172,10 @@ int osd_present(struct osd *d) {
         printf("osd: submit failed left=%d right=%d\n", left, right);
         return -1;
     }
+    /* Advance like the player does: the VO only picks up a frame when a
+     * different buffer arrives, so re-sending the same one leaves the screen
+     * frozen on the first image while the drawing code happily updates it. */
+    d->current = (d->current + 1) % d->num_buffers;
     return 0;
 }
 
