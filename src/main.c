@@ -383,6 +383,43 @@ static void open_menu(int kfd, struct app_entry *apps, int *selected) {
 
 /* ---------------------------------------------------------------- daemon */
 
+/* --dump [seconds]: log every key event that reaches event0. Used to learn
+ * which codes the temple buttons really send (see README, "Диагностика"). */
+static int dump_keys(int seconds) {
+    int fd = keys_open();
+    if (fd < 0) {
+        log_msg("dump: cannot open event0");
+        return 1;
+    }
+    log_msg("dump: start, %d s", seconds);
+    int64_t end = now_ms() + (int64_t)seconds * 1000;
+    struct { int code; int64_t at; } pressed[32];
+    memset(pressed, 0, sizeof(pressed));
+
+    while (now_ms() < end) {
+        struct pollfd p = {.fd = fd, .events = POLLIN};
+        if (poll(&p, 1, 200) <= 0) continue;
+        struct input_event ev;
+        while (read(fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+            if (ev.type != EV_KEY) continue;
+            int slot = ev.code % 32;
+            if (ev.value == 1) {
+                pressed[slot].code = ev.code;
+                pressed[slot].at = now_ms();
+                log_msg("dump: key %d down", ev.code);
+            } else if (ev.value == 0) {
+                int64_t held = pressed[slot].code == ev.code ? now_ms() - pressed[slot].at : -1;
+                log_msg("dump: key %d up, held=%d ms", ev.code, (int)held);
+            } else {
+                log_msg("dump: key %d value %d", ev.code, ev.value);
+            }
+        }
+    }
+    log_msg("dump: done");
+    close(fd);
+    return 0;
+}
+
 static void reboot_now(void) {
     log_msg("reboot requested");
     sync();
@@ -390,13 +427,19 @@ static void reboot_now(void) {
     execl("/sbin/reboot", "reboot", (char *)NULL);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     struct sigaction sa = {.sa_handler = on_signal};
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
 
     load_config();
     mkdir("/usrdata/opt/var/log", 0755);
+
+    if (argc > 1 && !strcmp(argv[1], "--dump")) {
+        int seconds = argc > 2 ? (int)strtol(argv[2], NULL, 10) : 60;
+        if (seconds < 5) seconds = 5;
+        return dump_keys(seconds);
+    }
 
     int fd = keys_open();
     if (fd < 0) {
