@@ -1,0 +1,4 @@
+#!/bin/sh
+# S45-net - keep internet working over the USB host link (see net.sh).
+# Disable with: touch /usrdata/opt/init.d/S45-net.off
+exec /usrdata/opt/net.sh

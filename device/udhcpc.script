@@ -1,0 +1,35 @@
+#!/bin/sh
+# udhcpc.script - lease handler for "the phone shares its internet over USB".
+#
+# The phone runs its own DHCP server on the tethered Ethernet interface, so the
+# glasses only have to take a lease: the address, the gateway and DNS all come
+# from the phone, and the phone's tethering does the NAT. Nothing to configure
+# on the phone side.
+#
+# The lease is kept in /tmp/tether.state so net.sh knows the tether path works
+# and stops falling back to the PC-style route through usb1.
+
+STATE=/tmp/tether.state
+LOG=/usrdata/opt/var/log/net.log
+
+case "$1" in
+    bound|renew)
+        [ -n "$router" ] || exit 0          # our own dhcpd answers too, without a router
+        /sbin/ip addr add "$ip/$mask" dev "$interface" 2>/dev/null
+        if ! /sbin/ip route replace default via "$router" dev "$interface" 2>/dev/null; then
+            /sbin/route del default >/dev/null 2>&1
+            /sbin/route add default gw "$router" "$interface" >/dev/null 2>&1
+        fi
+        printf 'nameserver %s\n' $dns > /etc/resolv.conf
+        printf 'MODE=tether\nIP=%s\nROUTER=%s\nDNS=%s\nDEV=%s\nAT=%s\n' \
+            "$ip" "$router" "$dns" "$interface" "$(/bin/date '+%Y-%m-%d %H:%M:%S')" > "$STATE"
+        printf '%s tether lease %s via %s (%s)\n' \
+            "$(/bin/date '+%Y-%m-%d %H:%M:%S')" "$ip" "$router" "$interface" >> "$LOG"
+        ;;
+    deconfig|leasefail)
+        rm -f "$STATE"
+        # plugged out or the phone stopped serving: put usb0 back on our own
+        # link-local address so the PC-style path keeps working
+        [ "$interface" = "usb0" ] && /sbin/ifconfig usb0 169.254.2.1 netmask 255.255.255.0 2>/dev/null
+        ;;
+esac

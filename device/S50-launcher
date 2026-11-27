@@ -1,0 +1,6 @@
+#!/bin/sh
+# S50-launcher - boot service: the native launcher daemon.
+# Gestures: 4 clicks open the app menu, 6+ clicks reboot the glasses.
+# Disable with: touch /usrdata/opt/init.d/S50-launcher.off
+# Do NOT run together with S50-keytrigger (both count the same clicks).
+exec /usrdata/opt/bin/xreal_launcher
