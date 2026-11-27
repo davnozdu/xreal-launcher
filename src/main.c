@@ -218,7 +218,7 @@ static void draw_screen(struct osd *d, const struct app_entry *apps, int count, 
 
     osd_fill(d, px, py + ph - footer_h, pw, footer_h, 34);
     osd_text(d, px + pw / 24, py + ph - footer_h + (footer_h - 16) / 2,
-             "+/- select   OK run   hold=close", 2, 40);
+             "+/- select   ALT=OK   2xALT close", 2, 40);
 }
 
 /* -------------------------------------------------------------- launching */
@@ -270,12 +270,15 @@ static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, 
     draw_screen(d, apps, count, cursor);
     osd_present(d);
 
-    int64_t mode_down_at = 0;
+    int64_t mode_down_at = 0;   /* center button: quick OK, hold = close */
+    int64_t alt_down_at = 0;    /* second button: 1 tap = OK, 2 taps = close */
+    int alt_taps = 0;
+    int64_t alt_deadline = 0;
     int dirty = 0;
 
     while (!g_stop) {
         struct pollfd p = {.fd = kfd, .events = POLLIN};
-        int ready = poll(&p, 1, 80);
+        int ready = poll(&p, 1, 60);
         int64_t now = now_ms();
 
         if (ready > 0) {
@@ -294,19 +297,43 @@ static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, 
                             return MENU_RUN;
                         }
                     }
+                } else if (ev.code == g_cfg.gesture_key) {
+                    if (ev.value == 1) {
+                        alt_down_at = now_ms();
+                    } else if (ev.value == 0) {
+                        int64_t held = now_ms() - alt_down_at;
+                        alt_down_at = 0;
+                        if (held >= g_cfg.hold_ms) return MENU_CLOSED;
+                        alt_taps++;
+                        alt_deadline = now_ms() + 380;
+                    }
                 } else if (ev.code == KEY_CODE_UP && ev.value == 1) {
                     if (count > 0) cursor = (cursor + count - 1) % count;
                     dirty = 1;
                 } else if (ev.code == KEY_CODE_DOWN && ev.value == 1) {
                     if (count > 0) cursor = (cursor + 1) % count;
                     dirty = 1;
-                } else if (ev.code == KEY_CODE_ALT && ev.value == 1) {
-                    return MENU_CLOSED;
                 }
             }
         }
 
+        now = now_ms();
         if (mode_down_at > 0 && now - mode_down_at >= g_cfg.hold_ms) return MENU_CLOSED;
+        if (alt_down_at > 0 && now - alt_down_at >= g_cfg.hold_ms) return MENU_CLOSED;
+
+        if (alt_taps > 0 && now >= alt_deadline) {
+            int taps = alt_taps;
+            alt_taps = 0;
+            if (taps == 1) {
+                if (count > 0) {
+                    *selected = cursor;
+                    return MENU_RUN;
+                }
+            } else {
+                return MENU_CLOSED;   /* double click = exit */
+            }
+        }
+
         if (dirty) {
             draw_screen(d, apps, count, cursor);
             osd_present(d);
