@@ -47,11 +47,13 @@ struct config {
     int pause_pilot;
     int rgb565;
     int window_percent;
+    int gesture_key;
 };
 
 static struct config g_cfg = {
     .clicks_menu = 4, .clicks_reboot = 6, .tap_gap_ms = 450,
     .hold_ms = 1200, .pause_pilot = 1, .rgb565 = 1, .window_percent = 50,
+    .gesture_key = 431,   /* second button (not +/- ), 373 = center */
 };
 
 static volatile sig_atomic_t g_stop = 0;
@@ -147,6 +149,7 @@ static void load_config(void) {
         else if (!strcmp(line, "pause_pilot")) g_cfg.pause_pilot = value ? 1 : 0;
         else if (!strcmp(line, "rgb565")) g_cfg.rgb565 = value ? 1 : 0;
         else if (!strcmp(line, "window_percent") && value >= 30 && value <= 100) g_cfg.window_percent = value;
+        else if (!strcmp(line, "gesture_key") && value > 0) g_cfg.gesture_key = value;
     }
     fclose(f);
 }
@@ -380,9 +383,10 @@ int main(void) {
     int was_down = 0;
     int64_t tap_deadline = 0;
 
-    log_msg("started (menu=%d clicks, reboot=%d clicks)", g_cfg.clicks_menu, g_cfg.clicks_reboot);
+    log_msg("started (menu=%d clicks, reboot=%d clicks, gesture key=%d)",
+            g_cfg.clicks_menu, g_cfg.clicks_reboot, g_cfg.gesture_key);
     while (!g_stop) {
-        int down = keys_is_down(fd, KEY_CODE_MODE);
+        int down = keys_is_down(fd, g_cfg.gesture_key);
         int64_t now = now_ms();
 
         if (down == 1 && !was_down) {
