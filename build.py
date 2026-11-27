@@ -18,7 +18,7 @@ STUBS = [
         '__libc_start_main', 'printf', 'puts', 'fflush', 'stdout', 'fopen', 'fclose', 'fgets',
         'snprintf', 'vsnprintf', 'strtol', 'strcmp', 'strchr', 'strtok_r', 'strlen',
         'memcpy', 'memset', 'malloc', 'calloc', 'free', 'setenv',
-        'open', 'read', 'write', 'close', 'ioctl', 'mkdir', 'unlink',
+        'open', 'read', 'write', 'close', 'ioctl', 'mkdir', 'unlink', 'pipe', 'dup2',
         'fork', 'execv', 'execl', 'waitpid', 'kill', 'poll', 'usleep', 'sync',
         'clock_gettime', 'sigaction', 'signal', 'opendir', 'readdir', 'closedir',
         '_exit', '__errno_location',

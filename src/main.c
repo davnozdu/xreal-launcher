@@ -262,9 +262,113 @@ static int launch_app(const struct app_entry *a) {
     return 0;
 }
 
-/* ------------------------------------------------------------------ menu */
+/* ------------------------------------------------------------ status page */
 
 enum menu_result { MENU_CLOSED = 0, MENU_RUN = 1 };
+
+/* Runs a helper and returns its output. Used for builtin pages (exec = "@..."),
+ * which are drawn by the launcher itself instead of handing the display over. */
+static int run_capture(const char *path, const char *arg, char *out, size_t outsz) {
+    int fds[2];
+    if (pipe(fds) != 0) return -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(fds[1], STDOUT_FILENO);
+        dup2(fds[1], STDERR_FILENO);
+        close(fds[0]);
+        close(fds[1]);
+        execl("/bin/sh", "sh", path, arg, (char *)NULL);
+        _exit(127);
+    }
+    close(fds[1]);
+    if (pid < 0) {
+        close(fds[0]);
+        return -1;
+    }
+    size_t used = 0;
+    while (used + 1 < outsz) {
+        ssize_t n = read(fds[0], out + used, outsz - 1 - used);
+        if (n <= 0) break;
+        used += (size_t)n;
+    }
+    out[used] = '\0';
+    close(fds[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    return 0;
+}
+
+static void draw_status(struct osd *d, const char *text, const char *footer) {
+    int w = d->width, h = d->height;
+    osd_fill(d, 0, 0, w, h, 4);
+    int pw = w * g_cfg.window_percent / 100;
+    int ph = h * g_cfg.window_percent / 100;
+    int px = (w - pw) / 2, py = (h - ph) / 2;
+
+    osd_fill(d, px - 6, py - 6, pw + 12, ph + 12, 70);
+    osd_fill(d, px, py, pw, ph, 18);
+
+    int title_h = ph / 10;
+    int footer_h = ph / 12;
+    osd_fill(d, px, py, pw, title_h, 34);
+    osd_text(d, px + pw / 24, py + (title_h - 24) / 2, "NETWORK", 3, 24);
+
+    int y = py + title_h + 20;
+    const int line_h = 46;
+    const char *line = text;
+    while (line && *line && y + 16 < py + ph - footer_h) {
+        const char *nl = strchr(line, '\n');
+        int len = nl ? (int)(nl - line) : (int)strlen(line);
+        if (len > 58) len = 58;
+        char buf[64];
+        if (len >= (int)sizeof(buf)) len = (int)sizeof(buf) - 1;
+        memcpy(buf, line, (size_t)len);
+        buf[len] = '\0';
+        osd_text(d, px + pw / 16, y, buf, 2, 44);
+        y += line_h;
+        line = nl ? nl + 1 : NULL;
+    }
+
+    osd_fill(d, px, py + ph - footer_h, pw, footer_h, 34);
+    osd_text(d, px + pw / 24, py + ph - footer_h + (footer_h - 16) / 2, footer, 2, 40);
+}
+
+static void status_screen(struct osd *d, int kfd) {
+    static char buf[1024];
+    int taps = 0;
+    int64_t deadline = 0;
+
+    for (;;) {
+        run_capture("/usrdata/opt/net.sh", "--status", buf, sizeof(buf));
+        if (buf[0] == '\0') snprintf(buf, sizeof(buf), "LINK  no answer\nNET   unknown");
+        draw_status(d, buf, "ALT = check    2xALT = close");
+        osd_present(d);
+
+        taps = 0;
+        deadline = 0;
+        int64_t until = now_ms() + 6000;   /* refresh on its own every 6 s */
+        while (now_ms() < until) {
+            struct pollfd p = {.fd = kfd, .events = POLLIN};
+            if (poll(&p, 1, 100) > 0) {
+                struct input_event ev;
+                while (read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+                    if (ev.type != EV_KEY) continue;
+                    if (ev.code == KEY_CODE_MODE && ev.value == 1) return;
+                    if (ev.code == g_cfg.menu_key && ev.value == 0) {
+                        taps++;
+                        deadline = now_ms() + 380;
+                    }
+                }
+            }
+            if (taps > 0 && now_ms() >= deadline) {
+                if (taps >= 2) return;
+                break;   /* single tap on the menu key re-checks right away */
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ menu */
 
 static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, int *selected) {
     int cursor = *selected;
@@ -353,10 +457,22 @@ static void open_menu(int kfd, struct app_entry *apps, int *selected) {
         int result = menu_loop(&display, kfd, apps, count, selected);
         if (result != MENU_RUN || count == 0) break;
         struct app_entry chosen = apps[*selected];
-        /* the app draws on the same layers, so hand the display back first */
+        /* apps draw on the same layers, so hand the display back first */
         keys_ungrab(kfd);
         osd_close(&display);
-        launch_app(&chosen);
+        if (chosen.exec[0] == '@') {
+            /* builtin page: the launcher keeps the display and draws it itself */
+            if (osd_open(&display, g_cfg.rgb565) == 0) {
+                keys_grab(kfd);
+                status_screen(&display, kfd);
+                keys_ungrab(kfd);
+                osd_close(&display);
+            } else {
+                log_msg("status page: osd open failed");
+            }
+        } else {
+            launch_app(&chosen);
+        }
         if (osd_open(&display, g_cfg.rgb565) != 0) {
             log_msg("menu: reopen failed");
             break;
