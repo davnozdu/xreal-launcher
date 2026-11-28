@@ -27,6 +27,7 @@
 enum { CONTROL_PORT = 8764, MEDIA_PORT = 8765, DISCOVERY_PORT = 8766 };
 _Static_assert(sizeof(struct stream_command) == 16, "stream control ABI");
 _Static_assert(sizeof(struct stream_status) == 40, "stream status ABI");
+_Static_assert(sizeof(struct stream_audio_info) == sizeof(struct stream_status), "stream audio ABI");
 
 static int read_usb_lease(struct in_addr *local, struct in_addr *gateway) {
     FILE *lease = fopen(STREAM_LEASE, "r");
@@ -142,7 +143,7 @@ static void request_stop(struct stream_server *s, int64_t now) {
     s->stop_deadline = now + 8000;
 }
 
-static int start_player(struct stream_server *s, const char *id, long position) {
+static int start_player(struct stream_server *s, const char *id, long position, long audio_track, int paused) {
     int commands[2], statuses[2];
     if (pipe2(commands, O_NONBLOCK) != 0) return 0;
     if (pipe2(statuses, O_NONBLOCK) != 0) {
@@ -158,19 +159,29 @@ static int start_player(struct stream_server *s, const char *id, long position) 
         close(statuses[1]);
         return 0;
     }
-    char gateway[INET_ADDRSTRLEN], url[96], control[16], telemetry[16], seek[24];
+    char gateway[INET_ADDRSTRLEN], url[96], control[16], telemetry[16], seek[24], track[24];
     if (!inet_ntop(AF_INET, &s->client_peer, gateway, sizeof(gateway))) gateway[0] = '\0';
     snprintf(url, sizeof(url), "http://%s:%d/media/%s", gateway, MEDIA_PORT, id);
     snprintf(control, sizeof(control), "%d", commands[0]);
     snprintf(telemetry, sizeof(telemetry), "%d", statuses[1]);
     snprintf(seek, sizeof(seek), "%ld", position);
+    snprintf(track, sizeof(track), "%ld", audio_track - 1);
     pid_t pid = fork();
     if (pid == 0) {
         close(commands[1]);
         close(statuses[0]);
         setenv("LD_LIBRARY_PATH", "/lib:/usr/lib:/usrdata/pilot/bin", 1);
-        execl(STREAM_PLAYER, "xreal_miniplay", "--control-fd", control, "--status-fd",
-              telemetry, "--start-ms", seek, url, (char *)NULL);
+        char *args[13] = {"xreal_miniplay", "--control-fd", control, "--status-fd",
+                           telemetry, "--start-ms", seek, "--report-audio"};
+        int argc = 8;
+        if (audio_track) {
+            args[argc++] = "--audio-track";
+            args[argc++] = track;
+        }
+        if (paused) args[argc++] = "--start-paused";
+        args[argc++] = url;
+        args[argc] = NULL;
+        execv(STREAM_PLAYER, args);
         _exit(127);
     }
     close(commands[0]);
@@ -183,9 +194,11 @@ static int start_player(struct stream_server *s, const char *id, long position) 
     s->control = commands[1];
     s->status_fd = statuses[0];
     s->player = pid;
+    s->player_peer = s->client_peer;
     s->stop_deadline = 0;
     memcpy(s->session, id, sizeof(s->session));
     s->status = (struct stream_status){.phase = STREAM_STARTING, .volume = 80};
+    s->audio_count = s->audio_ready = 0;
     return 1;
 }
 
@@ -200,26 +213,63 @@ static int parse_value(const char *arg, long max, long *out) {
     return 1;
 }
 
+static void encode_label(char *out, const char *label, size_t size) {
+    static const char hex[] = "0123456789abcdef";
+    size_t i = 0;
+    for (; i < size && label[i]; i++) {
+        unsigned char c = (unsigned char)label[i];
+        *out++ = hex[c >> 4];
+        *out++ = hex[c & 15];
+    }
+    if (!i) *out++ = '-';
+    *out = '\0';
+}
+
 static void answer(struct stream_server *s, int64_t now) {
     char reply[96] = "ERR invalid\n";
     char *save = NULL;
     char *operation = strtok_r(s->line, " \r\n", &save);
     char *id = strtok_r(NULL, " \r\n", &save);
     char *argument = strtok_r(NULL, " \r\n", &save);
-    if (!operation || !valid_session(id) || strtok_r(NULL, " \r\n", &save)) goto send_reply;
+    if (!operation || !valid_session(id)) goto send_reply;
 
     long value = 0;
-    if (!strcmp(operation, "START") && parse_value(argument, INT32_MAX, &value)) {
+    if (!strcmp(operation, "START")) {
+        char *track = strtok_r(NULL, " \r\n", &save);
+        char *paused = strtok_r(NULL, " \r\n", &save);
+        long audio_track = 0;
+        if (!parse_value(argument, INT32_MAX, &value) ||
+            (track && !parse_value(track, INT32_MAX, &audio_track)) ||
+            (paused && strcmp(paused, "0") && strcmp(paused, "1")) ||
+            strtok_r(NULL, " \r\n", &save)) goto send_reply;
         if (s->player > 0 && strcmp(id, s->session)) {
             snprintf(reply, sizeof(reply), "ERR busy\n");
             goto send_reply;
         }
-        if (strcmp(id, s->session) && !start_player(s, id, value)) {
+        if (strcmp(id, s->session) && !start_player(s, id, value, audio_track, paused && *paused == '1')) {
             snprintf(reply, sizeof(reply), "ERR player\n");
             goto send_reply;
         }
+    } else if (strtok_r(NULL, " \r\n", &save)) {
+        goto send_reply;
     } else if (strcmp(id, s->session)) {
         snprintf(reply, sizeof(reply), "ERR session\n");
+        goto send_reply;
+    } else if (!strcmp(operation, "RETRY") && !argument) {
+        if (s->status.reserved == STREAM_NEEDS_SCALE) snprintf(reply, sizeof(reply), "RETRY SCALE\n");
+        if (s->status.reserved == STREAM_NEEDS_CODEC) snprintf(reply, sizeof(reply), "RETRY CODEC\n");
+        goto send_reply;
+    } else if (!strcmp(operation, "TRACKS") && parse_value(argument, STREAM_MAX_AUDIO_TRACKS, &value)) {
+        s->last_contact = now;
+        if (!s->audio_ready) snprintf(reply, sizeof(reply), "TRACKS WAIT\n");
+        else if (value >= s->audio_count) snprintf(reply, sizeof(reply), "TRACKS END\n");
+        else {
+            const struct stream_audio_info *track = &s->tracks[value];
+            char language[sizeof(track->language) * 2 + 1], title[sizeof(track->title) * 2 + 1];
+            encode_label(language, track->language, sizeof(track->language));
+            encode_label(title, track->title, sizeof(track->title));
+            snprintf(reply, sizeof(reply), "TRACKS %d %s %s\n", track->ordinal, language, title);
+        }
         goto send_reply;
     } else if (!strcmp(operation, "STOP") && !argument) {
         request_stop(s, now);
@@ -279,8 +329,18 @@ static void poll_client(struct stream_server *s, int64_t now) {
 void stream_tick(struct stream_server *s, int64_t now) {
     if (s->player > 0) {
         struct stream_status pending;
-        while (read(s->status_fd, &pending, sizeof(pending)) == sizeof(pending))
-            s->status = pending;
+        while (read(s->status_fd, &pending, sizeof(pending)) == sizeof(pending)) {
+            if (pending.reserved == STREAM_AUDIO_INFO) {
+                struct stream_audio_info track;
+                memcpy(&track, &pending, sizeof(track));
+                if (!track.ordinal) s->audio_ready = 1;
+                else if (s->audio_count < STREAM_MAX_AUDIO_TRACKS) s->tracks[s->audio_count++] = track;
+            } else {
+                if (s->status.phase == STREAM_PAUSED && pending.phase == STREAM_PLAYING)
+                    s->last_contact = now;
+                s->status = pending;
+            }
+        }
         int status;
         if (waitpid(s->player, &status, WNOHANG) > 0) {
             if (s->status.phase < STREAM_ENDED)
@@ -291,7 +351,8 @@ void stream_tick(struct stream_server *s, int64_t now) {
             s->control = s->status_fd = -1;
             s->stop_deadline = 0;
         } else {
-            if (now - s->last_contact > 12000) request_stop(s, now);
+            /* Android can suspend on pause. Keep the session resumable while USB is attached. */
+            if (s->status.phase != STREAM_PAUSED && now - s->last_contact > 12000) request_stop(s, now);
             if (s->stop_deadline && now > s->stop_deadline) kill(s->player, SIGKILL);
         }
     }
@@ -300,6 +361,10 @@ void stream_tick(struct stream_server *s, int64_t now) {
         maybe_open(&s->tether, STREAM_INTERFACE, 0);
         maybe_open(&s->direct, DIRECT_INTERFACE, 1);
     }
+    if (s->player > 0 && s->status.phase == STREAM_PAUSED &&
+        (s->tether.listener < 0 || s->player_peer.s_addr != s->tether.peer.s_addr) &&
+        (s->direct.listener < 0 || s->player_peer.s_addr != s->direct.peer.s_addr))
+        request_stop(s, now);
     if (now >= s->next_beacon) {
         s->next_beacon = now + 1000;
         announce(&s->tether, STREAM_INTERFACE, "XREAL-STREAM/1");
