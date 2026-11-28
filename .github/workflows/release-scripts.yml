@@ -44,3 +44,4 @@ jobs:
             dist/xreal-device-scripts-*.zip
             dist/SHA256SUMS.txt
           body_path: .github/release-body-scripts.md
+          make_latest: false

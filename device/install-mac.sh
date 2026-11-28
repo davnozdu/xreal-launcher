@@ -89,7 +89,7 @@ gh_download() {   # gh_download <repo> <asset> <dest>
     dl=$(dirname "$3")
     mkdir -p "$dl"
     if [ -n "$TAG" ]; then
-        ( cd "$dl" && gh release download --tag "$TAG" -R "$1" -p "$2" --clobber ) >/dev/null 2>&1 || return 1
+        ( cd "$dl" && gh release download "$TAG" -R "$1" -p "$2" --clobber ) >/dev/null 2>&1 || return 1
     else
         ( cd "$dl" && gh release download -R "$1" -p "$2" --clobber ) >/dev/null 2>&1 || return 1
     fi

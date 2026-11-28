@@ -74,7 +74,7 @@ function Try-Gh([string]$repo, [string]$asset, [string]$dest) {
     $dir = Split-Path -Parent $dest
     if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
     if ($Tag) {
-        & gh.exe release download --tag $Tag -R $repo -p $asset --clobber -D $dir *> $null
+        & gh.exe release download $Tag -R $repo -p $asset --clobber -D $dir *> $null
     } else {
         & gh.exe release download -R $repo -p $asset --clobber -D $dir *> $null
     }

@@ -102,12 +102,13 @@ ensure_route() {   # ensure_route <gateway> <device>
 }
 
 ensure_dns() {
-    grep -q '^nameserver' /etc/resolv.conf 2>/dev/null && return 0
+    if [ "$1" != "reset" ] && grep -q '^nameserver' /etc/resolv.conf 2>/dev/null; then return 0; fi
     printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > /etc/resolv.conf && log "resolv.conf written"
 }
 
 icmp_ms() {
-    ping -c 1 -W 2 "$1" 2>/dev/null | awk -F'time=' '/time=/ {split($2, a, " "); print a[1]; exit}'
+    ping -c 1 -W 2 "$1" 2>/dev/null | awk -F'time=' \
+        '/time=/ { split($2, a, " "); print a[1]; replied=1; exit } END { if (!replied) exit 1 }'
 }
 
 status_report() {
@@ -144,7 +145,16 @@ if [ "$1" = "--status" ]; then
 fi
 
 reconcile() {
-    if have_tether || try_tether; then
+    if have_tether; then
+        ensure_route "$(tether_router)" "$UDBUDGET_DEV"
+        if have_default && icmp_ms "$PROBE" >/dev/null; then return 0; fi
+        # The phone can turn sharing off without unplugging the USB cable.
+        # Keep a valid lease if only the upstream Internet is unavailable.
+        if ping -I "$UDBUDGET_DEV" -c 1 -W 1 "$(tether_router)" >/dev/null 2>&1; then return 1; fi
+        rm -f "$TETHER"
+        ensure_dns reset
+    fi
+    if try_tether; then
         ensure_route "$(tether_router)" "$UDBUDGET_DEV"
     elif [ -d "/sys/class/net/$PCDEV" ]; then
         ensure_route "$(pc_gateway)" "$PCDEV"
@@ -179,10 +189,10 @@ online=0
 while true; do
     if reconcile; then
         [ "$online" = 1 ] || { log "internet OK via $(default_gw) dev $(default_dev)"; online=1; }
-        sleep 300
     else
         [ "$online" = 1 ] && log "internet lost"
         online=0
-        sleep 30
     fi
+    # Toggling Android's Ethernet tethering does not create a USB add event.
+    sleep 15
 done

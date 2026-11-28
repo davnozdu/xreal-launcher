@@ -22,7 +22,8 @@ case "$1" in
         fi
         printf 'nameserver %s\n' $dns > /etc/resolv.conf
         printf 'MODE=tether\nIP=%s\nROUTER=%s\nDNS=%s\nDEV=%s\nAT=%s\n' \
-            "$ip" "$router" "$dns" "$interface" "$(/bin/date '+%Y-%m-%d %H:%M:%S')" > "$STATE"
+            "$ip" "$router" "$dns" "$interface" "$(/bin/date '+%Y-%m-%d %H:%M:%S')" > "$STATE.$$" &&
+            mv -f "$STATE.$$" "$STATE"
         printf '%s tether lease %s via %s (%s)\n' \
             "$(/bin/date '+%Y-%m-%d %H:%M:%S')" "$ip" "$router" "$interface" >> "$LOG"
         ;;

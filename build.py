@@ -16,10 +16,11 @@ ROOT = Path(__file__).resolve().parent
 STUBS = [
     ('libc.so.6', 'GLIBC_2.17', [
         '__libc_start_main', 'printf', 'puts', 'fflush', 'stdout', 'fopen', 'fclose', 'fgets',
-        'snprintf', 'vsnprintf', 'strtol', 'strcmp', 'strchr', 'strtok_r', 'strlen',
+        'snprintf', 'vsnprintf', 'strtol', 'strcmp', 'strncmp', 'strchr', 'strtok_r', 'strlen',
         'memcpy', 'memset', 'malloc', 'calloc', 'free', 'setenv',
-        'open', 'read', 'write', 'close', 'ioctl', 'mkdir', 'unlink', 'pipe', 'dup2',
-        'fork', 'execv', 'execl', 'waitpid', 'kill', 'poll', 'usleep', 'sync',
+        'open', 'read', 'write', 'close', 'fcntl', 'ioctl', 'mkdir', 'unlink', 'pipe', 'dup2',
+        'fork', 'execv', 'execl', 'waitpid', 'kill', 'poll', 'usleep', 'sync', 'pipe2',
+        'socket', 'bind', 'listen', 'accept4', 'send', 'sendto', 'setsockopt', 'inet_pton', 'inet_ntop',
         'clock_gettime', 'sigaction', 'signal', 'opendir', 'readdir', 'closedir',
         '_exit', '__errno_location',
     ]),
@@ -48,7 +49,7 @@ __attribute__((naked)) void _start(void) {
 }
 """
 
-SOURCES = ['main.c', 'osd.c', 'keys.c', 'menu.c']
+SOURCES = ['main.c', 'osd.c', 'keys.c', 'menu.c', 'stream.c']
 
 
 def make_stub(clang, out_dir, soname, version, symbols):

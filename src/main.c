@@ -33,6 +33,7 @@
 #include "keys.h"
 #include "menu.h"
 #include "osd.h"
+#include "stream.h"
 
 #define CONF_PATH "/usrdata/xreal_launcher.conf"
 #define MENU_LIST "/usrdata/opt/var/menu.list"
@@ -538,6 +539,7 @@ int main(int argc, char **argv) {
     struct sigaction sa = {.sa_handler = on_signal};
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);
 
     load_config();
     mkdir("/usrdata/opt/var/log", 0755);
@@ -558,6 +560,9 @@ int main(int argc, char **argv) {
     int selected = 0;
     int taps = 0;
     int was_down = 0;
+    struct stream_server stream = {
+        .tether.listener = -1, .direct.listener = -1, .client = -1, .control = -1, .status_fd = -1,
+    };
     int64_t first_tap = 0;
     int64_t last_tap = 0;
 
@@ -566,6 +571,7 @@ int main(int argc, char **argv) {
     while (!g_stop) {
         int down = keys_is_down(fd, g_cfg.gesture_key);
         int64_t now = now_ms();
+        stream_tick(&stream, now);
 
         if (down == 1 && !was_down) {
             was_down = 1;
@@ -588,7 +594,7 @@ int main(int argc, char **argv) {
             taps = 0;
             if (series >= g_cfg.clicks_reboot) {
                 reboot_now();
-            } else if (series == g_cfg.clicks_menu) {
+            } else if (series == g_cfg.clicks_menu && !stream.player) {
                 open_menu(fd, apps, &selected);
             } else {
                 log_msg("series of %d ignored", series);
@@ -597,6 +603,7 @@ int main(int argc, char **argv) {
         usleep(12000);
     }
 
+    stream_close(&stream);
     resume_pilot();
     close(fd);
     return 0;
