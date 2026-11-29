@@ -12,10 +12,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#ifndef PLAYER_AUDIO_FLAG
-#define PLAYER_AUDIO_FLAG "/usrdata/opt/player_audio.glasses"
-#endif
-
 #ifndef STREAM_INTERFACE
 #define STREAM_INTERFACE "usb0"
 #endif
@@ -175,15 +171,10 @@ static int start_player(struct stream_server *s, const char *id, long position, 
         close(commands[1]);
         close(statuses[0]);
         setenv("LD_LIBRARY_PATH", "/lib:/usr/lib:/usrdata/pilot/bin", 1);
-        /* --report-audio нужен всегда: по нему приложение получает список
-         * аудиодорожек. Звук по умолчанию играет телефон (в USB-гарнитуру очков),
-         * поэтому сам плеер в очках аудио не трогает: --no-audio. Вернуть звук в
-         * очках: touch /usrdata/opt/player_audio.glasses */
-        int player_audio = access(PLAYER_AUDIO_FLAG, F_OK) == 0;
-        char *args[13] = {"xreal_miniplay", "--control-fd", control, "--status-fd",
-                          telemetry, "--start-ms", seek, "--report-audio"};
-        int argc = 8;
-        if (!player_audio) args[argc++] = "--no-audio";
+        /* Android decodes streamed audio and sends it to the selected output. */
+        char *args[14] = {"xreal_miniplay", "--control-fd", control, "--status-fd",
+                          telemetry, "--start-ms", seek, "--report-audio", "--no-audio"};
+        int argc = 9;
         if (audio_track) {
             args[argc++] = "--audio-track";
             args[argc++] = track;
