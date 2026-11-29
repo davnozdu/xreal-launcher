@@ -57,29 +57,29 @@ static void append(char *text, const char *glyph) {
     text[len + add] = '\0';
 }
 
+#define KB_HEIGHT_PCT 25   /* доля высоты экрана под клавиатуру */
+
 static void draw_keyboard(struct osd *d, int lang, int row, int col, const char *title, const char *text) {
     const char *const(*layout)[MAXCOLS] = lang ? layout_ru : layout_en;
     int w = d->width, h = d->height;
-    int margin = w / 24;
-    int top = h / 12;
+    int kb_h = h * KB_HEIGHT_PCT / 100;
+    int field_h = h / 18;
+    int top = h - kb_h - field_h;
+    int margin = w / 40;
 
-    osd_box(d, 0, 0, w, h, 8, 8, 12);
+    /* Строка ввода — сразу над клавиатурой, остальной экран не закрываем. */
+    osd_box(d, 0, top, w, field_h, 30, 34, 48);
+    osd_text(d, margin, top + (field_h - 24) / 2, title, 3, 20);
+    int label_w = (int)strlen(title) * 27 + margin * 2;
+    osd_text(d, label_w, top + (field_h - 32) / 2, text, 4, 0);
+    int caret = label_w + (int)strlen(text) * 36 + 4;
+    osd_fill(d, caret, top + 10, 6, field_h - 20, 220);
 
-    /* Заголовок и набранный текст */
-    osd_box(d, 0, 0, w, top / 2, 22, 26, 38);
-    osd_text(d, margin, (top / 2 - 16) / 2, title, 2, 40);
-
-    osd_box(d, margin, top / 2 + 20, w - 2 * margin, top / 2, 30, 34, 48);
-    osd_text(d, margin + 20, top / 2 + 20 + (top / 2 - 32) / 2, text, 4, 0);
-    if ((int)strlen(text) < 40) {
-        int caret = margin + 20 + (int)strlen(text) * 36 + 6;
-        osd_fill(d, caret, top / 2 + 20 + 8, 6, (int)(top / 2) - 16, 200);
-    }
-
-    /* Клавиши: строки снизу вверх */
+    /* Клавиши */
+    osd_box(d, 0, top + field_h, w, kb_h, 16, 18, 26);
     int cell_w = (w - 2 * margin) / MAXCOLS;
-    int cell_h = (h - top * 2) / ROWS;
-    int base_y = h - cell_h * ROWS;
+    int cell_h = kb_h / ROWS;
+    int base_y = top + field_h;
 
     for (int r = 0; r < ROWS; r++) {
         int len = row_len(layout[r]);
@@ -89,10 +89,10 @@ static void draw_keyboard(struct osd *d, int lang, int row, int col, const char 
             int x = x0 + c * cell_w;
             int y = base_y + r * cell_h;
             int sel = (r == row && c == col);
-            osd_box(d, x + 3, y + 3, cell_w - 6, cell_h - 6,
+            osd_box(d, x + 2, y + 2, cell_w - 4, cell_h - 4,
                     sel ? 120 : 34, sel ? 170 : 40, sel ? 240 : 56);
             const char *g = layout[r][c];
-            int scale = strlen(g) > 1 ? 2 : 4;
+            int scale = strlen(g) > 1 ? 2 : 3;
             int gw = (int)strlen(g) * (8 * scale + scale);
             int gy = y + (cell_h - 8 * scale) / 2;
             osd_text(d, x + (cell_w - gw) / 2, gy, g, scale, 0);
@@ -101,6 +101,8 @@ static void draw_keyboard(struct osd *d, int lang, int row, int col, const char 
 }
 
 void draw_keyboard_preview(struct osd *d, const char *title, const char *text) {
+    osd_box(d, 0, 0, d->width, d->height, 8, 8, 12);
+    osd_text(d, d->width / 40, d->height / 24, "keyboard preview: 25% of the screen", 2, 40);
     draw_keyboard(d, 0, 3, 0, title, text);
 }
 
