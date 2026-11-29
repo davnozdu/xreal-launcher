@@ -26,9 +26,18 @@ jobs:
           sha256sum dist/xreal_launcher > dist/SHA256SUMS.txt
           cat dist/SHA256SUMS.txt
 
+      - name: Build audq (USB-headset audio activation)
+        run: |
+          python3 build_audq.py --clang clang --output dist/audq
+          file dist/audq
+          readelf -d dist/audq | grep -E "NEEDED|RPATH|RUNPATH"
+          sha256sum dist/audq >> dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
+
       - uses: actions/upload-artifact@v4
         with:
           name: xreal-launcher-arm64
           path: |
             dist/xreal_launcher
+            dist/audq
             dist/SHA256SUMS.txt

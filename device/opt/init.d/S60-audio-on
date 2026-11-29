@@ -1,0 +1,6 @@
+#!/bin/sh
+# S60-audio-on — звук для режима «обычная USB-гарнитура».
+# Хост не отдаёт DP-видео, поэтому штатный усилитель очков не включается;
+# демон /usrdata/opt/audiod.sh держит его включённым и лечит залипший XRUN.
+# Выключить: touch /usrdata/opt/audiod.off
+exec /usrdata/opt/audiod.sh

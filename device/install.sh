@@ -15,6 +15,7 @@ B=/usrdata/opt
 HERE=$(cd "$(dirname "$0")" && pwd)
 LAUNCHER=""
 PLAYER=""
+AUDQ=""
 NO_PLAYER=0
 RESTART=1
 say() { echo "install: $*"; }
@@ -33,6 +34,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --launcher) LAUNCHER=$2; shift 2 ;;
         --player) PLAYER=$2; shift 2 ;;
+        --audq) AUDQ=$2; shift 2 ;;
         --no-player) NO_PLAYER=1; shift ;;
         --no-restart) RESTART=0; shift ;;
         *) shift ;;
@@ -49,6 +51,17 @@ done
 cp -f "$HERE/opt/lib/scan_apps.sh" "$B/lib/scan_apps.sh" && chmod +x "$B/lib/scan_apps.sh"
 cp -f "$HERE/opt/init.d/S45-net" "$B/init.d/S45-net" && chmod +x "$B/init.d/S45-net"
 cp -f "$HERE/opt/init.d/S50-launcher" "$B/init.d/S50-launcher" && chmod +x "$B/init.d/S50-launcher"
+# звук для режима обычной USB-гарнитуры: усилитель очков сам не включается
+cp -f "$HERE/opt/audiod.sh" "$B/audiod.sh" && chmod +x "$B/audiod.sh" || exit 1
+cp -f "$HERE/opt/audio_on.sh" "$B/audio_on.sh" && chmod +x "$B/audio_on.sh" || exit 1
+cp -f "$HERE/opt/init.d/S60-audio-on" "$B/init.d/S60-audio-on" && chmod +x "$B/init.d/S60-audio-on"
+if [ -n "$AUDQ" ] && [ -f "$AUDQ" ]; then
+    cp -f "$AUDQ" "$B/bin/audq" && chmod +x "$B/bin/audq" && say "audq installed"
+elif [ -x "$B/bin/audq" ]; then
+    say "audq kept from the previous install"
+else
+    say "NOTE: no audq binary (--audq) — звук в режиме гарнитуры сам не включится"
+fi
 
 mkdir -p "$B/packages/netstatus"
 cp -f "$HERE/opt/packages/netstatus/app.conf" "$B/packages/netstatus/app.conf"
@@ -115,6 +128,7 @@ if [ "$RESTART" = 1 ]; then
     rm -f /tmp/net.pid
     "$B/bin/optctl" start S45-net >/dev/null 2>&1
     "$B/bin/optctl" start S50-launcher >/dev/null 2>&1
+    "$B/bin/optctl" start S60-audio-on >/dev/null 2>&1
     say "services restarted"
 fi
 
