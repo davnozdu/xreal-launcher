@@ -259,8 +259,6 @@ static void answer(struct stream_server *s, int64_t now) {
     } else if (!strcmp(operation, "RETRY") && !argument) {
         if (s->status.reserved == STREAM_NEEDS_SCALE) snprintf(reply, sizeof(reply), "RETRY SCALE\n");
         if (s->status.reserved == STREAM_NEEDS_CODEC) snprintf(reply, sizeof(reply), "RETRY CODEC\n");
-        if (s->status.reserved == STREAM_NEEDS_SMALLER_FRAME)
-            snprintf(reply, sizeof(reply), "RETRY SMALLER\n");
         goto send_reply;
     } else if (!strcmp(operation, "TRACKS") && parse_value(argument, STREAM_MAX_AUDIO_TRACKS, &value)) {
         s->last_contact = now;

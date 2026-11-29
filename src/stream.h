@@ -18,7 +18,7 @@ struct stream_status {
     int32_t seekable, reserved;
 };
 enum { STREAM_AUDIO_INFO = -1, STREAM_MAX_AUDIO_TRACKS = 32 };
-enum { STREAM_NEEDS_SCALE = 1, STREAM_NEEDS_CODEC = 2, STREAM_NEEDS_SMALLER_FRAME = 3 };
+enum { STREAM_NEEDS_SCALE = 1, STREAM_NEEDS_CODEC = 2 };
 struct stream_audio_info {
     char language[8], title[24];
     int32_t ordinal, kind;
