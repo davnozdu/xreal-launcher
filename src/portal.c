@@ -267,7 +267,7 @@ static struct layout make_layout(struct osd *d) {
     return l;
 }
 
-static void draw_portal(struct osd *d, int count, int cursor, int first_line) {
+static void draw_portal(struct osd *d, int count, int cursor) {
     struct layout l = make_layout(d);
     osd_box(d, 0, 0, d->width, d->height, 8, 8, 12);
 
@@ -333,7 +333,7 @@ int portal_screen(struct osd *d, int kfd, char *action, __SIZE_TYPE__ action_sz)
 
     plog("cards=%d from %s, first='%s'", count, CARDS_PATH, count > 0 ? cards[0].title : "-");
 
-    draw_portal(d, count, cursor, count > 0);
+    draw_portal(d, count, cursor);
     osd_present(d);
 
     int alt_taps = 0;
@@ -392,7 +392,7 @@ int portal_screen(struct osd *d, int kfd, char *action, __SIZE_TYPE__ action_sz)
         }
 
         if (dirty) {
-            draw_portal(d, count, cursor, count > 0);
+            draw_portal(d, count, cursor);
             osd_present(d);
         }
     }
