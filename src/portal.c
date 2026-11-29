@@ -12,6 +12,7 @@
 
 #include <fcntl.h>
 #include <linux/input.h>
+#include <stdarg.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -60,6 +61,19 @@ struct thumb {
     int w, h;
     uint16_t *px;
 };
+
+/* Пишем в тот же лог, что и лаунчер: stdout у демона уходит в /dev/null. */
+static void plog(const char *fmt, ...) {
+    va_list ap;
+    FILE *f = fopen("/usrdata/opt/var/log/launcher.log", "a");
+    if (!f) return;
+    fprintf(f, "[portal] ");
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fprintf(f, "\n");
+    fclose(f);
+}
 
 static int64_t now_ms(void) {
     struct timespec ts;
@@ -262,13 +276,13 @@ static void draw_portal(struct osd *d, int count, int cursor, int first_line) {
     char page[48];
     int pages = count > 0 ? (count + l.per_page - 1) / l.per_page : 1;
     int cur_page = count > 0 ? cursor / l.per_page + 1 : 1;
-    snprintf(page, sizeof(page), "%d/%d   %d %s", cur_page, pages, count, first_line ? "cards" : "");
+    snprintf(page, sizeof(page), "%d/%d  %d cards", cur_page, pages, count);
     osd_text(d, d->width - l.x0 - (int)strlen(page) * 18, (d->height / 14 - 16) / 2, page, 2, 40);
 
     if (count == 0) {
         osd_text(d, l.x0, d->height / 3, "NO CARDS", 3, 12);
-        osd_text(d, l.x0, d->height / 3 + 40, CARDS_PATH, 2, 48);
-        osd_text(d, l.x0, d->height / 3 + 70, "put cards.tsv + images there", 2, 48);
+        osd_text(d, l.x0, d->height / 3 + 40, "cards.tsv is missing or empty", 2, 48);
+        osd_text(d, l.x0, d->height / 3 + 70, "/usrdata/opt/var/portal", 2, 48);
     }
 
     int page_start = count > 0 ? (cursor / l.per_page) * l.per_page : 0;
@@ -305,7 +319,7 @@ static void draw_portal(struct osd *d, int count, int cursor, int first_line) {
 
     osd_box(d, 0, d->height - d->height / 22, d->width, d->height / 22, 22, 26, 38);
     osd_text(d, l.x0, d->height - d->height / 22 + (d->height / 22 - 16) / 2,
-             "+/- move   ALT=open   2xALT close", 2, 40);
+             "+/-  move     ALT  open     2x ALT  close", 2, 40);
 }
 
 /* ------------------------------------------------------------------- main */
@@ -317,8 +331,7 @@ int portal_screen(struct osd *d, int kfd, char *action, __SIZE_TYPE__ action_sz)
     int result = 0;
     cache_reset();
 
-    printf("[portal] %d cards from %s\n", count, CARDS_PATH);
-    fflush(stdout);
+    plog("cards=%d from %s, first='%s'", count, CARDS_PATH, count > 0 ? cards[0].title : "-");
 
     draw_portal(d, count, cursor, count > 0);
     osd_present(d);
@@ -327,15 +340,25 @@ int portal_screen(struct osd *d, int kfd, char *action, __SIZE_TYPE__ action_sz)
     long long alt_deadline = 0;
     int64_t now = 0;
 
+    int64_t last_event = now_ms();
     while (1) {
         struct pollfd p = {.fd = kfd, .events = POLLIN};
-        int ready = poll(&p, 1, 80);
+        int ready = poll(&p, 1, 250);
         int dirty = 0;
+
+        /* страховка: если устройство отдано другому процессу, страница не должна
+         * висеть с мёртвыми кнопками — уходим по простою */
+        if (now_ms() - last_event > 20000) {
+            plog("no key events for 20 s, closing");
+            goto done;
+        }
 
         if (ready > 0) {
             struct input_event ev;
             while (read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
                 if (ev.type != EV_KEY) continue;
+                last_event = now_ms();
+                plog("key %d value %d cursor=%d", ev.code, ev.value, cursor);
                 if (ev.code == KEY_CODE_MODE && ev.value == 1) {
                     if (count > 0 && cards[cursor].action[0]) {
                         copy_field(action, (size_t)action_sz, cards[cursor].action);

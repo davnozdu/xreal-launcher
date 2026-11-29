@@ -1,5 +1,7 @@
-# Портал: заголовок <TAB> подпись <TAB> действие <TAB> картинка
-# действие: video:<url|путь>  url:<адрес>  app:<команда>  none
-Видео	пример карточки	video:none	 
-Афиша	картинка подхватится после sync	none	
-Музыка	локальные файлы	app:/usrdata/opt/bin/exec.sh	 
+# Portal cards: title <TAB> subtitle <TAB> action <TAB> image
+# action: video:<url|path>   url:<http address>   app:<command>   none
+Video	example card	video:none	img/pic1.jpg
+Poster	test picture	app:/usrdata/opt/bin/portal-demo.sh	img/pic2.jpg
+Nature	third card	none	img/pic3.jpg
+City	fourth card	none	img/pic4.jpg
+No picture	placeholder	none	

@@ -515,8 +515,11 @@ static void open_menu(int kfd, struct app_entry *apps, int *selected) {
         if (chosen.exec[0] == '@') {
             /* builtin page: the launcher keeps the display and draws it itself */
             if (osd_open(&display, g_cfg.rgb565) == 0) {
-                keys_grab(kfd);
-                if (!strcmp(chosen.exec, "@portal")) {
+                int grab = keys_grab(kfd);
+                log_msg("builtin page %s: grab=%d", chosen.exec, grab);
+                if (grab != 0) {
+                    osd_close(&display);
+                } else if (!strcmp(chosen.exec, "@portal")) {
                     char action[256] = {0};
                     int picked = portal_screen(&display, kfd, action, sizeof(action));
                     keys_ungrab(kfd);
