@@ -46,7 +46,7 @@ done
 
 mkdir -p "$B/bin" "$B/lib" "$B/init.d" "$B/packages" "$B/apps" "$B/var/log"
 
-for f in net.sh udhcpc.script net-event.sh; do
+for f in net.sh udhcpc.script net-event.sh airmouse.sh; do
     cp -f "$HERE/opt/$f" "$B/$f" && chmod +x "$B/$f" || exit 1
 done
 cp -f "$HERE/opt/lib/scan_apps.sh" "$B/lib/scan_apps.sh" && chmod +x "$B/lib/scan_apps.sh"
@@ -72,8 +72,9 @@ if [ -d "$HERE/opt/apps" ]; then
     done
 fi
 
-mkdir -p "$B/packages/netstatus"
+mkdir -p "$B/packages/netstatus" "$B/packages/airmouse"
 cp -f "$HERE/opt/packages/netstatus/app.conf" "$B/packages/netstatus/app.conf"
+cp -f "$HERE/opt/packages/airmouse/app.conf" "$B/packages/airmouse/app.conf"
 
 # AirMouse conf: only on first install, tuned values stay
 if [ ! -f "$B/var/airmouse.conf" ] && [ -f "$HERE/opt/var/airmouse.conf" ]; then

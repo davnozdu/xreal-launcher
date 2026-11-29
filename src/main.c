@@ -43,6 +43,7 @@
 struct config {
     int clicks_menu;
     int clicks_reboot;
+    int clicks_airmouse;
     int settle_ms;
     int pause_pilot;
     int rgb565;
@@ -52,7 +53,7 @@ struct config {
 };
 
 static struct config g_cfg = {
-    .clicks_menu = 4, .clicks_reboot = 6, .settle_ms = 900,
+    .clicks_menu = 4, .clicks_reboot = 6, .clicks_airmouse = 5, .settle_ms = 900,
     .pause_pilot = 1, .rgb565 = 1, .window_percent = 50,
     .gesture_key = 373,   /* center button opens the menu */
     .menu_key = 431,      /* inside the menu: 1 tap = OK, 2 taps = close */
@@ -146,6 +147,7 @@ static void load_config(void) {
         int value = (int)strtol(eq + 1, NULL, 10);
         if (!strcmp(line, "clicks_menu") && value >= 2) g_cfg.clicks_menu = value;
         else if (!strcmp(line, "clicks_reboot") && value >= 3) g_cfg.clicks_reboot = value;
+        else if (!strcmp(line, "clicks_airmouse") && value >= 3) g_cfg.clicks_airmouse = value;
         else if ((!strcmp(line, "settle_ms") || !strcmp(line, "tap_gap_ms") || !strcmp(line, "tap_window_ms")) && value >= 300)
             g_cfg.settle_ms = value;
         else if (!strcmp(line, "pause_pilot")) g_cfg.pause_pilot = value ? 1 : 0;
@@ -567,7 +569,7 @@ int main(int argc, char **argv) {
     int64_t last_tap = 0;
 
     log_msg("started (menu=%d clicks, reboot=%d clicks, gesture key=%d, menu key=%d, settle=%d ms)",
-            g_cfg.clicks_menu, g_cfg.clicks_reboot, g_cfg.gesture_key, g_cfg.menu_key, g_cfg.settle_ms);
+            g_cfg.clicks_menu, g_cfg.clicks_reboot, g_cfg.clicks_airmouse, g_cfg.gesture_key, g_cfg.menu_key, g_cfg.settle_ms);
     while (!g_stop) {
         int down = keys_is_down(fd, g_cfg.gesture_key);
         int64_t now = now_ms();
@@ -596,6 +598,10 @@ int main(int argc, char **argv) {
                 reboot_now();
             } else if (series == g_cfg.clicks_menu && !stream.player) {
                 open_menu(fd, apps, &selected);
+            } else if (series == g_cfg.clicks_airmouse) {
+                char out[256] = {0};
+                run_capture("/usrdata/opt/bin/airmouse.sh", "", out, sizeof(out));
+                log_msg("airmouse hotkey: %s", out[0] ? out : "done");
             } else {
                 log_msg("series of %d ignored", series);
             }
