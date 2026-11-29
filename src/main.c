@@ -568,7 +568,7 @@ int main(int argc, char **argv) {
     int64_t first_tap = 0;
     int64_t last_tap = 0;
 
-    log_msg("started (menu=%d clicks, reboot=%d clicks, gesture key=%d, menu key=%d, settle=%d ms)",
+    log_msg("started (menu=%d clicks, reboot=%d clicks, airmouse=%d clicks, gesture key=%d, menu key=%d, settle=%d ms)",
             g_cfg.clicks_menu, g_cfg.clicks_reboot, g_cfg.clicks_airmouse, g_cfg.gesture_key, g_cfg.menu_key, g_cfg.settle_ms);
     while (!g_stop) {
         int down = keys_is_down(fd, g_cfg.gesture_key);
