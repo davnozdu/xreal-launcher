@@ -39,6 +39,7 @@
 
 #define CONF_PATH "/usrdata/xreal_launcher.conf"
 #define MENU_LIST "/usrdata/opt/var/menu.list"
+#define KB_REQ "/usrdata/opt/var/kb.req"
 #define MENU_MARK "/usrdata/opt/var/menu.open"
 #define SCAN_SCRIPT "/usrdata/opt/lib/scan_apps.sh"
 #define LOG_PATH "/usrdata/opt/var/log/launcher.log"
@@ -66,6 +67,7 @@ static struct config g_cfg = {
 };
 
 static volatile sig_atomic_t g_stop = 0;
+static int64_t g_next_kb_check = 0;
 static pid_t g_pilot_pid = -1;
 
 static int64_t now_ms(void) {
@@ -554,6 +556,63 @@ static void open_menu(int kfd, struct app_entry *apps, int *selected) {
     log_msg("menu closed");
 }
 
+/* Клавиатура по запросу: любой процесс (скрипт, будущий браузер) кладёт файл
+ * /usrdata/opt/var/kb.req со строкой "заголовок|начальный текст|файл-ответа",
+ * лаунчер рисует клавиатуру, забирает кнопки и пишет результат в файл-ответ. */
+static void serve_keyboard_request(int kfd) {
+    if (access(KB_REQ, F_OK) != 0) return;
+
+    char line[512] = {0};
+    FILE *f = fopen(KB_REQ, "r");
+    if (f) {
+        if (!fgets(line, sizeof(line), f)) line[0] = '\0';
+        fclose(f);
+    }
+    unlink(KB_REQ);
+    size_t len = strlen(line);
+    while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+
+    char *title = line, *initial = (char *)"", *resp = (char *)"";
+    char *p1 = strchr(line, '|');
+    if (p1) {
+        *p1 = '\0';
+        initial = p1 + 1;
+        char *p2 = strchr(initial, '|');
+        if (p2) {
+            *p2 = '\0';
+            resp = p2 + 1;
+        }
+    }
+    log_msg("keyboard: request title='%s' initial='%s' resp='%s'", title, initial, resp);
+
+    struct osd display;
+    if (osd_open(&display, g_cfg.rgb565) != 0) {
+        log_msg("keyboard: osd open failed");
+        return;
+    }
+    pause_pilot();
+    if (keys_grab(kfd) != 0) {
+        log_msg("keyboard: event0 busy, request dropped");
+        osd_close(&display);
+        resume_pilot();
+        return;
+    }
+    char out[96] = {0};
+    int ok = keyboard_run(&display, kfd, title[0] ? title : "TEXT", initial, out, sizeof(out));
+    keys_ungrab(kfd);
+    osd_close(&display);
+    resume_pilot();
+
+    if (resp[0]) {
+        FILE *rf = fopen(resp, "w");
+        if (rf) {
+            fprintf(rf, "%s\n", ok ? out : "");
+            fclose(rf);
+        }
+    }
+    log_msg("keyboard: done ok=%d text='%s'", ok, out);
+}
+
 /* --------------------------------------------------------------- snapshot */
 
 /* Снимок экрана в BMP: рисуем тот же кадр в обычную память. Нужен, чтобы
@@ -751,6 +810,10 @@ int main(int argc, char **argv) {
             } else {
                 log_msg("series of %d ignored", series);
             }
+        }
+        if (now_ms() >= g_next_kb_check) {
+            g_next_kb_check = now_ms() + 200;
+            serve_keyboard_request(fd);
         }
         usleep(12000);
     }

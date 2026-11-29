@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define ROWS 5
@@ -33,6 +34,13 @@ static const char *const layout_ru[ROWS][MAXCOLS] = {
     {"1", "2", "3", "4", "5", "6", "7", "8", "9", "0", ":", "/", "-"},
     {"SP", "DEL", "OK", "EN", "ESC", NULL},
 };
+
+/* время в миллисекундах (монотонное) */
+static int64_t now_ms_kb(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 
 static int row_len(const char *const row[MAXCOLS]) {
     int n = 0;
@@ -120,6 +128,7 @@ int keyboard_run(struct osd *d, int kfd, const char *title, const char *initial,
 
     int lang = 0;   /* 0 = EN, 1 = RU */
     int row = 0, col = 0;
+    int64_t start = now_ms_kb();
     draw_keyboard(d, lang, row, col, title, text);
     osd_present(d);
 
@@ -133,6 +142,7 @@ int keyboard_run(struct osd *d, int kfd, const char *title, const char *initial,
             struct input_event ev;
             while (read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
                 if (ev.type != EV_KEY || (ev.value != 1 && ev.value != 0)) continue;
+                start = now_ms_kb();
                 const char *const(*layout)[MAXCOLS] = lang ? layout_ru : layout_en;
                 int len = row_len(layout[row]);
 
@@ -161,6 +171,11 @@ int keyboard_run(struct osd *d, int kfd, const char *title, const char *initial,
                     dirty = 1;
                 }
             }
+        }
+
+        /* самозакрытие: 45 секунд без нажатий */
+        if (now_ms_kb() - start > 45000) {
+            done = 0;
         }
 
         if (done >= 0) {

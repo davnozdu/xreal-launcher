@@ -46,7 +46,7 @@ done
 
 mkdir -p "$B/bin" "$B/lib" "$B/init.d" "$B/packages" "$B/apps" "$B/var/log"
 
-for f in net.sh udhcpc.script net-event.sh airmouse.sh portal-sync.sh portal-browser.sh portal-demo.sh; do
+for f in net.sh udhcpc.script net-event.sh airmouse.sh portal-sync.sh portal-browser.sh portal-demo.sh kb-ask.sh; do
     cp -f "$HERE/opt/$f" "$B/$f" && chmod +x "$B/$f" || exit 1
 done
 cp -f "$HERE/opt/lib/scan_apps.sh" "$B/lib/scan_apps.sh" && chmod +x "$B/lib/scan_apps.sh"
