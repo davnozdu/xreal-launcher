@@ -8,7 +8,7 @@
 #   ./device/install-linux.sh --no-player                      # launcher only
 #
 # By default it downloads the newest GitHub releases:
-#   davnozdu/xreal-launcher        -> xreal_launcher
+#   davnozdu/xreal-launcher        -> xreal_launcher, audq
 #   davnozdu/xreal-one-pro-player  -> xreal_miniplay
 # both verified against the SHA256SUMS.txt asset of the same release.
 #
@@ -22,12 +22,14 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 REPO_LAUNCHER=davnozdu/xreal-launcher
 REPO_PLAYER=davnozdu/xreal-one-pro-player
 ASSET_LAUNCHER=xreal_launcher
+ASSET_AUDQ=audq
 ASSET_PLAYER=xreal_miniplay
 
 HOST=root@169.254.1.1
 PORT=22
 KEY=${XREAL_KEY:-$HOME/.ssh/xreal_onepro_rsa}
 LAUNCHER=""
+AUDQ=""
 PLAYER=""
 NO_PLAYER=0
 TAG=""
@@ -43,6 +45,7 @@ while [ $# -gt 0 ]; do
         -p|--port) PORT=$2; shift 2 ;;
         -k|--key) KEY=$2; shift 2 ;;
         --launcher) LAUNCHER=$2; shift 2 ;;
+        --audq) AUDQ=$2; shift 2 ;;
         --player) PLAYER=$2; shift 2 ;;
         --no-player) NO_PLAYER=1; shift ;;
         --tag) TAG=$2; shift 2 ;;
@@ -132,6 +135,13 @@ if [ -z "$LAUNCHER" ]; then
     LAUNCHER=$TMP/$ASSET_LAUNCHER
     grab "$REPO_LAUNCHER" "$ASSET_LAUNCHER" "$LAUNCHER"
 fi
+if [ -z "$AUDQ" ]; then
+    AUDQ=$TMP/$ASSET_AUDQ
+    if ! ( grab "$REPO_LAUNCHER" "$ASSET_AUDQ" "$AUDQ" ); then
+        say "audq unavailable in the selected release"
+        AUDQ=""
+    fi
+fi
 if [ "$NO_PLAYER" = 0 ] && [ -z "$PLAYER" ]; then
     PLAYER=$TMP/$ASSET_PLAYER
     # the player repo is private: without gh/token this 404s, and that must not
@@ -163,6 +173,10 @@ ARGS=""
 if [ -n "$LAUNCHER" ]; then
     copy "$LAUNCHER" "$STAGE/xreal_launcher"
     ARGS="--launcher $STAGE/xreal_launcher"
+fi
+if [ -n "$AUDQ" ]; then
+    copy "$AUDQ" "$STAGE/audq"
+    ARGS="$ARGS --audq $STAGE/audq"
 fi
 if [ "$NO_PLAYER" = 1 ]; then
     ARGS="$ARGS --no-player"

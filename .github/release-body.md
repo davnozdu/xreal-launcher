@@ -1,9 +1,9 @@
-## XREAL Launcher 0.2.0
+## XREAL Launcher 0.2.1
 
-- Приём локального и сетевого видео от XREAL Stream по USB.
-- Команды паузы, продолжения, перемотки, громкости и остановки. Плеер сообщает Android разрешение, длительность и позицию.
-- Прямое USB-соединение с Android работает с выключенной раздачей интернета. Сетевые скрипты быстрее реагируют на переключение раздачи и проверяют наличие ответа от сети.
+- Запускает MiniPlay в режиме видео по USB. Звук воспроизводит Android через выбранный аудиовыход.
+- При выводе звука на очки `audiod.sh` и `audq` автоматически включают USB‑аудиотракт.
+- В архивах `xreal-device-scripts-v0.2.1` находятся установщики для macOS, Linux и Windows. Они загружают и устанавливают `xreal_launcher`, `audq` и `xreal_miniplay`. Для скачивания MiniPlay войдите в GitHub через `gh auth login` с аккаунта, у которого есть доступ к репозиторию.
 
-Для потокового воспроизведения установите также [XREAL MiniPlay v0.2.0](https://github.com/davnozdu/xreal-one-pro-player/releases/tag/v0.2.0) и [XREAL Stream v0.2.0](https://github.com/davnozdu/xreal-android-companion/releases/tag/v0.2.0). Установщики из каталога `device/` принимают `--tag v0.2.0` на macOS и Linux или `-Tag v0.2.0` в PowerShell. Для скачивания плеера нужен вход в GitHub через `gh auth login`.
+Для USB‑стриминга используйте [XREAL MiniPlay v0.2.1](https://github.com/davnozdu/xreal-one-pro-player/releases/tag/v0.2.1) и [XREAL Stream v0.2.1](https://github.com/davnozdu/xreal-android-companion/releases/tag/v0.2.1). Версию можно зафиксировать через `--tag v0.2.1` на macOS и Linux или `-Tag v0.2.1` в PowerShell.
 
-`xreal_launcher` — исполняемый файл для XREAL One Pro (ARM64). Сетевые скрипты и установщики доступны в [scripts-v1.2](https://github.com/davnozdu/xreal-launcher/releases/tag/scripts-v1.2).
+Бинарники собраны для XREAL One Pro (ARM64). Контрольные суммы бинарников и архивов указаны в `SHA256SUMS.txt`.

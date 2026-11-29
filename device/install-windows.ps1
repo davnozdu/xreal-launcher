@@ -7,7 +7,7 @@
 #   .\device\install-windows.ps1 -NoPlayer                        # launcher only
 #
 # By default it downloads the newest GitHub releases:
-#   davnozdu/xreal-launcher        -> xreal_launcher
+#   davnozdu/xreal-launcher        -> xreal_launcher, audq
 #   davnozdu/xreal-one-pro-player  -> xreal_miniplay
 # both verified against the SHA256SUMS.txt asset of the same release.
 #
@@ -24,7 +24,8 @@ param(
     [string]$Player = "",
     [switch]$NoPlayer,
     [string]$Tag = "",
-    [switch]$NoVerify
+    [switch]$NoVerify,
+    [string]$Audq = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -32,6 +33,7 @@ $ErrorActionPreference = "Stop"
 $RepoLauncher = "davnozdu/xreal-launcher"
 $RepoPlayer = "davnozdu/xreal-one-pro-player"
 $AssetLauncher = "xreal_launcher"
+$AssetAudq = "audq"
 $AssetPlayer = "xreal_miniplay"
 $Stage = "/tmp/xl-deploy"
 
@@ -144,6 +146,13 @@ try {
         $Launcher = Join-Path $Tmp $AssetLauncher
         Grab $RepoLauncher $AssetLauncher $Launcher
     }
+    if (-not $Audq) {
+        $Audq = Join-Path $Tmp $AssetAudq
+        try { Grab $RepoLauncher $AssetAudq $Audq } catch {
+            Write-Host "install: audq unavailable in the selected release - $_"
+            $Audq = ""
+        }
+    }
     if (-not $NoPlayer -and -not $Player) {
         $Player = Join-Path $Tmp $AssetPlayer
         try { Grab $RepoPlayer $AssetPlayer $Player } catch {
@@ -166,6 +175,10 @@ try {
     if ($Launcher) {
         Copy-ToGlasses $Launcher "$Stage/xreal_launcher"
         $installArgs = "--launcher $Stage/xreal_launcher"
+    }
+    if ($Audq) {
+        Copy-ToGlasses $Audq "$Stage/audq"
+        $installArgs = "$installArgs --audq $Stage/audq"
     }
     if ($NoPlayer) {
         $installArgs = "$installArgs --no-player"

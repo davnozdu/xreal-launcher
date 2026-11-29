@@ -28,13 +28,30 @@ jobs:
         run: |
           python3 build.py --clang clang --output dist/xreal_launcher
           file dist/xreal_launcher
-          sha256sum dist/xreal_launcher > dist/SHA256SUMS.txt
+          python3 build_audq.py --clang clang --output dist/audq
+          file dist/audq
+
+      - name: Archive device installers
+        run: |
+          set -euo pipefail
+          label="xreal-device-scripts-${GITHUB_REF_NAME}"
+          mkdir -p dist/pkg/xreal-device-scripts
+          cp -R device/. dist/pkg/xreal-device-scripts/
+          chmod +x dist/pkg/xreal-device-scripts/*.sh dist/pkg/xreal-device-scripts/opt/*.sh \
+                   dist/pkg/xreal-device-scripts/opt/init.d/* dist/pkg/xreal-device-scripts/opt/lib/*.sh
+          (cd dist/pkg && tar czf "../$label.tar.gz" xreal-device-scripts)
+          (cd dist/pkg && zip -qr "../$label.zip" xreal-device-scripts)
+          (cd dist && sha256sum xreal_launcher audq "$label.tar.gz" "$label.zip" > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
+          fail_on_unmatched_files: true
           files: |
             dist/xreal_launcher
+            dist/audq
+            dist/xreal-device-scripts-*.tar.gz
+            dist/xreal-device-scripts-*.zip
             dist/SHA256SUMS.txt
           body_path: .github/release-body.md
