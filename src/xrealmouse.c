@@ -7,6 +7,7 @@
  *
  * Запускается из меню лаунчера (пункт airmouse), останавливается SIGTERM.
  */
+#include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -43,6 +44,8 @@ struct input_event {
 
 static double g_speed = PX_PER_DEG;  /* px/град */
 static double g_accel = 1.0;         /* 0 = линейно, 1..3 = усиление до (1+accel)x */
+static int g_stop_pilot = 1;        /* пока режим включён, Pilot не должен ловить кнопки */
+static volatile int g_quit = 0;
 static double g_invert_x = 1.0;
 static double g_invert_y = 1.0;
 static volatile int g_reload = 0;
@@ -126,10 +129,35 @@ static void load_conf(void) {
     }
     printf("[xrealmouse] conf: speed=%.1f accel=%.2f invert=%+.0f/%+.0f\n",
            g_speed, g_accel, g_invert_x, g_invert_y);
+    printf("[xrealmouse] stop_pilot=%d\n", g_stop_pilot);
     fflush(stdout);
 }
 static double dclamp(double x, double lo, double hi) {
     return x < lo ? lo : (x > hi ? hi : x);
+}
+
+/* Pilot — системный UI очков: он тоже читает кнопки, из-за этого клики дерутся.
+ * На время режима держим его на SIGSTOP, повторяя попытку раз в секунду. */
+static void pilot_signal(int sig) {
+    DIR *d = opendir("/proc");
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/%s/comm", e->d_name);
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) continue;
+        char comm[32];
+        ssize_t n = read(fd, comm, sizeof(comm) - 1);
+        close(fd);
+        if (n <= 0) continue;
+        comm[n] = 0;
+        if (strncmp(comm, "pilot", 5) == 0) {
+            kill((pid_t)strtol(e->d_name, NULL, 10), sig);
+        }
+    }
+    closedir(d);
 }
 
 static void hid_open(void) {
@@ -264,12 +292,25 @@ static void on_hup(int sig) {
     g_reload = 1;
 }
 
+static void on_term(int sig) {
+    (void)sig;
+    g_quit = 1;
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     (void)argv;
 
     load_conf();
     signal(SIGHUP, on_hup);
+    signal(SIGTERM, on_term);
+    signal(SIGINT, on_term);
+
+    if (g_stop_pilot) {
+        pilot_signal(SIGSTOP);
+        printf("[xrealmouse] pilot paused\n");
+        fflush(stdout);
+    }
 
     if (g_verbose) {
         printf("[xrealmouse] start\n");
@@ -316,12 +357,21 @@ int main(int argc, char **argv) {
     pfd.fd = kfd;
     pfd.events = POLLIN;
 
+    int tick = 0;
     for (;;) {
+        if (g_quit) break;
+
         int pr = kfd >= 0 ? poll(&pfd, 1, FLUSH_US / 1000) : (usleep(FLUSH_US), 0);
 
         if (g_reload) {
             g_reload = 0;
             load_conf();
+        }
+
+        /* раз в секунду: Pilot мог проснуться (лаунчер делает SIGCONT) */
+        if (g_stop_pilot && ++tick >= 125) {
+            tick = 0;
+            pilot_signal(SIGSTOP);
         }
 
         if (pr > 0 && (pfd.revents & POLLIN)) {
@@ -348,6 +398,12 @@ int main(int argc, char **argv) {
         flush_motion(0);
     }
 
+    if (g_stop_pilot) {
+        pilot_signal(SIGCONT);
+        printf("[xrealmouse] pilot resumed\n");
+    }
     if (imu_stop) imu_stop();
+    printf("[xrealmouse] stop\n");
+    fflush(stdout);
     return 0;
 }
