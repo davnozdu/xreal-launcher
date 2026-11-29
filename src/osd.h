@@ -36,6 +36,7 @@ struct osd {
     int rgb565;
     uint32_t frame_bytes;
     int pool, num_buffers, allocated, enabled, current;
+    int headless;   /* 1 = рисуем в обычную память, на экран не выводим */
     int (*destroy_pool)(int);
     int (*free_frame)(struct display_frame *);
     int (*disable_channel)(int, int);
@@ -48,6 +49,8 @@ struct osd {
 };
 
 int osd_open(struct osd *d, int rgb565);
+/* Отрисовка в обычную память (снимок): слои и панель не трогаются. */
+void osd_init_headless(struct osd *d, void *buf, int width, int height, int rgb565);
 void osd_close(struct osd *d);
 int osd_present(struct osd *d);
 void osd_fill(struct osd *d, int x, int y, int width, int height, uint8_t shade);

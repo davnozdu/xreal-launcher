@@ -552,6 +552,79 @@ static void open_menu(int kfd, struct app_entry *apps, int *selected) {
     log_msg("menu closed");
 }
 
+/* --------------------------------------------------------------- snapshot */
+
+/* Снимок экрана в BMP: рисуем тот же кадр в обычную память. Нужен, чтобы
+ * проверять раскладку и шрифты без очков на голове. */
+static int write_bmp(const char *path, const uint32_t *px, int w, int h) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    int row = (w * 3 + 3) & ~3;
+    uint32_t data = (uint32_t)row * (uint32_t)h;
+    uint32_t size = 54 + data, off = 54, hsize = 40;
+    int32_t iw = w, ih = h;
+    uint16_t planes = 1, bpp = 24;
+    unsigned char hdr[54];
+    memset(hdr, 0, sizeof(hdr));
+    hdr[0] = 'B'; hdr[1] = 'M';
+    memcpy(hdr + 2, &size, 4);
+    memcpy(hdr + 10, &off, 4);
+    memcpy(hdr + 14, &hsize, 4);
+    memcpy(hdr + 18, &iw, 4);
+    memcpy(hdr + 22, &ih, 4);
+    memcpy(hdr + 26, &planes, 2);
+    memcpy(hdr + 28, &bpp, 2);
+    memcpy(hdr + 34, &data, 4);
+    fwrite(hdr, 1, sizeof(hdr), f);
+
+    unsigned char *line = calloc(1, (size_t)row);
+    if (!line) {
+        fclose(f);
+        return -1;
+    }
+    for (int y = h - 1; y >= 0; y--) {
+        for (int x = 0; x < w; x++) {
+            uint32_t v = px[(size_t)y * w + x];
+            line[x * 3 + 0] = (unsigned char)(v & 0xff);
+            line[x * 3 + 1] = (unsigned char)((v >> 8) & 0xff);
+            line[x * 3 + 2] = (unsigned char)((v >> 16) & 0xff);
+        }
+        fwrite(line, 1, (size_t)row, f);
+    }
+    free(line);
+    fclose(f);
+    return 0;
+}
+
+static int snapshot(const char *what, const char *path) {
+    const int w = OSD_WIDTH, h = OSD_HEIGHT;
+    uint32_t *buf = calloc((size_t)w * h, 4);
+    if (!buf) return 1;
+    struct osd fake;
+    osd_init_headless(&fake, buf, w, h, 0);
+
+    if (!strcmp(what, "portal")) {
+        int count = portal_render(&fake, 0);
+        log_msg("snapshot portal: cards=%d", count);
+    } else if (!strcmp(what, "menu")) {
+        struct app_entry apps[MENU_MAX_APPS];
+        run_scan();
+        int count = menu_load(MENU_LIST, apps, MENU_MAX_APPS);
+        if (count < 0) count = 0;
+        draw_screen(&fake, apps, count, 0);
+        log_msg("snapshot menu: apps=%d", count);
+    } else {
+        log_msg("snapshot: unknown page %s", what);
+        free(buf);
+        return 1;
+    }
+
+    int rc = write_bmp(path, buf, w, h);
+    log_msg("snapshot %s -> %s rc=%d", what, path, rc);
+    free(buf);
+    return rc == 0 ? 0 : 1;
+}
+
 /* ---------------------------------------------------------------- daemon */
 
 /* --dump [seconds]: log every key event that reaches event0. Used to learn
@@ -606,6 +679,12 @@ int main(int argc, char **argv) {
 
     load_config();
     mkdir("/usrdata/opt/var/log", 0755);
+
+    if (argc > 1 && !strcmp(argv[1], "--shot")) {
+        const char *what = argc > 2 ? argv[2] : "portal";
+        const char *path = argc > 3 ? argv[3] : "/usrdata/opt/var/shot.bmp";
+        return snapshot(what, path);
+    }
 
     if (argc > 1 && !strcmp(argv[1], "--dump")) {
         int seconds = argc > 2 ? (int)strtol(argv[2], NULL, 10) : 60;

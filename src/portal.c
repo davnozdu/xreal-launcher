@@ -324,6 +324,15 @@ static void draw_portal(struct osd *d, int count, int cursor) {
 
 /* ------------------------------------------------------------------- main */
 
+int portal_render(struct osd *d, int cursor) {
+    int count = cards_load();
+    cache_reset();
+    if (cursor >= count) cursor = 0;
+    draw_portal(d, count, cursor);
+    plog("render: cards=%d cursor=%d", count, cursor);
+    return count;
+}
+
 int portal_screen(struct osd *d, int kfd, char *action, __SIZE_TYPE__ action_sz) {
     if (action && action_sz) action[0] = '\0';
     int count = cards_load();

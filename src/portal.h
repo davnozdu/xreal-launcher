@@ -16,4 +16,7 @@
  */
 int portal_screen(struct osd *d, int kfd, char *action, __SIZE_TYPE__ action_sz);
 
+/* Рисует первую страницу портала один раз (для снимка). Возвращает число карточек. */
+int portal_render(struct osd *d, int cursor);
+
 #endif

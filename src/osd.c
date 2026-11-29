@@ -160,7 +160,21 @@ int osd_open(struct osd *d, int rgb565) {
     return 0;
 }
 
+void osd_init_headless(struct osd *d, void *buf, int width, int height, int rgb565) {
+    memset(d, 0, sizeof(*d));
+    d->headless = 1;
+    d->width = width;
+    d->height = height;
+    d->rgb565 = rgb565 ? 1 : 0;
+    d->num_buffers = 1;
+    d->current = 0;
+    d->pool = -1;
+    d->cached_pixels[0] = (uint32_t *)buf;
+    d->frame_bytes = (uint32_t)width * (uint32_t)height * (rgb565 ? 2u : 4u);
+}
+
 int osd_present(struct osd *d) {
+    if (d->headless) return 0;
     struct display_frame *frame = &d->frames[d->current];
     if (d->cached_pixels[d->current]) {
         int rc = -1;
