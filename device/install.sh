@@ -75,6 +75,11 @@ fi
 mkdir -p "$B/packages/netstatus"
 cp -f "$HERE/opt/packages/netstatus/app.conf" "$B/packages/netstatus/app.conf"
 
+# AirMouse conf: only on first install, tuned values stay
+if [ ! -f "$B/var/airmouse.conf" ] && [ -f "$HERE/opt/var/airmouse.conf" ]; then
+    cp -f "$HERE/opt/var/airmouse.conf" "$B/var/airmouse.conf" && say "airmouse.conf installed"
+fi
+
 # config only on first install: never overwrite what the user tuned
 if [ ! -f /usrdata/xreal_launcher.conf ]; then
     cp -f "$HERE/etc/xreal_launcher.conf" /usrdata/xreal_launcher.conf && say "config installed"

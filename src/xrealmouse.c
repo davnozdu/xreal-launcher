@@ -17,10 +17,11 @@
 #include <unistd.h>
 
 #define HID_PATH    "/dev/hidg1"
+#define CONF_PATH   "/usrdata/opt/var/airmouse.conf"
 #define INPUT_PATH  "/dev/input/event0"
 
 #define GYRO_SCALE  (4000.0 / 8388608.0)   /* 20-бит << 4, +-4000 dps */
-#define PX_PER_DEG  36.0                   /* как в плеере */
+#define PX_PER_DEG  36.0                   /* базовая скорость, px на градус */
 #define DEADZONE    0.25                   /* dps, ниже — дрожание */
 #define SMOOTH      0.45                   /* сглаживание угловой скорости */
 #define BIAS_LIMIT  2.5                    /* dps */
@@ -38,6 +39,12 @@ struct input_event {
 
 #define KEY_GESTURE 373                    /* жест-кнопка: левый клик */
 #define KEY_MENU    431                    /* кнопка меню: правый клик */
+
+static double g_speed = PX_PER_DEG;  /* px/град */
+static double g_accel = 1.0;         /* 0 = линейно, 1..3 = усиление до (1+accel)x */
+static double g_invert_x = 1.0;
+static double g_invert_y = 1.0;
+static volatile int g_reload = 0;
 
 static int g_hid = -1;
 static int g_verbose = 1;
@@ -62,6 +69,64 @@ static uint64_t now_us(void) {
 }
 
 static double dabs(double x) { return x < 0.0 ? -x : x; }
+
+static double parse_num(const char *s, double dflt) {
+    double sign = 1.0, v = 0.0, frac = 0.1;
+    int digits = 0;
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s == '-') { sign = -1.0; s++; } else if (*s == '+') s++;
+    while (*s >= '0' && *s <= '9') { v = v * 10.0 + (double)(*s - '0'); s++; digits++; }
+    if (*s == '.') {
+        s++;
+        while (*s >= '0' && *s <= '9') { v += (double)(*s - '0') * frac; frac *= 0.1; s++; digits++; }
+    }
+    return digits ? sign * v : dflt;
+}
+
+/* /usrdata/opt/var/airmouse.conf, по строке key=value:
+ *   speed=60    px на градус поворота головы
+ *   accel=1     степень ускорения: 0 линейно, 1..3 усиление до 2x..4x
+ *   invert_x=0  поменять местами лево/право
+ *   invert_y=0  поменять местами верх/низ
+ */
+static void load_conf(void) {
+    int fd = open(CONF_PATH, O_RDONLY);
+    if (fd < 0) return;
+    char buf[512];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return;
+    buf[n] = 0;
+
+    char *p = buf;
+    while (*p) {
+        char *line = p;
+        while (*p && *p != '\n') p++;
+        if (*p) *p++ = 0;
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = 0;
+        char *key = line;
+        char *val = eq + 1;
+        while (*val == ' ' || *val == '\t') val++;
+        if (!strcmp(key, "speed")) {
+            double v = parse_num(val, g_speed);
+            if (v > 5.0 && v < 2000.0) g_speed = v;
+        } else if (!strcmp(key, "accel")) {
+            double v = parse_num(val, g_accel);
+            if (v < 0.0) v = 0.0;
+            if (v > 3.0) v = 3.0;
+            g_accel = v;
+        } else if (!strcmp(key, "invert_x")) {
+            g_invert_x = parse_num(val, 1.0) > 0.5 ? 1.0 : -1.0;
+        } else if (!strcmp(key, "invert_y")) {
+            g_invert_y = parse_num(val, 1.0) > 0.5 ? 1.0 : -1.0;
+        }
+    }
+    printf("[xrealmouse] conf: speed=%.1f accel=%.2f invert=%+.0f/%+.0f\n",
+           g_speed, g_accel, g_invert_x, g_invert_y);
+    fflush(stdout);
+}
 static double dclamp(double x, double lo, double hi) {
     return x < lo ? lo : (x > hi ? hi : x);
 }
@@ -166,8 +231,18 @@ static void parse_packet(const unsigned char *p) {
     g_rate_p += (cz - g_rate_p) * SMOOTH;
 
     if (dt > 0.0) {
-        g_py += g_rate_y * dt * PX_PER_DEG;             /* голова вниз -> курсор вниз */
-        g_px += -g_rate_p * dt * PX_PER_DEG;            /* голова вправо -> курсор вправо */
+        /* ускорение: чем быстрее поворот, тем выше gain (до 1+accel раз) */
+        double gx = g_speed, gy = g_speed;
+        if (g_accel > 0.0) {
+            double ax = dabs(g_rate_p) / 15.0;
+            double ay = dabs(g_rate_y) / 15.0;
+            if (ax > 1.0) ax = 1.0;
+            if (ay > 1.0) ay = 1.0;
+            gx = g_speed * (1.0 + g_accel * ax);
+            gy = g_speed * (1.0 + g_accel * ay);
+        }
+        g_py += g_rate_y * dt * gy * g_invert_y;        /* голова вниз -> курсор вниз */
+        g_px += -g_rate_p * dt * gx * g_invert_x;       /* голова вправо -> курсор вправо */
     }
 }
 
@@ -183,9 +258,17 @@ static void on_batch(const void *data, int len) {
     }
 }
 
+static void on_hup(int sig) {
+    (void)sig;
+    g_reload = 1;
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     (void)argv;
+
+    load_conf();
+    signal(SIGHUP, on_hup);
 
     if (g_verbose) {
         printf("[xrealmouse] start\n");
@@ -234,6 +317,11 @@ int main(int argc, char **argv) {
 
     for (;;) {
         int pr = kfd >= 0 ? poll(&pfd, 1, FLUSH_US / 1000) : (usleep(FLUSH_US), 0);
+
+        if (g_reload) {
+            g_reload = 0;
+            load_conf();
+        }
 
         if (pr > 0 && (pfd.revents & POLLIN)) {
             struct input_event ev;
