@@ -17,7 +17,7 @@ STUBS = [
     ('libc.so.6', 'GLIBC_2.17', [
         '__libc_start_main', 'printf', 'puts', 'fflush', 'stdout', 'fopen', 'fclose', 'fgets',
         'snprintf', 'vsnprintf', 'strtol', 'strcmp', 'strncmp', 'strchr', 'strtok_r', 'strlen',
-        'memcpy', 'memset', 'malloc', 'calloc', 'free', 'setenv',
+        'memcpy', 'memset', 'malloc', 'calloc', 'realloc', 'free', 'setenv',
         'open', 'read', 'write', 'close', 'fcntl', 'ioctl', 'mkdir', 'unlink', 'pipe', 'dup2', 'access',
         'fork', 'execv', 'execl', 'waitpid', 'kill', 'poll', 'usleep', 'sync', 'pipe2',
         'socket', 'bind', 'listen', 'accept4', 'send', 'sendto', 'setsockopt', 'inet_pton', 'inet_ntop',
@@ -25,6 +25,9 @@ STUBS = [
         '_exit', '__errno_location',
     ]),
     ('libdl.so.2', 'GLIBC_2.17', ['dlopen', 'dlsym', 'dlerror']),
+    ('libm.so.6', 'GLIBC_2.17', ['pow', 'powf', 'ldexp', 'floor', 'floorf', 'sqrtf',
+                                 'exp', 'expf', 'log', 'logf', 'fmod', 'fmodf',
+                                 'cos', 'cosf', 'sin', 'sinf', 'atan2', 'atan2f']),
 ]
 
 CRT_START = """
@@ -49,7 +52,7 @@ __attribute__((naked)) void _start(void) {
 }
 """
 
-SOURCES = ['main.c', 'osd.c', 'keys.c', 'menu.c', 'stream.c']
+SOURCES = ['main.c', 'osd.c', 'keys.c', 'menu.c', 'stream.c', 'portal.c']
 MOUSE_SOURCES = ['xrealmouse.c']
 
 

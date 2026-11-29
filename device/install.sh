@@ -46,7 +46,7 @@ done
 
 mkdir -p "$B/bin" "$B/lib" "$B/init.d" "$B/packages" "$B/apps" "$B/var/log"
 
-for f in net.sh udhcpc.script net-event.sh airmouse.sh; do
+for f in net.sh udhcpc.script net-event.sh airmouse.sh portal-sync.sh portal-browser.sh portal-demo.sh; do
     cp -f "$HERE/opt/$f" "$B/$f" && chmod +x "$B/$f" || exit 1
 done
 cp -f "$HERE/opt/lib/scan_apps.sh" "$B/lib/scan_apps.sh" && chmod +x "$B/lib/scan_apps.sh"
@@ -72,9 +72,16 @@ if [ -d "$HERE/opt/apps" ]; then
     done
 fi
 
-mkdir -p "$B/packages/netstatus" "$B/packages/airmouse"
+mkdir -p "$B/packages/netstatus" "$B/packages/airmouse" "$B/packages/portal"
 cp -f "$HERE/opt/packages/netstatus/app.conf" "$B/packages/netstatus/app.conf"
 cp -f "$HERE/opt/packages/airmouse/app.conf" "$B/packages/airmouse/app.conf"
+cp -f "$HERE/opt/packages/portal/app.conf" "$B/packages/portal/app.conf"
+
+# каталог портала: демо-карточки только при первой установке
+mkdir -p "$B/var/portal/img"
+if [ ! -f "$B/var/portal/cards.tsv" ] && [ -f "$HERE/opt/var/portal/cards.tsv" ]; then
+    cp -f "$HERE/opt/var/portal/cards.tsv" "$B/var/portal/cards.tsv" && say "portal cards installed"
+fi
 
 # AirMouse conf: only on first install, tuned values stay
 if [ ! -f "$B/var/airmouse.conf" ] && [ -f "$HERE/opt/var/airmouse.conf" ]; then

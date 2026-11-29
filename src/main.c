@@ -33,12 +33,16 @@
 #include "keys.h"
 #include "menu.h"
 #include "osd.h"
+#include "portal.h"
 #include "stream.h"
 
 #define CONF_PATH "/usrdata/xreal_launcher.conf"
 #define MENU_LIST "/usrdata/opt/var/menu.list"
 #define SCAN_SCRIPT "/usrdata/opt/lib/scan_apps.sh"
 #define LOG_PATH "/usrdata/opt/var/log/launcher.log"
+#define PLAYER_BIN "/usrdata/opt/packages/player/xreal_miniplay"
+#define PLAYER_ENV "LD_LIBRARY_PATH=/lib:/usr/lib:/usrdata/pilot/bin"
+#define BROWSER_SCRIPT "/usrdata/opt/bin/portal-browser.sh"
 
 struct config {
     int clicks_menu;
@@ -265,6 +269,36 @@ static int launch_app(const struct app_entry *a) {
     return 0;
 }
 
+/* Runs what a portal card asked for and waits for it, so the menu comes back
+ * when the video ends. */
+static void run_portal_action(const char *action) {
+    const char *target = NULL;
+    int mode = 0;   /* 0 video, 1 url, 2 app */
+    if (!strncmp(action, "video:", 6)) { target = action + 6; mode = 0; }
+    else if (!strncmp(action, "url:", 4)) { target = action + 4; mode = 1; }
+    else if (!strncmp(action, "app:", 4)) { target = action + 4; mode = 2; }
+    if (!target || !*target) return;
+
+    log_msg("portal: %s %s", mode == 0 ? "video" : mode == 1 ? "url" : "app", target);
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (mode == 0) {
+            setenv("LD_LIBRARY_PATH", "/lib:/usr/lib:/usrdata/pilot/bin", 1);
+            execl(PLAYER_BIN, "xreal_miniplay", target, (char *)NULL);
+        } else if (mode == 1) {
+            execl("/bin/sh", "sh", BROWSER_SCRIPT, target, (char *)NULL);
+        } else {
+            execl("/bin/sh", "sh", "-c", target, (char *)NULL);
+        }
+        _exit(127);
+    }
+    if (pid > 0) {
+        int status = 0;
+        waitpid(pid, &status, 0);
+        log_msg("portal: child finished status=%d", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    }
+}
+
 /* ------------------------------------------------------------ status page */
 
 enum menu_result { MENU_CLOSED = 0, MENU_RUN = 1 };
@@ -467,11 +501,19 @@ static void open_menu(int kfd, struct app_entry *apps, int *selected) {
             /* builtin page: the launcher keeps the display and draws it itself */
             if (osd_open(&display, g_cfg.rgb565) == 0) {
                 keys_grab(kfd);
-                status_screen(&display, kfd);
-                keys_ungrab(kfd);
-                osd_close(&display);
+                if (!strcmp(chosen.exec, "@portal")) {
+                    char action[256] = {0};
+                    int picked = portal_screen(&display, kfd, action, sizeof(action));
+                    keys_ungrab(kfd);
+                    osd_close(&display);
+                    if (picked) run_portal_action(action);
+                } else {
+                    status_screen(&display, kfd);
+                    keys_ungrab(kfd);
+                    osd_close(&display);
+                }
             } else {
-                log_msg("status page: osd open failed");
+                log_msg("builtin page: osd open failed");
             }
         } else {
             launch_app(&chosen);

@@ -52,5 +52,9 @@ void osd_close(struct osd *d);
 int osd_present(struct osd *d);
 void osd_fill(struct osd *d, int x, int y, int width, int height, uint8_t shade);
 void osd_text(struct osd *d, int x, int y, const char *text, int scale, int max_chars);
+/* RGB-заливка (внутри приводится к формату слоя). */
+void osd_box(struct osd *d, int x, int y, int width, int height, int r, int g, int b);
+/* Масштабирует RGB565-картинку sw x sh в прямоугольник w x h. */
+void osd_blit_565(struct osd *d, int x, int y, int w, int h, const uint16_t *src, int sw, int sh);
 
 #endif

@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "font8x8_basic.h"
+#include "font8x8_cyr.h"
 
 _Static_assert(offsetof(struct display_frame, plane_stride) == 0x5c, "display stride ABI");
 _Static_assert(offsetof(struct display_frame, phys_addr) == 0xf0, "display phys ABI");
@@ -220,20 +221,91 @@ void osd_fill(struct osd *d, int x, int y, int width, int height, uint8_t shade)
     }
 }
 
+void osd_box(struct osd *d, int x, int y, int width, int height, int r, int g, int b) {
+    if (x < 0) { width += x; x = 0; }
+    if (y < 0) { height += y; y = 0; }
+    if (x + width > d->width) width = d->width - x;
+    if (y + height > d->height) height = d->height - y;
+    if (width <= 0 || height <= 0) return;
+    if (r < 0) r = 0; if (r > 255) r = 255;
+    if (g < 0) g = 0; if (g > 255) g = 255;
+    if (b < 0) b = 0; if (b > 255) b = 255;
+    if (d->rgb565) {
+        uint16_t color = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+        uint16_t *px = (uint16_t *)pixels_of(d);
+        for (int row = y; row < y + height; row++) {
+            uint16_t *line = px + row * d->width + x;
+            for (int col = 0; col < width; col++) line[col] = color;
+        }
+        return;
+    }
+    uint32_t color = 0xff000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+    uint32_t *px = pixels_of(d);
+    for (int row = y; row < y + height; row++) {
+        uint32_t *line = px + row * d->width + x;
+        for (int col = 0; col < width; col++) line[col] = color;
+    }
+}
+
+void osd_blit_565(struct osd *d, int x, int y, int w, int h, const uint16_t *src, int sw, int sh) {
+    if (!src || sw <= 0 || sh <= 0 || w <= 0 || h <= 0) return;
+    int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+    int x1 = x + w, y1 = y + h;
+    if (x1 > d->width) x1 = d->width;
+    if (y1 > d->height) y1 = d->height;
+    if (x1 <= x0 || y1 <= y0) return;
+
+    uint16_t *px = (uint16_t *)pixels_of(d);
+    int rgb565 = d->rgb565;
+    for (int row = y0; row < y1; row++) {
+        int sy = (int)((long)(row - y) * sh / h);
+        if (sy >= sh) sy = sh - 1;
+        const uint16_t *srow = src + (size_t)sy * (size_t)sw;
+        uint16_t *line = px + row * d->width;
+        for (int col = x0; col < x1; col++) {
+            int sx = (int)((long)(col - x) * sw / w);
+            if (sx >= sw) sx = sw - 1;
+            uint16_t v = srow[sx];
+            if (rgb565) {
+                line[col] = v;
+            } else {
+                /* RGB565 -> ARGB8888 для слоя, который не принимает 16 бит */
+                int r = (v >> 11) & 0x1f, g = (v >> 5) & 0x3f, b = v & 0x1f;
+                r = (r << 3) | (r >> 2);
+                g = (g << 2) | (g >> 4);
+                b = (b << 3) | (b >> 2);
+                ((uint32_t *)line)[col] = 0xff000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+            }
+        }
+    }
+}
+
+/* Один глиф 8x8 из нужной таблицы. */
+static const unsigned char *glyph_for(unsigned cp) {
+    if (cp < 128) return font8x8_basic[cp & 0x7f];
+    if (cp >= FONT8X8_CYR_FIRST && cp <= FONT8X8_CYR_LAST) return font8x8_cyr[cp - FONT8X8_CYR_FIRST];
+    return font8x8_basic['?' & 0x7f];
+}
+
 void osd_text(struct osd *d, int x, int y, const char *text, int scale, int max_chars) {
     if (scale < 1) scale = 1;
     const unsigned char *c = (const unsigned char *)text;
     int cell = 8 * scale;
     for (int i = 0; *c && (max_chars <= 0 || i < max_chars); i++, x += cell + scale) {
-        unsigned ch = *c++;
-        if (ch >= 128) {
-            while ((*c & 0xc0) == 0x80) c++;
-            ch = '?';
+        unsigned cp = *c++;
+        if (cp >= 0x80) {
+            int extra = 0;
+            if ((cp & 0xe0) == 0xc0) { cp &= 0x1fu; extra = 1; }
+            else if ((cp & 0xf0) == 0xe0) { cp &= 0x0fu; extra = 2; }
+            else if ((cp & 0xf8) == 0xf0) { cp &= 0x07u; extra = 3; }
+            else cp = '?';
+            while (extra-- > 0 && (*c & 0xc0) == 0x80) cp = (cp << 6) | (*c++ & 0x3fu);
         }
-        if (ch == ' ') continue;
+        if (cp == ' ') continue;
+        const unsigned char *glyph = glyph_for(cp);
         for (int row = 0; row < 8; row++) {
             for (int col = 0; col < 8; col++) {
-                if ((font8x8_basic[ch & 0x7f][row] >> col) & 1) {
+                if ((glyph[row] >> col) & 1) {
                     osd_fill(d, x + col * scale, y + row * scale, scale, scale, 235);
                 }
             }
