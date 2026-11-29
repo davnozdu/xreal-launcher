@@ -15,7 +15,7 @@
 #include <unistd.h>
 
 #define ROWS 5
-#define MAXCOLS 12
+#define MAXCOLS 13
 #define TEXT_MAX 96
 
 static const char *const layout_en[ROWS][MAXCOLS] = {
@@ -27,7 +27,7 @@ static const char *const layout_en[ROWS][MAXCOLS] = {
 };
 
 static const char *const layout_ru[ROWS][MAXCOLS] = {
-    {"й", "ц", "у", "к", "е", "н", "г", "ш", "щ", "з", "х", "ъ"},
+    {"й", "ц", "у", "к", "е", "н", "г", "ш", "щ", "з", "х", "ъ", NULL},
     {"ф", "ы", "в", "а", "п", "р", "о", "л", "д", "ж", "э", NULL},
     {"я", "ч", "с", "м", "и", "т", "ь", "б", "ю", "ё", NULL},
     {"1", "2", "3", "4", "5", "6", "7", "8", "9", "0", ":", "/", "-"},

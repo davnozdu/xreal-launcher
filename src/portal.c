@@ -76,6 +76,8 @@ static void plog(const char *fmt, ...) {
     fclose(f);
 }
 
+static struct card cards[MAX_CARDS];
+static struct thumb cache[CACHE_SLOTS];
 static int visible[MAX_CARDS];
 static int visible_count;
 static char query[64];
@@ -137,8 +139,6 @@ static int64_t now_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-static struct card cards[MAX_CARDS];
-static struct thumb cache[CACHE_SLOTS];
 
 /* ---------------------------------------------------------------- helpers */
 
