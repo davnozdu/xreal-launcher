@@ -269,27 +269,39 @@ void osd_blit_565(struct osd *d, int x, int y, int w, int h, const uint16_t *src
     if (y1 > d->height) y1 = d->height;
     if (x1 <= x0 || y1 <= y0) return;
 
-    uint16_t *px = (uint16_t *)pixels_of(d);
-    int rgb565 = d->rgb565;
+    /* Строки считаем в единицах самого буфера: uint16_t для RGB565 и uint32_t
+     * для ARGB, иначе строки съезжают и картинка размазывается. */
+    if (d->rgb565) {
+        uint16_t *base = (uint16_t *)pixels_of(d);
+        for (int row = y0; row < y1; row++) {
+            int sy = (int)((long)(row - y) * sh / h);
+            if (sy >= sh) sy = sh - 1;
+            const uint16_t *srow = src + (size_t)sy * (size_t)sw;
+            uint16_t *line = base + (size_t)row * (size_t)d->width;
+            for (int col = x0; col < x1; col++) {
+                int sx = (int)((long)(col - x) * sw / w);
+                if (sx >= sw) sx = sw - 1;
+                line[col] = srow[sx];
+            }
+        }
+        return;
+    }
+
+    uint32_t *base = (uint32_t *)pixels_of(d);
     for (int row = y0; row < y1; row++) {
         int sy = (int)((long)(row - y) * sh / h);
         if (sy >= sh) sy = sh - 1;
         const uint16_t *srow = src + (size_t)sy * (size_t)sw;
-        uint16_t *line = px + row * d->width;
+        uint32_t *line = base + (size_t)row * (size_t)d->width;
         for (int col = x0; col < x1; col++) {
             int sx = (int)((long)(col - x) * sw / w);
             if (sx >= sw) sx = sw - 1;
             uint16_t v = srow[sx];
-            if (rgb565) {
-                line[col] = v;
-            } else {
-                /* RGB565 -> ARGB8888 для слоя, который не принимает 16 бит */
-                int r = (v >> 11) & 0x1f, g = (v >> 5) & 0x3f, b = v & 0x1f;
-                r = (r << 3) | (r >> 2);
-                g = (g << 2) | (g >> 4);
-                b = (b << 3) | (b >> 2);
-                ((uint32_t *)line)[col] = 0xff000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
-            }
+            int r = (v >> 11) & 0x1f, g = (v >> 5) & 0x3f, b = v & 0x1f;
+            r = (r << 3) | (r >> 2);
+            g = (g << 2) | (g >> 4);
+            b = (b << 3) | (b >> 2);
+            line[col] = 0xff000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
         }
     }
 }

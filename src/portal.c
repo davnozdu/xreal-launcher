@@ -263,7 +263,7 @@ static struct layout make_layout(struct osd *d) {
     int top = l.y0 + d->height / 14;                 /* header / breadcrumbs */
     int bottom = d->height - l.y0;
     l.ch = (bottom - top - (l.rows - 1) * l.gap) / l.rows;
-    l.title_h = l.ch / 5;
+    l.title_h = l.ch / 4;
     return l;
 }
 
@@ -276,7 +276,7 @@ static void draw_portal(struct osd *d, int count, int cursor) {
     char page[48];
     int pages = count > 0 ? (count + l.per_page - 1) / l.per_page : 1;
     int cur_page = count > 0 ? cursor / l.per_page + 1 : 1;
-    snprintf(page, sizeof(page), "%d/%d  %d cards", cur_page, pages, count);
+    snprintf(page, sizeof(page), "%d/%d   %d cards", cur_page, pages, count);
     osd_text(d, d->width - l.x0 - (int)strlen(page) * 18, (d->height / 14 - 16) / 2, page, 2, 40);
 
     if (count == 0) {
@@ -319,7 +319,7 @@ static void draw_portal(struct osd *d, int count, int cursor) {
 
     osd_box(d, 0, d->height - d->height / 22, d->width, d->height / 22, 22, 26, 38);
     osd_text(d, l.x0, d->height - d->height / 22 + (d->height / 22 - 16) / 2,
-             "+/-  move     ALT  open     2x ALT  close", 2, 40);
+             "+/- move    ALT open    2x ALT close", 2, 32);
 }
 
 /* ------------------------------------------------------------------- main */
