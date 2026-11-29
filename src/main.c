@@ -33,6 +33,7 @@
 #include "keys.h"
 #include "menu.h"
 #include "osd.h"
+#include "keyboard.h"
 #include "portal.h"
 #include "stream.h"
 
@@ -607,6 +608,10 @@ static int snapshot(const char *what, const char *path) {
     if (!strcmp(what, "portal")) {
         int count = portal_render(&fake, 0);
         log_msg("snapshot portal: cards=%d", count);
+    } else if (!strcmp(what, "keyboard")) {
+        char text[64] = "192.168.0.205:8080";
+        draw_keyboard_preview(&fake, "SEARCH", text);
+        log_msg("snapshot keyboard");
     } else if (!strcmp(what, "menu")) {
         struct app_entry apps[MENU_MAX_APPS];
         run_scan();

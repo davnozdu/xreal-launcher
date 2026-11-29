@@ -52,7 +52,7 @@ __attribute__((naked)) void _start(void) {
 }
 """
 
-SOURCES = ['main.c', 'osd.c', 'keys.c', 'menu.c', 'stream.c', 'portal.c']
+SOURCES = ['main.c', 'osd.c', 'keys.c', 'menu.c', 'stream.c', 'portal.c', 'keyboard.c']
 MOUSE_SOURCES = ['xrealmouse.c']
 
 

@@ -8,6 +8,7 @@
 
 #include "portal.h"
 
+#include "keyboard.h"
 #include "keys.h"
 
 #include <fcntl.h>
@@ -73,6 +74,61 @@ static void plog(const char *fmt, ...) {
     va_end(ap);
     fprintf(f, "\n");
     fclose(f);
+}
+
+static int visible[MAX_CARDS];
+static int visible_count;
+static char query[64];
+
+/* Строчная буква для ASCII и русской части (U+0410..U+042F -> U+0430..U+044F). */
+static unsigned lower_cp(unsigned cp) {
+    if (cp >= 'A' && cp <= 'Z') return cp + 32;
+    if (cp >= 0x0410 && cp <= 0x042F) return cp + 32;
+    if (cp == 0x0401) return 0x0451;
+    return cp;
+}
+
+static unsigned next_cp(const char **p) {
+    const unsigned char *s = (const unsigned char *)*p;
+    unsigned cp = *s++;
+    if (cp >= 0x80) {
+        int extra = 0;
+        if ((cp & 0xe0) == 0xc0) { cp &= 0x1f; extra = 1; }
+        else if ((cp & 0xf0) == 0xe0) { cp &= 0x0f; extra = 2; }
+        else if ((cp & 0xf8) == 0xf0) { cp &= 0x07; extra = 3; }
+        else cp = '?';
+        while (extra-- > 0 && (*s & 0xc0) == 0x80) cp = (cp << 6) | (*s++ & 0x3f);
+    }
+    *p = (const char *)s;
+    return cp;
+}
+
+static int contains_ci(const char *hay, const char *needle) {
+    if (!needle[0]) return 1;
+    const char *h = hay;
+    while (*h) {
+        const char *a = h, *b = needle;
+        int ok = 1;
+        while (*b) {
+            unsigned ca = next_cp(&a), cb = next_cp(&b);
+            if (!ca) { ok = 0; break; }
+            if (lower_cp(ca) != lower_cp(cb)) { ok = 0; break; }
+        }
+        if (ok) return 1;
+        const char *skip = h;
+        next_cp(&skip);
+        h = skip;
+    }
+    return 0;
+}
+
+static void rebuild_visible(int count) {
+    visible_count = 0;
+    for (int i = 0; i < count; i++) {
+        if (!query[0] || contains_ci(cards[i].title, query) || contains_ci(cards[i].sub, query)) {
+            visible[visible_count++] = i;
+        }
+    }
 }
 
 static int64_t now_ms(void) {
@@ -267,34 +323,54 @@ static struct layout make_layout(struct osd *d) {
     return l;
 }
 
-static void draw_portal(struct osd *d, int count, int cursor) {
+static void draw_portal(struct osd *d, int cursor) {
     struct layout l = make_layout(d);
     osd_box(d, 0, 0, d->width, d->height, 8, 8, 12);
 
+    /* header: title, counter, search chip */
     osd_box(d, 0, 0, d->width, d->height / 14, 22, 26, 38);
     osd_text(d, l.x0, (d->height / 14 - 16) / 2, "PORTAL", 2, 12);
-    char page[48];
-    int pages = count > 0 ? (count + l.per_page - 1) / l.per_page : 1;
-    int cur_page = count > 0 ? cursor / l.per_page + 1 : 1;
-    snprintf(page, sizeof(page), "%d/%d   %d cards", cur_page, pages, count);
-    osd_text(d, d->width - l.x0 - (int)strlen(page) * 18, (d->height / 14 - 16) / 2, page, 2, 40);
 
-    if (count == 0) {
-        osd_text(d, l.x0, d->height / 3, "NO CARDS", 3, 12);
-        osd_text(d, l.x0, d->height / 3 + 40, "cards.tsv is missing or empty", 2, 48);
-        osd_text(d, l.x0, d->height / 3 + 70, "/usrdata/opt/var/portal", 2, 48);
+    int chip_w = d->width / 5;
+    int chip_h = d->height / 20;
+    int chip_x = d->width - l.x0 - chip_w;
+    int chip_y = (d->height / 14 - chip_h) / 2;
+    int search_sel = (cursor < 0);
+    osd_box(d, chip_x, chip_y, chip_w, chip_h,
+            search_sel ? 120 : 40, search_sel ? 170 : 44, search_sel ? 240 : 60);
+    if (query[0]) {
+        char line[96];
+        snprintf(line, sizeof(line), "SEARCH: %s", query);
+        osd_text(d, chip_x + 14, chip_y + (chip_h - 16) / 2, line, 2, chip_w / 18 - 1);
+    } else {
+        osd_text(d, chip_x + 14, chip_y + (chip_h - 16) / 2, "SEARCH", 2, 12);
     }
 
-    int page_start = count > 0 ? (cursor / l.per_page) * l.per_page : 0;
+    char page[64];
+    int pages = visible_count > 0 ? (visible_count + l.per_page - 1) / l.per_page : 1;
+    int cur_page = (cursor >= 0 && visible_count > 0) ? cursor / l.per_page + 1 : 1;
+    snprintf(page, sizeof(page), "%d/%d   %d cards", cur_page, pages, visible_count);
+    osd_text(d, chip_x - 20 - (int)strlen(page) * 18, (d->height / 14 - 16) / 2, page, 2, 40);
+
+    if (visible_count == 0) {
+        osd_text(d, l.x0, d->height / 3, "NO CARDS", 3, 12);
+        osd_text(d, l.x0, d->height / 3 + 40,
+                 query[0] ? "nothing matches the search" : "cards.tsv is missing or empty", 2, 48);
+        osd_text(d, l.x0, d->height / 3 + 70, PORTAL_DIR, 2, 48);
+    }
+
+    int page_start = cursor >= 0 ? (cursor / l.per_page) * l.per_page : 0;
     for (int i = 0; i < l.per_page; i++) {
-        int index = page_start + i;
-        if (index >= count) break;
+        int slot = page_start + i;
+        if (slot >= visible_count) break;
+        int index = visible[slot];
         int col = i % l.cols, row = i / l.cols;
         int x = l.x0 + col * (l.cw + l.gap);
         int y = l.y0 + d->height / 14 + row * (l.ch + l.gap);
-        int selected = index == cursor;
+        int selected = (slot == cursor);
 
-        osd_box(d, x - 4, y - 4, l.cw + 8, l.ch + 8, selected ? 120 : 34, selected ? 170 : 38, selected ? 240 : 44);
+        osd_box(d, x - 4, y - 4, l.cw + 8, l.ch + 8,
+                selected ? 120 : 34, selected ? 170 : 38, selected ? 240 : 44);
 
         struct thumb *t = thumb_for(index, l.cw, l.ch - l.title_h);
         if (t && t->px) {
@@ -303,23 +379,31 @@ static void draw_portal(struct osd *d, int count, int cursor) {
             /* placeholder: first letter on a coloured tile */
             int r = 40 + (index * 53) % 90, g = 40 + (index * 97) % 90, b = 50 + (index * 31) % 90;
             osd_box(d, x, y, l.cw, l.ch - l.title_h, r, g, b);
-            char letter[2] = {cards[index].title[0], '\0'};
-            osd_text(d, x + l.cw / 2 - 3 * 24, y + (l.ch - l.title_h) / 2 - 36, letter, 6, 1);
+            const char *title = cards[index].title;
+            char first[8];
+            size_t n = 1;
+            if ((unsigned char)title[0] >= 0x80) {
+                while (title[n] && ((unsigned char)title[n] & 0xc0) == 0x80) n++;
+            }
+            if (n >= sizeof(first)) n = sizeof(first) - 1;
+            memcpy(first, title, n);
+            first[n] = '\0';
+            osd_text(d, x + l.cw / 2 - 6 * 6 * (int)n, y + (l.ch - l.title_h) / 2 - 48, first, 6, 2);
         }
 
         int ty = y + l.ch - l.title_h;
         osd_box(d, x, ty, l.cw, l.title_h, selected ? 50 : 26, selected ? 58 : 28, selected ? 74 : 34);
         int scale = l.title_h > 90 ? 3 : 2;
         int max_chars = l.cw / (9 * scale);
-        osd_text(d, x + l.cw / 32, ty + l.title_h / 6, cards[index].title, scale, max_chars);
+        osd_text(d, x + l.cw / 32, ty + l.title_h / 5, cards[index].title, scale, max_chars);
         if (cards[index].sub[0]) {
-            osd_text(d, x + l.cw / 32, ty + l.title_h / 6 + 8 * scale + 6, cards[index].sub, 2, l.cw / 18);
+            osd_text(d, x + l.cw / 32, ty + l.title_h / 5 + 8 * scale + 10, cards[index].sub, 2, l.cw / 18);
         }
     }
 
     osd_box(d, 0, d->height - d->height / 22, d->width, d->height / 22, 22, 26, 38);
     osd_text(d, l.x0, d->height - d->height / 22 + (d->height / 22 - 16) / 2,
-             "+/- move    ALT open    2x ALT close", 2, 0);
+             "+/- move    ALT open    SEARCH on the chip    2x ALT close", 2, 0);
 }
 
 /* ------------------------------------------------------------------- main */
@@ -327,9 +411,10 @@ static void draw_portal(struct osd *d, int count, int cursor) {
 int portal_render(struct osd *d, int cursor) {
     int count = cards_load();
     cache_reset();
-    if (cursor >= count) cursor = 0;
-    draw_portal(d, count, cursor);
-    plog("render: cards=%d cursor=%d", count, cursor);
+    rebuild_visible(count);
+    if (cursor >= visible_count) cursor = 0;
+    draw_portal(d, cursor);
+    plog("render: cards=%d visible=%d cursor=%d query='%s'", count, visible_count, cursor, query);
     return count;
 }
 
@@ -339,26 +424,26 @@ int portal_screen(struct osd *d, int kfd, char *action, __SIZE_TYPE__ action_sz)
     int cursor = 0;
     int result = 0;
     cache_reset();
+    rebuild_visible(count);
 
-    plog("cards=%d from %s, first='%s'", count, CARDS_PATH, count > 0 ? cards[0].title : "-");
+    plog("cards=%d visible=%d from %s", count, visible_count, CARDS_PATH);
 
-    draw_portal(d, count, cursor);
+    draw_portal(d, cursor);
     osd_present(d);
 
     int alt_taps = 0;
-    long long alt_deadline = 0;
-    int64_t now = 0;
-
+    int64_t alt_deadline = 0;
     int64_t last_event = now_ms();
+
     while (1) {
         struct pollfd p = {.fd = kfd, .events = POLLIN};
         int ready = poll(&p, 1, 250);
         int dirty = 0;
 
         /* страховка: если устройство отдано другому процессу, страница не должна
-         * висеть с мёртвыми кнопками — уходим по простою */
-        if (now_ms() - last_event > 20000) {
-            plog("no key events for 20 s, closing");
+         * висеть с мёртвыми кнопками - уходим по простою */
+        if (now_ms() - last_event > 30000) {
+            plog("no key events for 30 s, closing");
             goto done;
         }
 
@@ -368,11 +453,25 @@ int portal_screen(struct osd *d, int kfd, char *action, __SIZE_TYPE__ action_sz)
                 if (ev.type != EV_KEY) continue;
                 last_event = now_ms();
                 plog("key %d value %d cursor=%d", ev.code, ev.value, cursor);
+
                 if (ev.code == KEY_CODE_MODE && ev.value == 1) {
-                    if (count > 0 && cards[cursor].action[0]) {
-                        copy_field(action, (size_t)action_sz, cards[cursor].action);
-                        result = 1;
-                        goto done;
+                    if (cursor < 0) {
+                        /* search chip -> on-screen keyboard */
+                        char text[64];
+                        copy_field(text, sizeof(text), query);
+                        if (keyboard_run(d, kfd, "SEARCH", text, text, sizeof(text))) {
+                            copy_field(query, sizeof(query), text);
+                            rebuild_visible(count);
+                            cursor = visible_count > 0 ? 0 : -1;
+                        }
+                        dirty = 1;
+                    } else if (visible_count > 0) {
+                        int index = visible[cursor];
+                        if (cards[index].action[0]) {
+                            copy_field(action, (size_t)action_sz, cards[index].action);
+                            result = 1;
+                            goto done;
+                        }
                     }
                 } else if (ev.code == KEY_CODE_ALT) {
                     if (ev.value == 1) {
@@ -380,28 +479,31 @@ int portal_screen(struct osd *d, int kfd, char *action, __SIZE_TYPE__ action_sz)
                         alt_deadline = now_ms() + 400;
                     }
                 } else if (ev.code == KEY_CODE_UP && ev.value == 1) {
-                    if (count > 0) cursor = (cursor + count - 1) % count;
+                    if (visible_count > 0) cursor = (cursor + 1 >= visible_count) ? -1 : cursor + 1;
+                    else cursor = -1;
                     dirty = 1;
                 } else if (ev.code == KEY_CODE_DOWN && ev.value == 1) {
-                    if (count > 0) cursor = (cursor + 1) % count;
+                    cursor = (cursor - 1 < -1) ? (visible_count > 0 ? visible_count - 1 : -1) : cursor - 1;
                     dirty = 1;
                 }
             }
         }
 
-        now = now_ms();
-        if (alt_taps > 0 && now >= alt_deadline) {
-            if (alt_taps == 1 && count > 0 && cards[cursor].action[0]) {
-                copy_field(action, (size_t)action_sz, cards[cursor].action);
-                result = 1;
-                goto done;
+        if (alt_taps > 0 && now_ms() >= alt_deadline) {
+            if (alt_taps == 1 && cursor >= 0 && visible_count > 0) {
+                int index = visible[cursor];
+                if (cards[index].action[0]) {
+                    copy_field(action, (size_t)action_sz, cards[index].action);
+                    result = 1;
+                    goto done;
+                }
             }
             if (alt_taps >= 2) goto done;
             alt_taps = 0;
         }
 
         if (dirty) {
-            draw_portal(d, count, cursor);
+            draw_portal(d, cursor);
             osd_present(d);
         }
     }
