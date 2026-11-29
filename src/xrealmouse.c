@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,14 +40,20 @@ struct input_event {
     int32_t value;
 };
 #define EV_KEY 0x01
+#ifndef EVIOCGRAB
+#define EVIOCGRAB _IOW('E', 0x90, int)   /* эксклюзивный захват устройства ввода */
+#endif
 
 #define KEY_GESTURE 373                    /* жест-кнопка: левый клик */
 #define KEY_MENU    431                    /* кнопка меню: правый клик */
 
 static double g_speed = PX_PER_DEG;  /* px/град */
 static double g_accel = 1.0;         /* 0 = линейно, 1..3 = усиление до (1+accel)x */
-static int g_stop_pilot = 1;        /* пока режим включён, Pilot не должен ловить кнопки */
+static int g_stop_pilot = 0;        /* 1 = морозить Pilot (НЕЛЬЗЯ: он держит USB HID) */
+static int g_grab_keys = 1;         /* захватить event0, чтобы Pilot не видел кнопки */
+static int g_idle_exit = 0;         /* секунд без движения до автовыхода, 0 = никогда */
 static volatile int g_quit = 0;
+static uint64_t g_last_activity = 0;
 static double g_invert_x = 1.0;
 static double g_invert_y = 1.0;
 static volatile int g_reload = 0;
@@ -122,6 +129,11 @@ static void load_conf(void) {
             if (v < 0.0) v = 0.0;
             if (v > 3.0) v = 3.0;
             g_accel = v;
+        } else if (!strcmp(key, "grab_keys")) {
+            g_grab_keys = parse_num(val, 1.0) > 0.5 ? 1 : 0;
+        } else if (!strcmp(key, "idle_exit")) {
+            double v = parse_num(val, 0.0);
+            g_idle_exit = v > 0.0 ? (int)v : 0;
         } else if (!strcmp(key, "invert_x")) {
             g_invert_x = parse_num(val, 1.0) > 0.5 ? 1.0 : -1.0;
         } else if (!strcmp(key, "invert_y")) {
@@ -130,7 +142,8 @@ static void load_conf(void) {
     }
     printf("[xrealmouse] conf: speed=%.1f accel=%.2f invert=%+.0f/%+.0f\n",
            g_speed, g_accel, g_invert_x, g_invert_y);
-    printf("[xrealmouse] stop_pilot=%d\n", g_stop_pilot);
+    printf("[xrealmouse] stop_pilot=%d grab_keys=%d idle_exit=%d\n",
+           g_stop_pilot, g_grab_keys, g_idle_exit);
     fflush(stdout);
 }
 static double dclamp(double x, double lo, double hi) {
@@ -271,6 +284,7 @@ static void parse_packet(const unsigned char *p) {
             gx = g_speed * (1.0 + g_accel * ax);
             gy = g_speed * (1.0 + g_accel * ay);
         }
+        if (dabs(g_rate_p) > 1.0 || dabs(g_rate_y) > 1.0) g_last_activity = now_us();
         g_py += g_rate_y * dt * gy * g_invert_y;        /* голова вниз -> курсор вниз */
         g_px += -g_rate_p * dt * gx * g_invert_x;       /* голова вправо -> курсор вправо */
     }
@@ -323,6 +337,10 @@ int main(int argc, char **argv) {
     int kfd = open(INPUT_PATH, O_RDONLY | O_NONBLOCK);
     if (kfd < 0) {
         printf("[xrealmouse] cannot open %s\n", INPUT_PATH);
+        fflush(stdout);
+    } else if (g_grab_keys) {
+        int rc = ioctl(kfd, EVIOCGRAB, 1);
+        printf("[xrealmouse] EVIOCGRAB -> %d\n", rc);
         fflush(stdout);
     }
 
@@ -388,6 +406,7 @@ int main(int argc, char **argv) {
                 else continue;
                 if (ev.value == 1) g_buttons |= bit;
                 else g_buttons &= ~bit;
+                g_last_activity = now_us();
                 flush_motion(1);
                 if (g_verbose) {
                     printf("[xrealmouse] key %d -> buttons %d\n", ev.code, g_buttons);
@@ -397,8 +416,30 @@ int main(int argc, char **argv) {
         }
 
         flush_motion(0);
+
+        /* центр + ALT вместе 2 с = выйти из режима (отпустит клавиши) */
+        if (g_buttons == 3) {
+            static uint64_t both_since = 0;
+            if (!both_since) both_since = now_us();
+            if (now_us() - both_since > 2000000ull) {
+                printf("[xrealmouse] both keys held: exit\n");
+                fflush(stdout);
+                break;
+            }
+        }
+
+        /* автовыход по простою */
+        if (g_idle_exit > 0) {
+            if (!g_last_activity) g_last_activity = now_us();
+            if (now_us() - g_last_activity > (uint64_t)g_idle_exit * 1000000ull) {
+                printf("[xrealmouse] idle %ds: exit\n", g_idle_exit);
+                fflush(stdout);
+                break;
+            }
+        }
     }
 
+    if (kfd >= 0 && g_grab_keys) ioctl(kfd, EVIOCGRAB, 0);
     if (g_stop_pilot) {
         pilot_signal(SIGCONT);
         printf("[xrealmouse] pilot resumed\n");
