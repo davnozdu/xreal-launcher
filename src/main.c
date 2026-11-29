@@ -509,6 +509,7 @@ static void open_menu(int kfd, struct app_entry *apps, int *selected) {
         int result = menu_loop(&display, kfd, apps, count, selected);
         if (result != MENU_RUN || count == 0) break;
         struct app_entry chosen = apps[*selected];
+        log_msg("chosen: id=%s exec=%s", chosen.id, chosen.exec);
         /* apps draw on the same layers, so hand the display back first */
         keys_ungrab(kfd);
         osd_close(&display);

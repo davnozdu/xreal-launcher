@@ -319,7 +319,7 @@ static void draw_portal(struct osd *d, int count, int cursor) {
 
     osd_box(d, 0, d->height - d->height / 22, d->width, d->height / 22, 22, 26, 38);
     osd_text(d, l.x0, d->height - d->height / 22 + (d->height / 22 - 16) / 2,
-             "+/- move    ALT open    2x ALT close", 2, 32);
+             "+/- move    ALT open    2x ALT close", 2, 0);
 }
 
 /* ------------------------------------------------------------------- main */
