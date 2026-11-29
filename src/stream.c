@@ -12,6 +12,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifndef PLAYER_AUDIO_FLAG
+#define PLAYER_AUDIO_FLAG "/usrdata/opt/player_audio.glasses"
+#endif
+
 #ifndef STREAM_INTERFACE
 #define STREAM_INTERFACE "usb0"
 #endif
@@ -171,9 +175,15 @@ static int start_player(struct stream_server *s, const char *id, long position, 
         close(commands[1]);
         close(statuses[0]);
         setenv("LD_LIBRARY_PATH", "/lib:/usr/lib:/usrdata/pilot/bin", 1);
+        /* Звук по умолчанию отдаёт телефон (в USB-гарнитуру очков). Плеер в очках
+         * качает аудиодорожку и играет её 20-секундными WAV-клипами — это даёт
+         * щелчки и «догоняющий» звук после паузы, поэтому по умолчанию выключено.
+         * Вернуть: touch /usrdata/opt/player_audio.glasses */
+        int player_audio = access(PLAYER_AUDIO_FLAG, F_OK) == 0;
         char *args[13] = {"xreal_miniplay", "--control-fd", control, "--status-fd",
-                           telemetry, "--start-ms", seek, "--report-audio"};
-        int argc = 8;
+                          telemetry, "--start-ms", seek};
+        int argc = 6;
+        if (player_audio) args[argc++] = "--report-audio";
         if (audio_track) {
             args[argc++] = "--audio-track";
             args[argc++] = track;
