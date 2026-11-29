@@ -22,7 +22,7 @@ STUBS = [
         'fork', 'execv', 'execl', 'waitpid', 'kill', 'poll', 'usleep', 'sync', 'pipe2',
         'socket', 'bind', 'listen', 'accept4', 'send', 'sendto', 'setsockopt', 'inet_pton', 'inet_ntop',
         'clock_gettime', 'sigaction', 'signal', 'opendir', 'readdir', 'closedir',
-        '_exit', '__errno_location', '__assert_fail', 'abort', 'getpid',
+        '_exit', '__errno_location', '__assert_fail', 'abort', 'getpid', 'fwrite', 'vfprintf', 'fputc', 'fputs', 'fprintf',
     ]),
     ('libdl.so.2', 'GLIBC_2.17', ['dlopen', 'dlsym', 'dlerror']),
     ('libm.so.6', 'GLIBC_2.17', ['pow', 'powf', 'ldexp', 'floor', 'floorf', 'sqrtf',
