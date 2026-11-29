@@ -34,6 +34,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --launcher) LAUNCHER=$2; shift 2 ;;
         --player) PLAYER=$2; shift 2 ;;
+        --mouse) MOUSE=$2; shift 2 ;;
         --audq) AUDQ=$2; shift 2 ;;
         --no-player) NO_PLAYER=1; shift ;;
         --no-restart) RESTART=0; shift ;;
@@ -63,6 +64,14 @@ else
     say "NOTE: no audq binary (--audq) — звук в режиме гарнитуры сам не включится"
 fi
 
+# пункты меню из пакета (AirMouse и т.п.)
+if [ -d "$HERE/opt/apps" ]; then
+    for f in "$HERE"/opt/apps/*; do
+        [ -f "$f" ] || continue
+        cp -f "$f" "$B/apps/$(basename "$f")" && chmod +x "$B/apps/$(basename "$f")" || exit 1
+    done
+fi
+
 mkdir -p "$B/packages/netstatus"
 cp -f "$HERE/opt/packages/netstatus/app.conf" "$B/packages/netstatus/app.conf"
 
@@ -80,6 +89,11 @@ fi
 if [ -n "$LAUNCHER" ]; then
     cp -f "$LAUNCHER" "$B/bin/xreal_launcher.new" && chmod +x "$B/bin/xreal_launcher.new" || exit 1
     mv -f "$B/bin/xreal_launcher.new" "$B/bin/xreal_launcher" && say "launcher installed"
+fi
+
+if [ -n "$MOUSE" ]; then
+    cp -f "$MOUSE" "$B/bin/xrealmouse.new" && chmod +x "$B/bin/xrealmouse.new" || exit 1
+    mv -f "$B/bin/xrealmouse.new" "$B/bin/xrealmouse" && say "xrealmouse installed"
 fi
 
 if [ "$NO_PLAYER" = 1 ]; then

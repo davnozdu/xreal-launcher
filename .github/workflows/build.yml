@@ -21,9 +21,11 @@ jobs:
       - name: Build xreal_launcher (ARM64)
         run: |
           python3 build.py --clang clang --output dist/xreal_launcher
+
+          python3 build.py --clang clang --target mouse --output dist/xrealmouse
           file dist/xreal_launcher
           readelf -d dist/xreal_launcher | grep -E "NEEDED|RPATH|RUNPATH"
-          sha256sum dist/xreal_launcher > dist/SHA256SUMS.txt
+          sha256sum dist/xreal_launcher dist/xrealmouse > dist/SHA256SUMS.txt
           cat dist/SHA256SUMS.txt
 
       - name: Build audq (USB-headset audio activation)
@@ -39,5 +41,6 @@ jobs:
           name: xreal-launcher-arm64
           path: |
             dist/xreal_launcher
+            dist/xrealmouse
             dist/audq
             dist/SHA256SUMS.txt

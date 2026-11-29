@@ -50,6 +50,7 @@ __attribute__((naked)) void _start(void) {
 """
 
 SOURCES = ['main.c', 'osd.c', 'keys.c', 'menu.c', 'stream.c']
+MOUSE_SOURCES = ['xrealmouse.c']
 
 
 def make_stub(clang, out_dir, soname, version, symbols):
@@ -71,14 +72,31 @@ def make_stub(clang, out_dir, soname, version, symbols):
     ], check=True)
 
 
+def build_binary(clang, sysroot, stubs, crt, sources, output):
+    output.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run([
+        clang, '--target=aarch64-linux-gnu', '-std=gnu17', '-O2', '-nostdlib',
+        '-fuse-ld=lld', '-Wall', '-Wextra', '-Werror',
+        '-mcpu=cortex-a53', '-mfix-cortex-a53-835769', '-Wl,--fix-cortex-a53-843419',
+        '-isystem', f'{sysroot}/include',
+        '-Wl,--dynamic-linker,/lib/ld-linux-aarch64.so.1',
+        '-Wl,--disable-new-dtags,-rpath,/usrdata/pilot/bin:/lib:/usr/lib',
+        '-Wl,--no-undefined',
+        str(crt), *[str(ROOT / 'src' / src) for src in sources],
+        '-L', str(stubs),
+        *[f'-l:{soname}' for soname, _, _ in STUBS],
+        '-o', str(output),
+    ], check=True)
+    print(f'Built {output} ({output.stat().st_size} bytes)')
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--clang', default='clang')
     p.add_argument('--sysroot', default='/usr/aarch64-linux-gnu')
     p.add_argument('--output', type=Path)
+    p.add_argument('--target', choices=['launcher', 'mouse', 'all'], default='all')
     args = p.parse_args()
-    output = args.output or ROOT / 'dist/xreal_launcher'
-    output.parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory() as td:
         td_path = Path(td)
@@ -88,20 +106,13 @@ def main():
             make_stub(args.clang, stubs, soname, ver, syms)
         crt = td_path / 'crt_start.c'
         crt.write_text(CRT_START)
-        subprocess.run([
-            args.clang, '--target=aarch64-linux-gnu', '-std=gnu17', '-O2', '-nostdlib',
-            '-fuse-ld=lld', '-Wall', '-Wextra', '-Werror',
-            '-mcpu=cortex-a53', '-mfix-cortex-a53-835769', '-Wl,--fix-cortex-a53-843419',
-            '-isystem', f'{args.sysroot}/include',
-            '-Wl,--dynamic-linker,/lib/ld-linux-aarch64.so.1',
-            '-Wl,--disable-new-dtags,-rpath,/usrdata/pilot/bin:/lib:/usr/lib',
-            '-Wl,--no-undefined',
-            str(crt), *[str(ROOT / 'src' / src) for src in SOURCES],
-            '-L', str(stubs),
-            *[f'-l:{soname}' for soname, _, _ in STUBS],
-            '-o', str(output),
-        ], check=True)
-    print(f'Built {output} ({output.stat().st_size} bytes)')
+
+        if args.target in ('launcher', 'all'):
+            build_binary(args.clang, args.sysroot, stubs, crt, SOURCES,
+                         args.output or ROOT / 'dist/xreal_launcher')
+        if args.target in ('mouse', 'all'):
+            out = args.output if (args.output and args.target == 'mouse') else ROOT / 'dist/xrealmouse'
+            build_binary(args.clang, args.sysroot, stubs, crt, MOUSE_SOURCES, out)
 
 
 if __name__ == '__main__':

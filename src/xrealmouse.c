@@ -1,0 +1,264 @@
+/*
+ * xrealmouse — AirMouse для XREAL One Pro.
+ *
+ * Гироскоп очков (libimu.so) -> относительные дельты HID-мыши хосту,
+ * аппаратные кнопки -> левая/правая кнопка мыши. Пишет отчёты напрямую
+ * в /dev/hidg1 (report id 1, 7 байт: кнопки, X int16, Y int16, колесо).
+ *
+ * Запускается из меню лаунчера (пункт airmouse), останавливается SIGTERM.
+ */
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#define HID_PATH    "/dev/hidg1"
+#define INPUT_PATH  "/dev/input/event0"
+
+#define GYRO_SCALE  (4000.0 / 8388608.0)   /* 20-бит << 4, +-4000 dps */
+#define PX_PER_DEG  36.0                   /* как в плеере */
+#define DEADZONE    0.25                   /* dps, ниже — дрожание */
+#define SMOOTH      0.45                   /* сглаживание угловой скорости */
+#define BIAS_LIMIT  2.5                    /* dps */
+#define FLUSH_US    8000                   /* 125 Гц */
+
+/* struct input_event на arm64: 24 байта, без linux/input.h (в кросс-сборке его нет) */
+struct input_event {
+    int64_t sec;
+    int64_t usec;
+    uint16_t type;
+    uint16_t code;
+    int32_t value;
+};
+#define EV_KEY 0x01
+
+#define KEY_GESTURE 373                    /* жест-кнопка: левый клик */
+#define KEY_MENU    431                    /* кнопка меню: правый клик */
+
+static int g_hid = -1;
+static int g_verbose = 1;
+static int g_buttons = 0;                  /* бит0 = левая, бит1 = правая */
+static volatile double g_px = 0.0;         /* недосланные пиксели */
+static volatile double g_py = 0.0;
+
+static uint64_t g_last_ts = 0;
+static uint64_t g_samples = 0;
+static uint64_t g_last_flush = 0;
+
+static double g_rate_y = 0.0, g_rate_p = 0.0;
+static double g_bias_y = 0.0, g_bias_p = 0.0;
+static double g_prev_y = 0.0, g_prev_p = 0.0;
+static int g_still = 0;
+static int g_bias_updates = 0;
+
+static uint64_t now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)(ts.tv_nsec / 1000);
+}
+
+static double dabs(double x) { return x < 0.0 ? -x : x; }
+static double dclamp(double x, double lo, double hi) {
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+
+static void hid_open(void) {
+    if (g_hid >= 0) return;
+    g_hid = open(HID_PATH, O_WRONLY | O_NONBLOCK);
+    if (g_hid < 0 && g_verbose) {
+        printf("[xrealmouse] cannot open %s\n", HID_PATH);
+        fflush(stdout);
+    }
+}
+
+static void send_report(int buttons, int dx, int dy, int wheel) {
+    unsigned char r[7];
+    if (g_hid < 0) hid_open();
+    if (g_hid < 0) return;
+    r[0] = 0x01;
+    r[1] = (unsigned char)buttons;
+    r[2] = (unsigned char)(dx & 0xff);
+    r[3] = (unsigned char)((dx >> 8) & 0xff);
+    r[4] = (unsigned char)(dy & 0xff);
+    r[5] = (unsigned char)((dy >> 8) & 0xff);
+    r[6] = (unsigned char)wheel;
+    if (write(g_hid, r, sizeof(r)) < 0) {
+        close(g_hid);
+        g_hid = -1;
+    }
+}
+
+/* Отдаёт накопленное движение одним отчётом (или отчёт о состоянии кнопок). */
+static void flush_motion(int force) {
+    int dx = (int)g_px;
+    int dy = (int)g_py;
+    if (!force && dx == 0 && dy == 0) return;
+    if (dx > 3000) dx = 3000;
+    if (dx < -3000) dx = -3000;
+    if (dy > 3000) dy = 3000;
+    if (dy < -3000) dy = -3000;
+    g_px -= (double)dx;
+    g_py -= (double)dy;
+    send_report(g_buttons, dx, dy, 0);
+    g_last_flush = now_us();
+}
+
+static void parse_packet(const unsigned char *p) {
+    if (p[0] != 2) return;
+
+    uint64_t ts = 0;
+    uint32_t flags = 0;
+    int32_t rgx = 0, rgy = 0, rgz = 0;
+    memcpy(&ts, p + 0x05, 8);
+    memcpy(&flags, p + 0x15, 4);
+    memcpy(&rgx, p + 0x19, 4);
+    memcpy(&rgy, p + 0x1d, 4);
+    memcpy(&rgz, p + 0x21, 4);
+
+    if ((flags & 0x0b) != 0x0b) return;
+    if (ts == g_last_ts) return;
+
+    /* info_anglvel_matrix = [0,-1,0; 1,0,0; 0,0,1] */
+    double rx = -(double)rgy * GYRO_SCALE;
+    double ry =  (double)rgx * GYRO_SCALE;
+    double rz =  (double)rgz * GYRO_SCALE;
+
+    g_samples++;
+    if (g_samples == 1 && g_verbose) {
+        printf("[xrealmouse] first sample: gyro %.2f %.2f %.2f dps\n", rx, ry, rz);
+        fflush(stdout);
+    }
+
+    double dt = 0.0;
+    if (g_last_ts > 0 && ts > g_last_ts) {
+        dt = (double)(ts - g_last_ts) * 1e-9;
+        if (dt > 0.05) dt = 0.0;   /* пропуск пакетов: не рывком */
+    }
+    g_last_ts = ts;
+
+    double dy = dabs(ry - g_prev_y);
+    double dp = dabs(rz - g_prev_p);
+    g_prev_y = ry;
+    g_prev_p = rz;
+
+    if (dabs(ry) < 2.0 && dabs(rz) < 2.0 && dy < 0.4 && dp < 0.4) {
+        if (++g_still >= 40) {
+            double k = g_bias_updates < 100 ? 0.02 : 0.001;
+            g_bias_y = dclamp(g_bias_y + (ry - g_bias_y) * k, -BIAS_LIMIT, BIAS_LIMIT);
+            g_bias_p = dclamp(g_bias_p + (rz - g_bias_p) * k, -BIAS_LIMIT, BIAS_LIMIT);
+            g_bias_updates++;
+        }
+    } else {
+        g_still = 0;
+    }
+
+    double cy = ry - g_bias_y;   /* pitch: + = вниз */
+    double cz = rz - g_bias_p;   /* yaw:   + = влево */
+
+    if (dabs(cy) < DEADZONE) cy = 0.0;
+    if (dabs(cz) < DEADZONE) cz = 0.0;
+
+    g_rate_y += (cy - g_rate_y) * SMOOTH;
+    g_rate_p += (cz - g_rate_p) * SMOOTH;
+
+    if (dt > 0.0) {
+        g_py += g_rate_y * dt * PX_PER_DEG;             /* голова вниз -> курсор вниз */
+        g_px += -g_rate_p * dt * PX_PER_DEG;            /* голова вправо -> курсор вправо */
+    }
+}
+
+static void on_batch(const void *data, int len) {
+    const unsigned char *buf = (const unsigned char *)data;
+    if (!buf || len < 128) return;
+    if (len >= 0x34 + 128) {
+        int count = (len - 0x34) / 128;
+        if (count > 10) count = 10;
+        for (int i = 0; i < count; i++) parse_packet(buf + 0x34 + i * 128);
+    } else {
+        parse_packet(buf);
+    }
+}
+
+int main(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+
+    if (g_verbose) {
+        printf("[xrealmouse] start\n");
+        fflush(stdout);
+    }
+
+    hid_open();
+
+    int kfd = open(INPUT_PATH, O_RDONLY | O_NONBLOCK);
+    if (kfd < 0) {
+        printf("[xrealmouse] cannot open %s\n", INPUT_PATH);
+        fflush(stdout);
+    }
+
+    void *lib = dlopen("/lib/libimu.so", RTLD_LAZY);
+    if (!lib) {
+        printf("[xrealmouse] dlopen libimu failed: %s\n", dlerror());
+        fflush(stdout);
+        return 2;
+    }
+    int (*set_cb_eis)(void (*)(const void *, int)) = dlsym(lib, "NRImuSetCallback_EIS");
+    int (*set_cb)(void (*)(const void *, int)) = dlsym(lib, "NRImuSetCallback");
+    int (*imu_start)(void) = dlsym(lib, "NRImuStart");
+    int (*imu_stop)(void) = dlsym(lib, "NRImuStop");
+    if ((!set_cb_eis && !set_cb) || !imu_start || !imu_stop) {
+        printf("[xrealmouse] libimu symbols missing\n");
+        fflush(stdout);
+        return 3;
+    }
+    if (imu_start() != 0) {
+        printf("[xrealmouse] NRImuStart failed\n");
+        fflush(stdout);
+        return 4;
+    }
+    if (set_cb_eis) set_cb_eis(on_batch);
+    if (set_cb) set_cb(on_batch);
+
+    if (g_verbose) {
+        printf("[xrealmouse] IMU running, hidg %d, input fd %d\n", g_hid, kfd);
+        fflush(stdout);
+    }
+
+    struct pollfd pfd;
+    pfd.fd = kfd;
+    pfd.events = POLLIN;
+
+    for (;;) {
+        int pr = kfd >= 0 ? poll(&pfd, 1, FLUSH_US / 1000) : (usleep(FLUSH_US), 0);
+
+        if (pr > 0 && (pfd.revents & POLLIN)) {
+            struct input_event ev;
+            for (;;) {
+                ssize_t n = read(kfd, &ev, sizeof(ev));
+                if (n != (ssize_t)sizeof(ev)) break;
+                if (ev.type != EV_KEY) continue;
+                if (ev.value == 2) continue;   /* автоповтор */
+                int bit = 0;
+                if (ev.code == KEY_GESTURE) bit = 1;
+                else if (ev.code == KEY_MENU) bit = 2;
+                else continue;
+                if (ev.value == 1) g_buttons |= bit;
+                else g_buttons &= ~bit;
+                flush_motion(1);
+                if (g_verbose) {
+                    printf("[xrealmouse] key %d -> buttons %d\n", ev.code, g_buttons);
+                    fflush(stdout);
+                }
+            }
+        }
+
+        flush_motion(0);
+    }
+
+    if (imu_stop) imu_stop();
+    return 0;
+}
