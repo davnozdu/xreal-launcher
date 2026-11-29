@@ -357,7 +357,7 @@ int main(int argc, char **argv) {
              * и Pilot, поэтому режим не включаем */
             printf("[xrealmouse] event0 busy, refusing to start\n");
             fflush(stdout);
-            if (imu_stop) imu_stop();
+            unlink(PID_PATH);
             return 1;
         }
     }
