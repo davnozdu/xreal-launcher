@@ -417,14 +417,29 @@ int main(int argc, char **argv) {
 
         flush_motion(0);
 
-        /* центр + ALT вместе 2 с = выйти из режима (отпустит клавиши) */
-        if (g_buttons == 3) {
-            static uint64_t both_since = 0;
-            if (!both_since) both_since = now_us();
-            if (now_us() - both_since > 2000000ull) {
-                printf("[xrealmouse] both keys held: exit\n");
-                fflush(stdout);
-                break;
+        /* выход: центр + ALT вместе, дважды (каждое нажатие пары — один клик).
+         * Отсчёт по фронту «оба нажаты», поэтому подходит и одновременное нажатие,
+         * и последовательное (центр, затем ALT, не отпуская). */
+        {
+            static int both_armed = 0;
+            static int combo_hits = 0;
+            static uint64_t combo_last = 0;
+            if (g_buttons == 3) {
+                if (!both_armed) {
+                    both_armed = 1;
+                    if (now_us() - combo_last > 2000000ull) combo_hits = 0;
+                    combo_hits++;
+                    combo_last = now_us();
+                    printf("[xrealmouse] combo %d/2\n", combo_hits);
+                    fflush(stdout);
+                    if (combo_hits >= 2) {
+                        printf("[xrealmouse] exit combo: done\n");
+                        fflush(stdout);
+                        break;
+                    }
+                }
+            } else {
+                both_armed = 0;
             }
         }
 
