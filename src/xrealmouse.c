@@ -472,6 +472,10 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* последний отчёт с нулевыми кнопками: иначе хост остаётся с «зажатой»
+     * кнопкой (курсор тащится, клики не срабатывают) */
+    for (int i = 0; i < 3; i++) send_report(0, 0, 0, 0);
+
     if (kfd >= 0 && g_grab_keys) ioctl(kfd, EVIOCGRAB, 0);
     if (g_stop_pilot) {
         pilot_signal(SIGCONT);
