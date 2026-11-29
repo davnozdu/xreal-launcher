@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #define HID_PATH    "/dev/hidg1"
+#define PID_PATH  "/usrdata/opt/var/xrealmouse.pid"
 #define CONF_PATH   "/usrdata/opt/var/airmouse.conf"
 #define INPUT_PATH  "/dev/input/event0"
 
@@ -321,6 +322,15 @@ int main(int argc, char **argv) {
     signal(SIGTERM, on_term);
     signal(SIGINT, on_term);
 
+    {
+        int pf = open(PID_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (pf >= 0) {
+            char pidbuf[16];
+            int len = snprintf(pidbuf, sizeof(pidbuf), "%d\n", (int)getpid());
+            if (write(pf, pidbuf, (size_t)len) < 0) { /* не критично */ }
+            close(pf);
+        }
+    }
     if (g_stop_pilot) {
         pilot_signal(SIGSTOP);
         printf("[xrealmouse] pilot paused\n");
@@ -342,6 +352,14 @@ int main(int argc, char **argv) {
         int rc = ioctl(kfd, EVIOCGRAB, 1);
         printf("[xrealmouse] EVIOCGRAB -> %d\n", rc);
         fflush(stdout);
+        if (rc != 0) {
+            /* устройство занято (открыто меню лаунчера): без захвата кнопки достанутся
+             * и Pilot, поэтому режим не включаем */
+            printf("[xrealmouse] event0 busy, refusing to start\n");
+            fflush(stdout);
+            if (imu_stop) imu_stop();
+            return 1;
+        }
     }
 
     void *lib = dlopen("/lib/libimu.so", RTLD_LAZY);
@@ -460,6 +478,7 @@ int main(int argc, char **argv) {
         printf("[xrealmouse] pilot resumed\n");
     }
     if (imu_stop) imu_stop();
+    unlink(PID_PATH);
     printf("[xrealmouse] stop\n");
     fflush(stdout);
     return 0;

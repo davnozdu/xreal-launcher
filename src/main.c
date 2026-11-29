@@ -38,6 +38,7 @@
 
 #define CONF_PATH "/usrdata/xreal_launcher.conf"
 #define MENU_LIST "/usrdata/opt/var/menu.list"
+#define MENU_MARK "/usrdata/opt/var/menu.open"
 #define SCAN_SCRIPT "/usrdata/opt/lib/scan_apps.sh"
 #define LOG_PATH "/usrdata/opt/var/log/launcher.log"
 #define PLAYER_BIN "/usrdata/opt/packages/player/xreal_miniplay"
@@ -488,7 +489,21 @@ static void open_menu(int kfd, struct app_entry *apps, int *selected) {
         resume_pilot();
         return;
     }
-    keys_grab(kfd);
+    /* event0 может быть уже захвачен демоном AirMouse: тогда меню не открываем,
+     * иначе оно висело бы с невидимым захватом и кнопки пропадали бы у Pilot. */
+    if (keys_grab(kfd) != 0) {
+        log_msg("menu: event0 busy (airmouse running?), menu not opened");
+        osd_close(&display);
+        resume_pilot();
+        return;
+    }
+    int mark = open(MENU_MARK, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (mark >= 0) {
+        char pidbuf[16];
+        int len = snprintf(pidbuf, sizeof(pidbuf), "%d\n", (int)getpid());
+        if (write(mark, pidbuf, (size_t)len) < 0) { /* маркер необязателен */ }
+        close(mark);
+    }
 
     for (;;) {
         int result = menu_loop(&display, kfd, apps, count, selected);
@@ -528,6 +543,7 @@ static void open_menu(int kfd, struct app_entry *apps, int *selected) {
     }
 
     keys_ungrab(kfd);
+    unlink(MENU_MARK);
     osd_close(&display);
     resume_pilot();
     log_msg("menu closed");
