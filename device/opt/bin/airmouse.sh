@@ -19,6 +19,11 @@ if running; then
 fi
 
 [ -x "$B/bin/xrealmouse" ] || { echo "AirMouse: нет $B/bin/xrealmouse"; exit 1; }
+# USB HID хоста держит Pilot; после видео с телефона он выгружен (pilot-off.sh)
+if [ -e /tmp/pilot-off ]; then
+    echo "AirMouse: Pilot выгружен для видео с телефона — перезагрузи очки (6 кликов)"
+    exit 1
+fi
 
 # Меню лаунчера держит event0 эксклюзивно — тогда режим не включаем,
 # иначе оба процесса застревают и кнопки пропадают у Pilot.

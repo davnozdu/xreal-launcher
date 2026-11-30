@@ -16,4 +16,5 @@ if [ "$st" = "XRUN" ]; then
     echo "UAC state now: $(awk '/^state/{print $2}' $PCM 2>/dev/null)"
 fi
 [ -x "$AUDQ" ] || { echo "нет $AUDQ"; exit 1; }
+[ -e /tmp/pilot-off ] && { echo "Pilot выгружен для видео с телефона — после перезагрузки (6 кликов)"; exit 1; }
 LD_PRELOAD=/lib/libstdc++.so.6 LD_LIBRARY_PATH=/lib:/usr/lib "$AUDQ" paon

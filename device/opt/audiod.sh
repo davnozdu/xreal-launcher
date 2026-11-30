@@ -54,6 +54,13 @@ lastpid=""
 xrun=0
 tick=0
 while [ ! -e "$B/audiod.off" ]; do
+    # pilot-off.sh unloaded Pilot for a 1080p phone stream: audq then hangs
+    # forever (and would freeze this loop), so leave the amplifier alone until
+    # the 6-click reboot brings Pilot back.
+    if [ -e /tmp/pilot-off ]; then
+        sleep 10
+        continue
+    fi
     pid=$(pidof audio_service 2>/dev/null)
     st=$(state)
 
