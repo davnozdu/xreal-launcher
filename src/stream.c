@@ -149,7 +149,8 @@ static void request_stop(struct stream_server *s, int64_t now) {
     s->stop_term_at = now + 6000;
 }
 
-static int start_player(struct stream_server *s, const char *id, long position, long audio_track, int paused) {
+static int start_player(struct stream_server *s, const char *id, long position, long audio_track, int paused,
+                        int live) {
     int commands[2], statuses[2];
     if (pipe2(commands, O_NONBLOCK) != 0) return 0;
     if (pipe2(statuses, O_NONBLOCK) != 0) {
@@ -185,6 +186,8 @@ static int start_player(struct stream_server *s, const char *id, long position, 
         }
         if (helper > 0) (void)waitpid(helper, NULL, 0);
         setenv("LD_LIBRARY_PATH", "/lib:/usr/lib:/usrdata/pilot/bin", 1);
+        /* LIVE: the phone mirrors an app as raw H.264; the player shows each frame on arrival. */
+        if (live) setenv("XREAL_LIVE", "1", 1);
         /* No XREAL_DISPLAY_POOL=4: the firmware still writes into the DP-input pool
          * without a DP signal and the video flickered with white stripes (seen on a
          * phone, 1080p and 720p). The player's own display pool fits after pool 6 is
@@ -257,16 +260,19 @@ static void answer(struct stream_server *s, int64_t now) {
     if (!strcmp(operation, "START")) {
         char *track = strtok_r(NULL, " \r\n", &save);
         char *paused = strtok_r(NULL, " \r\n", &save);
+        char *mode = strtok_r(NULL, " \r\n", &save);
         long audio_track = 0;
         if (!parse_value(argument, INT32_MAX, &value) ||
             (track && !parse_value(track, INT32_MAX, &audio_track)) ||
             (paused && strcmp(paused, "0") && strcmp(paused, "1")) ||
+            (mode && strcmp(mode, "LIVE")) ||
             strtok_r(NULL, " \r\n", &save)) goto send_reply;
         if (s->player > 0 && strcmp(id, s->session)) {
             snprintf(reply, sizeof(reply), "ERR busy\n");
             goto send_reply;
         }
-        if (strcmp(id, s->session) && !start_player(s, id, value, audio_track, paused && *paused == '1')) {
+        if (strcmp(id, s->session) && !start_player(s, id, value, audio_track, paused && *paused == '1',
+                                                   mode != NULL)) {
             snprintf(reply, sizeof(reply), "ERR player\n");
             goto send_reply;
         }
