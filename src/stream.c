@@ -185,8 +185,10 @@ static int start_player(struct stream_server *s, const char *id, long position, 
         }
         if (helper > 0) (void)waitpid(helper, NULL, 0);
         setenv("LD_LIBRARY_PATH", "/lib:/usr/lib:/usrdata/pilot/bin", 1);
-        /* Display buffers come from the idle DP-input VB pool 4 (see pilot-off.sh). */
-        setenv("XREAL_DISPLAY_POOL", "4", 1);
+        /* No XREAL_DISPLAY_POOL=4: the firmware still writes into the DP-input pool
+         * without a DP signal and the video flickered with white stripes (seen on a
+         * phone, 1080p and 720p). The player's own display pool fits after pool 6 is
+         * released and falls back to one buffer otherwise. */
         /* Android decodes streamed audio and sends it to the selected output. */
         char *args[14] = {"xreal_miniplay", "--control-fd", control, "--status-fd",
                           telemetry, "--start-ms", seek, "--report-audio", "--no-audio"};

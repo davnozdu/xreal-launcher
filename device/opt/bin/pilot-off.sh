@@ -1,6 +1,6 @@
 #!/bin/sh
-# pilot-off.sh - free MMZ for a 1080p phone stream (MMZ ~40 MB free -> ~65 MB, and the
-# player borrows its display buffers from the idle DP-input pool 4: XREAL_DISPLAY_POOL).
+# pilot-off.sh - free MMZ for a 1080p phone stream (MMZ ~40 MB free -> ~65 MB, room for
+# the decoder and the player's own display pool; the DP-input pool 4 must not be lent).
 # The launcher runs it in the player's child before the decoder starts.
 #
 # Pilot is KEPT running. Unloading it was tried and dropped: the launcher stopped
