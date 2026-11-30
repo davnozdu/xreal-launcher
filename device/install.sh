@@ -65,6 +65,11 @@ cp -f "$HERE/opt/init.d/S60-audio-on" "$B/init.d/S60-audio-on" && chmod +x "$B/i
 # CPU clock follows the load instead of a fixed 1272 MHz
 cp -f "$HERE/opt/cpufreqd.sh" "$B/cpufreqd.sh" && chmod +x "$B/cpufreqd.sh" || exit 1
 cp -f "$HERE/opt/init.d/S55-cpufreq" "$B/init.d/S55-cpufreq" && chmod +x "$B/init.d/S55-cpufreq"
+# plain 2D DP measured smooth at 504 MHz (see the header of cpufreqd.sh); Pilot
+# lifts the ceiling itself for AI HDR / 2D->3D. Keep a hand-edited conf.
+if [ ! -f "$B/cpufreq.conf" ]; then
+    echo "dp_max=504000" > "$B/cpufreq.conf" && say "cpufreq.conf: dp_max=504000"
+fi
 if [ -n "$AUDQ" ] && [ -f "$AUDQ" ]; then
     cp -f "$AUDQ" "$B/bin/audq" && chmod +x "$B/bin/audq" && say "audq installed"
 elif [ -x "$B/bin/audq" ]; then
