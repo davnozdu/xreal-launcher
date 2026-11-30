@@ -217,6 +217,7 @@ static int start_player(struct stream_server *s, const char *id, long position, 
     s->stop_deadline = s->stop_term_at = 0;
     memcpy(s->session, id, sizeof(s->session));
     s->status = (struct stream_status){.phase = STREAM_STARTING, .volume = 80};
+    s->status_at = 0;
     s->audio_count = s->audio_ready = 0;
     return 1;
 }
@@ -304,8 +305,16 @@ static void answer(struct stream_server *s, int64_t now) {
     }
 
     s->last_contact = now;
+    /* The player reports at most every 250 ms; the phone syncs its audio to this position,
+     * so give the position as of now, not as of the last report. */
+    int64_t position = s->status.position_ms;
+    if (s->status.phase == STREAM_PLAYING && s->status_at && now > s->status_at) {
+        int64_t age = now - s->status_at;
+        position += age < 1000 ? age : 1000;
+        if (s->status.duration_ms > 0 && position > s->status.duration_ms) position = s->status.duration_ms;
+    }
     snprintf(reply, sizeof(reply), "OK %d %lld %lld %d %d %d %d\n", s->status.phase,
-             (long long)s->status.position_ms, (long long)s->status.duration_ms, s->status.volume,
+             (long long)position, (long long)s->status.duration_ms, s->status.volume,
              s->status.width, s->status.height, s->status.seekable);
 send_reply:
     (void)send(s->client, reply, strlen(reply), MSG_NOSIGNAL);
@@ -358,6 +367,7 @@ void stream_tick(struct stream_server *s, int64_t now) {
                 if (s->status.phase == STREAM_PAUSED && pending.phase == STREAM_PLAYING)
                     s->last_contact = now;
                 s->status = pending;
+                s->status_at = now;
             }
         }
         int status;
