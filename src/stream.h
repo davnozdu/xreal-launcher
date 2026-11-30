@@ -38,6 +38,7 @@ struct stream_server {
     size_t received;
     int64_t next_check, next_beacon, client_deadline, last_contact, stop_deadline, stop_term_at;
     struct stream_status status;
+    int64_t status_at; /* launcher time (ms) when status arrived from the player */
     struct stream_audio_info tracks[STREAM_MAX_AUDIO_TRACKS];
     int audio_count, audio_ready;
 };
