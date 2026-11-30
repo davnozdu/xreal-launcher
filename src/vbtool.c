@@ -7,8 +7,8 @@
  *
  * Measured on One Pro: MMZ has ~40 MB free with Pilot running and a 1080p decoder
  * session needs ~57 MB plus the display buffers. Pool 6 (5 x 5.1 MB) is safe to
- * release (+25 MB); the player then borrows its display buffers from the idle
- * DP-input pool 4 (XREAL_DISPLAY_POOL). Pool 2 is NOT released: media_service keeps
+ * release (+25 MB) and leaves room for the player's own display pool. Do not lend
+ * the DP-input pool 4 to the player: its blocks get overwritten (white stripes). Pool 2 is NOT released: media_service keeps
  * using its blocks and floods the kernel log (~24% CPU). The small 4 KB pools
  * carry audio. Ids are the record ids written by mpp_vb_config on this firmware.
  *
