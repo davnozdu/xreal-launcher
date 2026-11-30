@@ -1,6 +1,7 @@
 /* vbtool - release the MPP VB pools Pilot owns, so the H.264 decoder has room for 1080p.
  *
- *   vbtool down   destroy every idle pool listed in /tmp/vb_config_file and save
+ *   vbtool down   destroy the idle frame-sized pools (blocks >= 1 MB) listed in
+ *                 /tmp/vb_config_file and save
  *                 the released records to /tmp/vb_released
  *   vbtool up     recreate the released pools in the same order and sizes; exit 0
  *                 only when every pool got its original id back
@@ -26,6 +27,9 @@ char *dlerror(void);
 
 enum { RTLD_NOW = 2, RTLD_GLOBAL = 0x100, O_RDONLY = 0, O_WRONLY = 01, O_CREAT = 0100, O_TRUNC = 01000 };
 enum { MAX_POOLS = 16 };
+/* Only frame-sized pools are worth releasing. The small ones (4 KB blocks) carry
+ * audio: releasing pools 0/1 silenced the speakers while Pilot kept running. */
+#define MIN_BLOCK_SIZE (1024 * 1024)
 #define CONFIG "/tmp/vb_config_file"
 #define RELEASED "/tmp/vb_released"
 
@@ -75,7 +79,7 @@ int main(int argc, char **argv) {
             return 1;
         }
         for (int i = 0; i < count; i++) {
-            if (pools[i].block_size <= 0 || pools[i].block_count <= 0) continue;
+            if (pools[i].block_size < MIN_BLOCK_SIZE || pools[i].block_count <= 0) continue;
             int busy = destroy((unsigned)pools[i].id) != 0;
             printf("vbtool: pool %lld (%lld x %lld) %s\n", pools[i].id, pools[i].block_count,
                    pools[i].block_size, busy ? "busy, kept" : "released");

@@ -1,6 +1,11 @@
 #!/bin/sh
-# pilot-off.sh - unload Pilot and release its MMZ pools before a phone stream,
-# so the hardware H.264 decoder has room for 1080p (~40 MB free -> ~130 MB).
+# pilot-off.sh - unload Pilot and release its large MMZ pools before a phone stream,
+# so the hardware H.264 decoder has room for 1080p (MMZ ~40 MB free -> ~130 MB,
+# RAM ~23 MB free -> ~110 MB: Pilot alone holds 146 MB).
+#
+# The speakers keep working without Pilot (audio_service plays the USB stream and
+# audiod.sh holds the amplifier on). Only the small 4 KB pools must stay: releasing
+# them silenced the audio, which is why vbtool frees frame-sized pools only.
 #
 # Pilot is not needed while xreal_miniplay owns the OLED. It cannot be started
 # again in place (a second instance hangs in the coprocessor RPC), so it comes
