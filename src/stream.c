@@ -143,7 +143,10 @@ static int send_command(struct stream_server *s, int operation, int64_t value) {
 static void request_stop(struct stream_server *s, int64_t now) {
     if (s->player <= 0 || s->stop_deadline) return;
     if (!send_command(s, STREAM_STOP, 0)) kill(s->player, SIGTERM);
-    s->stop_deadline = now + 8000;
+    /* SIGKILL leaks the player's MMZ (decoder + display pools) until reboot, so it is
+     * the last step: STOP, then SIGTERM after 6 s (the player cleans up on it), KILL at 15 s. */
+    s->stop_deadline = now + 15000;
+    s->stop_term_at = now + 6000;
 }
 
 static int start_player(struct stream_server *s, const char *id, long position, long audio_track, int paused) {
@@ -207,7 +210,7 @@ static int start_player(struct stream_server *s, const char *id, long position, 
     s->status_fd = statuses[0];
     s->player = pid;
     s->player_peer = s->client_peer;
-    s->stop_deadline = 0;
+    s->stop_deadline = s->stop_term_at = 0;
     memcpy(s->session, id, sizeof(s->session));
     s->status = (struct stream_status){.phase = STREAM_STARTING, .volume = 80};
     s->audio_count = s->audio_ready = 0;
@@ -361,10 +364,14 @@ void stream_tick(struct stream_server *s, int64_t now) {
             close(s->status_fd);
             s->player = 0;
             s->control = s->status_fd = -1;
-            s->stop_deadline = 0;
+            s->stop_deadline = s->stop_term_at = 0;
         } else {
             /* Android can suspend on pause. Keep the session resumable while USB is attached. */
             if (s->status.phase != STREAM_PAUSED && now - s->last_contact > 12000) request_stop(s, now);
+            if (s->stop_term_at && now > s->stop_term_at) {
+                s->stop_term_at = 0;
+                kill(s->player, SIGTERM);
+            }
             if (s->stop_deadline && now > s->stop_deadline) kill(s->player, SIGKILL);
         }
     }

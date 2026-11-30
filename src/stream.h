@@ -36,7 +36,7 @@ struct stream_server {
     struct in_addr client_peer, player_peer;
     char session[33], line[128];
     size_t received;
-    int64_t next_check, next_beacon, client_deadline, last_contact, stop_deadline;
+    int64_t next_check, next_beacon, client_deadline, last_contact, stop_deadline, stop_term_at;
     struct stream_status status;
     struct stream_audio_info tracks[STREAM_MAX_AUDIO_TRACKS];
     int audio_count, audio_ready;
