@@ -7,9 +7,9 @@
  *                 only when every pool got its original id back
  *
  * Measured on One Pro: MMZ has ~40 MB free with Pilot running, a 1080p decoder
- * session needs ~50 MB plus the display buffers. Unloading Pilot frees 14 MB and
- * `vbtool down` another ~78 MB (pools 4 and 5 stay: the DP input keeps blocks bound).
- * Pilot cannot be started again in place, so the glasses are rebooted afterwards.
+ * session needs ~50 MB plus the display buffers. `vbtool down` frees ~77 MB
+ * (pools 2 and 6) with Pilot still running; pools 4 and 5 stay because the DP
+ * input keeps blocks bound. The DP picture returns after a reboot.
  *
  * No libc headers: the build links GLIBC_2.17 stubs and declares what it uses.
  * Pool record written by mpp_vb_config: 6 x int64 [pool_id, block_size, block_count, 0, 0, 0]. */

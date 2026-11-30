@@ -176,8 +176,8 @@ static int start_player(struct stream_server *s, const char *id, long position, 
     if (pid == 0) {
         close(commands[1]);
         close(statuses[0]);
-        /* Free Pilot's MMZ before the decoder starts: 1080p does not fit while Pilot runs.
-         * Done here, in the child, so the control socket keeps answering STATUS meanwhile. */
+        /* Release the large VB pools before the decoder starts: 1080p does not fit in the
+         * ~40 MB MMZ left otherwise. Pilot keeps running (see pilot-off.sh). */
         pid_t helper = fork();
         if (helper == 0) {
             execl("/bin/sh", "sh", PILOT_OFF, (char *)NULL);
