@@ -802,7 +802,11 @@ int main(int argc, char **argv) {
         if (taps > 0 && (now - last_tap >= g_cfg.settle_ms || now - first_tap > 6000)) {
             int series = taps;
             taps = 0;
-            if (series >= g_cfg.clicks_reboot) {
+            if (stream.player) {
+                /* The player owns the temple keys while it streams (clicks, AirMouse, menu):
+                 * a burst of presses there must not reboot the glasses or start AirMouse. */
+                log_msg("series of %d ignored: stream player running", series);
+            } else if (series >= g_cfg.clicks_reboot) {
                 reboot_now();
             } else if (series == g_cfg.clicks_menu && !stream.player) {
                 open_menu(fd, apps, &selected);
