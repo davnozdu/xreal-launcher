@@ -30,9 +30,24 @@ echo $$ > "$PIDFILE"
 
 state() { awk '/^state/{print $2}' "$PCM" 2>/dev/null; }
 
+# audq does its work and prints the result, but does not exit afterwards (its IPC
+# client keeps it alive). Waiting for it froze this daemon after the first call,
+# so every call runs in the background and is killed after 4 s.
+run_audq() {
+    out=/tmp/audq.$$
+    LD_PRELOAD=/lib/libstdc++.so.6 LD_LIBRARY_PATH=/lib:/usr/lib "$AUDQ" "$@" > "$out" 2>&1 &
+    qpid=$!
+    n=0
+    while [ $n -lt 8 ] && kill -0 "$qpid" 2>/dev/null; do sleep 0.5; n=$((n + 1)); done
+    kill -9 "$qpid" 2>/dev/null
+    wait "$qpid" 2>/dev/null
+    cat "$out"
+    rm -f "$out"
+}
+
 amp_on() {
     [ -x "$AUDQ" ] || { log "нет $AUDQ — усилитель включить нечем"; return 1; }
-    LD_PRELOAD=/lib/libstdc++.so.6 LD_LIBRARY_PATH=/lib:/usr/lib "$AUDQ" paon >> "$LOG" 2>&1
+    run_audq paon >> "$LOG" 2>&1
 }
 
 restart_service() {
@@ -43,7 +58,7 @@ restart_service() {
 
 amp_disabled() {
     [ -x "$AUDQ" ] || return 1
-    out=$(LD_PRELOAD=/lib/libstdc++.so.6 LD_LIBRARY_PATH=/lib:/usr/lib "$AUDQ" q 2>/dev/null)
+    out=$(run_audq q 2>/dev/null)
     case "$out" in *"PAForceSound[L]: ret=0 val=1"*) return 1 ;; esac
     return 0
 }
@@ -54,13 +69,6 @@ lastpid=""
 xrun=0
 tick=0
 while [ ! -e "$B/audiod.off" ]; do
-    # pilot-off.sh unloaded Pilot for a 1080p phone stream: audq then hangs
-    # forever (and would freeze this loop), so leave the amplifier alone until
-    # the 6-click reboot brings Pilot back.
-    if [ -e /tmp/pilot-off ]; then
-        sleep 10
-        continue
-    fi
     pid=$(pidof audio_service 2>/dev/null)
     st=$(state)
 

@@ -16,5 +16,11 @@ if [ "$st" = "XRUN" ]; then
     echo "UAC state now: $(awk '/^state/{print $2}' $PCM 2>/dev/null)"
 fi
 [ -x "$AUDQ" ] || { echo "нет $AUDQ"; exit 1; }
-[ -e /tmp/pilot-off ] && { echo "Pilot выгружен для видео с телефона — после перезагрузки (6 кликов)"; exit 1; }
-LD_PRELOAD=/lib/libstdc++.so.6 LD_LIBRARY_PATH=/lib:/usr/lib "$AUDQ" paon
+# audq does not exit after its work: run it in the background and stop it after 4 s
+LD_PRELOAD=/lib/libstdc++.so.6 LD_LIBRARY_PATH=/lib:/usr/lib "$AUDQ" paon &
+qpid=$!
+n=0
+while [ $n -lt 8 ] && kill -0 $qpid 2>/dev/null; do sleep 0.5; n=$((n + 1)); done
+kill -9 $qpid 2>/dev/null
+wait $qpid 2>/dev/null
+exit 0
