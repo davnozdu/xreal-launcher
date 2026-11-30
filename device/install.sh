@@ -48,8 +48,12 @@ done
 
 mkdir -p "$B/bin" "$B/lib" "$B/init.d" "$B/packages" "$B/apps" "$B/var/log"
 
-for f in net.sh udhcpc.script net-event.sh airmouse.sh portal-sync.sh portal-browser.sh portal-demo.sh kb-ask.sh; do
+for f in net.sh udhcpc.script net-event.sh; do
     cp -f "$HERE/opt/$f" "$B/$f" && chmod +x "$B/$f" || exit 1
+done
+# menu entries and the launcher call these from /usrdata/opt/bin
+for f in airmouse.sh portal-sync.sh portal-browser.sh portal-demo.sh kb-ask.sh pilot-off.sh; do
+    cp -f "$HERE/opt/bin/$f" "$B/bin/$f" && chmod +x "$B/bin/$f" || exit 1
 done
 cp -f "$HERE/opt/lib/scan_apps.sh" "$B/lib/scan_apps.sh" && chmod +x "$B/lib/scan_apps.sh"
 cp -f "$HERE/opt/init.d/S45-net" "$B/init.d/S45-net" && chmod +x "$B/init.d/S45-net"
@@ -67,7 +71,6 @@ else
 fi
 
 # 1080p from the phone: pilot-off.sh unloads Pilot and vbtool frees its MMZ pools
-cp -f "$HERE/opt/bin/pilot-off.sh" "$B/bin/pilot-off.sh" && chmod +x "$B/bin/pilot-off.sh" || exit 1
 if [ -n "$VBTOOL" ] && [ -f "$VBTOOL" ]; then
     cp -f "$VBTOOL" "$B/bin/vbtool" && chmod +x "$B/bin/vbtool" && say "vbtool installed"
 elif [ ! -x "$B/bin/vbtool" ]; then
