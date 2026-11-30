@@ -9,13 +9,28 @@
 #   ./glass.sh logs [launcher|player]
 #   ./glass.sh video <файл> [сек] проиграть ролик в очках
 #   ./glass.sh snip <portal|menu|keyboard>  снять экран в BMP и забрать на Mac
+#   ./glass.sh phone <команда>    то же самое, когда очки подключены к телефону
 #
 # Пароль берётся из окружения XREAL_PASS, иначе спрашивается один раз
 # и кэшируется в ~/.xreal_pass (права 600).
+#
+# Очки подключены к телефону, а не к Mac: XREAL_VIA=phone (или ./glass.sh phone ...).
+# Тогда скрипт включает в XREAL Stream отладочный ретранслятор, делает
+# adb forward tcp:2222 и ходит в очки через 127.0.0.1:2222. Телефон берётся из
+# XREAL_ADB (serial для adb -s, например 172.16.1.246:5555), иначе adb по умолчанию.
 set -e
 
+if [ "$1" = phone ]; then XREAL_VIA=phone; shift; fi
 HOST=${XREAL_HOST:-169.254.1.1}
-OPTS="-o ConnectTimeout=10 -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedAlgorithms=+ssh-rsa
+PORT=22
+if [ "$XREAL_VIA" = phone ]; then
+    ADB="adb${XREAL_ADB:+ -s $XREAL_ADB}"
+    $ADB shell am start-foreground-service -n org.xrealstream/.DebugRelay >/dev/null
+    $ADB forward tcp:2222 tcp:2222 >/dev/null
+    HOST=127.0.0.1
+    PORT=2222
+fi
+OPTS="-p $PORT -o ConnectTimeout=10 -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedAlgorithms=+ssh-rsa
       -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR
       -o PubkeyAuthentication=no -o PreferredAuthentications=password"
 
@@ -32,7 +47,7 @@ fi
 export SSHPASS=$PASS
 
 rsh() { sshpass -e ssh $OPTS "root@$HOST" "$@"; }
-rcp() { sshpass -e scp -O $OPTS "$@"; }
+rcp() { sshpass -e scp -O -P "$PORT" $(echo "$OPTS" | sed 's/-p [0-9]*//') "$@"; }
 
 cmd=${1:-status}
 shift 2>/dev/null || true
@@ -75,6 +90,6 @@ snip)
     echo "shot-$what.png"
     ;;
 *)
-    sed -n '2,18p' "$0"
+    sed -n '2,25p' "$0"
     ;;
 esac
