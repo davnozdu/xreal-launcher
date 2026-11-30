@@ -734,6 +734,9 @@ static void reboot_now(void) {
     sync();
     execl("/bin/busybox", "busybox", "reboot", (char *)NULL);
     execl("/sbin/reboot", "reboot", (char *)NULL);
+    /* Last resort, proven on the device: init reboots on SIGTERM. This is also the
+     * only way back for Pilot after a phone stream unloaded it (pilot-off.sh). */
+    kill(1, SIGTERM);
 }
 
 int main(int argc, char **argv) {

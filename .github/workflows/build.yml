@@ -23,9 +23,10 @@ jobs:
           python3 build.py --clang clang --output dist/xreal_launcher
 
           python3 build.py --clang clang --target mouse --output dist/xrealmouse
+          python3 build.py --clang clang --target vbtool --output dist/vbtool
           file dist/xreal_launcher
           readelf -d dist/xreal_launcher | grep -E "NEEDED|RPATH|RUNPATH"
-          sha256sum dist/xreal_launcher dist/xrealmouse > dist/SHA256SUMS.txt
+          sha256sum dist/xreal_launcher dist/xrealmouse dist/vbtool > dist/SHA256SUMS.txt
           cat dist/SHA256SUMS.txt
 
       - name: Build audq (USB-headset audio activation)
@@ -42,5 +43,6 @@ jobs:
           path: |
             dist/xreal_launcher
             dist/xrealmouse
+            dist/vbtool
             dist/audq
             dist/SHA256SUMS.txt

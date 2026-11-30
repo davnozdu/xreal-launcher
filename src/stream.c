@@ -21,6 +21,9 @@
 #ifndef STREAM_PLAYER
 #define STREAM_PLAYER "/usrdata/opt/packages/player/xreal_miniplay"
 #endif
+#ifndef PILOT_OFF
+#define PILOT_OFF "/usrdata/opt/bin/pilot-off.sh"
+#endif
 #define DIRECT_INTERFACE "usb1"
 #define DIRECT_SUBNET "169.254.1."
 #define DIRECT_LEASE "/tmp/dhcpd.lease"
@@ -170,6 +173,14 @@ static int start_player(struct stream_server *s, const char *id, long position, 
     if (pid == 0) {
         close(commands[1]);
         close(statuses[0]);
+        /* Free Pilot's MMZ before the decoder starts: 1080p does not fit while Pilot runs.
+         * Done here, in the child, so the control socket keeps answering STATUS meanwhile. */
+        pid_t helper = fork();
+        if (helper == 0) {
+            execl("/bin/sh", "sh", PILOT_OFF, (char *)NULL);
+            _exit(127);
+        }
+        if (helper > 0) (void)waitpid(helper, NULL, 0);
         setenv("LD_LIBRARY_PATH", "/lib:/usr/lib:/usrdata/pilot/bin", 1);
         /* Android decodes streamed audio and sends it to the selected output. */
         char *args[14] = {"xreal_miniplay", "--control-fd", control, "--status-fd",

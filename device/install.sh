@@ -16,6 +16,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 LAUNCHER=""
 PLAYER=""
 AUDQ=""
+VBTOOL=""
 NO_PLAYER=0
 RESTART=1
 say() { echo "install: $*"; }
@@ -36,6 +37,7 @@ while [ $# -gt 0 ]; do
         --player) PLAYER=$2; shift 2 ;;
         --mouse) MOUSE=$2; shift 2 ;;
         --audq) AUDQ=$2; shift 2 ;;
+        --vbtool) VBTOOL=$2; shift 2 ;;
         --no-player) NO_PLAYER=1; shift ;;
         --no-restart) RESTART=0; shift ;;
         *) shift ;;
@@ -62,6 +64,14 @@ elif [ -x "$B/bin/audq" ]; then
     say "audq kept from the previous install"
 else
     say "NOTE: no audq binary (--audq) — звук в режиме гарнитуры сам не включится"
+fi
+
+# 1080p from the phone: pilot-off.sh unloads Pilot and vbtool frees its MMZ pools
+cp -f "$HERE/opt/bin/pilot-off.sh" "$B/bin/pilot-off.sh" && chmod +x "$B/bin/pilot-off.sh" || exit 1
+if [ -n "$VBTOOL" ] && [ -f "$VBTOOL" ]; then
+    cp -f "$VBTOOL" "$B/bin/vbtool" && chmod +x "$B/bin/vbtool" && say "vbtool installed"
+elif [ ! -x "$B/bin/vbtool" ]; then
+    say "NOTE: no vbtool binary (--vbtool) — 1080p с телефона не поместится в память"
 fi
 
 # пункты меню из пакета (AirMouse и т.п.)

@@ -27,7 +27,7 @@ jobs:
       - name: Build xreal_launcher (ARM64)
         run: |
           python3 build.py --clang clang --output dist/xreal_launcher
-          file dist/xreal_launcher
+          file dist/xreal_launcher dist/vbtool
           python3 build_audq.py --clang clang --output dist/audq
           file dist/audq
 
@@ -41,7 +41,7 @@ jobs:
                    dist/pkg/xreal-device-scripts/opt/init.d/* dist/pkg/xreal-device-scripts/opt/lib/*.sh
           (cd dist/pkg && tar czf "../$label.tar.gz" xreal-device-scripts)
           (cd dist/pkg && zip -qr "../$label.zip" xreal-device-scripts)
-          (cd dist && sha256sum xreal_launcher audq "$label.tar.gz" "$label.zip" > SHA256SUMS.txt)
+          (cd dist && sha256sum xreal_launcher vbtool audq "$label.tar.gz" "$label.zip" > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
       - name: Publish release
@@ -50,6 +50,7 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             dist/xreal_launcher
+            dist/vbtool
             dist/audq
             dist/xreal-device-scripts-*.tar.gz
             dist/xreal-device-scripts-*.zip

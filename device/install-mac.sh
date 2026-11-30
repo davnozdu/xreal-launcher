@@ -8,7 +8,7 @@
 #   ./device/install-mac.sh --no-player                      # launcher only
 #
 # By default it downloads the newest GitHub releases:
-#   davnozdu/xreal-launcher        -> xreal_launcher, audq
+#   davnozdu/xreal-launcher        -> xreal_launcher, audq, vbtool
 #   davnozdu/xreal-one-pro-player  -> xreal_miniplay
 # both verified against the SHA256SUMS.txt asset of the same release.
 #
@@ -21,6 +21,7 @@ REPO_LAUNCHER=davnozdu/xreal-launcher
 REPO_PLAYER=davnozdu/xreal-one-pro-player
 ASSET_LAUNCHER=xreal_launcher
 ASSET_AUDQ=audq
+ASSET_VBTOOL=vbtool
 ASSET_PLAYER=xreal_miniplay
 
 HOST=root@169.254.1.1
@@ -28,6 +29,7 @@ PORT=22
 KEY=${XREAL_KEY:-$HOME/.ssh/xreal_onepro_rsa}
 LAUNCHER=""
 AUDQ=""
+VBTOOL=""
 PLAYER=""
 NO_PLAYER=0
 TAG=""
@@ -44,6 +46,7 @@ while [ $# -gt 0 ]; do
         -k|--key) KEY=$2; shift 2 ;;
         --launcher) LAUNCHER=$2; shift 2 ;;
         --audq) AUDQ=$2; shift 2 ;;
+        --vbtool) VBTOOL=$2; shift 2 ;;
         --player) PLAYER=$2; shift 2 ;;
         --no-player) NO_PLAYER=1; shift ;;
         --tag) TAG=$2; shift 2 ;;
@@ -140,6 +143,13 @@ if [ -z "$AUDQ" ]; then
         AUDQ=""
     fi
 fi
+if [ -z "$VBTOOL" ]; then
+    VBTOOL=$TMP/$ASSET_VBTOOL
+    if ! ( grab "$REPO_LAUNCHER" "$ASSET_VBTOOL" "$VBTOOL" ); then
+        say "vbtool unavailable in the selected release - 1080p streams stay limited"
+        VBTOOL=""
+    fi
+fi
 if [ "$NO_PLAYER" = 0 ] && [ -z "$PLAYER" ]; then
     PLAYER=$TMP/$ASSET_PLAYER
     # the player repo is private: without gh/token this 404s, and that must not
@@ -175,6 +185,10 @@ fi
 if [ -n "$AUDQ" ]; then
     copy "$AUDQ" "$STAGE/audq"
     ARGS="$ARGS --audq $STAGE/audq"
+fi
+if [ -n "$VBTOOL" ]; then
+    copy "$VBTOOL" "$STAGE/vbtool"
+    ARGS="$ARGS --vbtool $STAGE/vbtool"
 fi
 if [ "$NO_PLAYER" = 1 ]; then
     ARGS="$ARGS --no-player"

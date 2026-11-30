@@ -54,6 +54,7 @@ __attribute__((naked)) void _start(void) {
 
 SOURCES = ['main.c', 'osd.c', 'keys.c', 'menu.c', 'stream.c', 'portal.c', 'keyboard.c']
 MOUSE_SOURCES = ['xrealmouse.c']
+VBTOOL_SOURCES = ['vbtool.c']
 
 
 def make_stub(clang, out_dir, soname, version, symbols):
@@ -98,7 +99,7 @@ def main():
     p.add_argument('--clang', default='clang')
     p.add_argument('--sysroot', default='/usr/aarch64-linux-gnu')
     p.add_argument('--output', type=Path)
-    p.add_argument('--target', choices=['launcher', 'mouse', 'all'], default='all')
+    p.add_argument('--target', choices=['launcher', 'mouse', 'vbtool', 'all'], default='all')
     args = p.parse_args()
 
     with tempfile.TemporaryDirectory() as td:
@@ -116,6 +117,9 @@ def main():
         if args.target in ('mouse', 'all'):
             out = args.output if (args.output and args.target == 'mouse') else ROOT / 'dist/xrealmouse'
             build_binary(args.clang, args.sysroot, stubs, crt, MOUSE_SOURCES, out)
+        if args.target in ('vbtool', 'all'):
+            out = args.output if (args.output and args.target == 'vbtool') else ROOT / 'dist/vbtool'
+            build_binary(args.clang, args.sysroot, stubs, crt, VBTOOL_SOURCES, out)
 
 
 if __name__ == '__main__':
