@@ -376,7 +376,9 @@ void stream_tick(struct stream_server *s, int64_t now) {
         }
     }
     if (now >= s->next_check) {
-        s->next_check = now + 1000;
+        /* The DHCP lease appears ~0.4 s after the USB link: until the direct listener is
+         * open, look every 200 ms instead of every second, so the phone finds us sooner. */
+        s->next_check = now + (s->direct.listener < 0 ? 200 : 1000);
         maybe_open(&s->tether, STREAM_INTERFACE, 0);
         maybe_open(&s->direct, DIRECT_INTERFACE, 1);
     }
