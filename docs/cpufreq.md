@@ -68,10 +68,12 @@ Both are CPU-bound, and pilot manages the clock itself:
 
 ## What the daemon does
 
-`device/opt/cpufreqd.sh` (service `S55-cpufreq`, started from `/usrdata/run.sh`):
+`device/opt/cpufreqd.sh` (service `S55-cpufreq`, started from `/usrdata/run.sh`,
+which itself waits 20 s first):
 
 ```
-no DP video                 ondemand 408..1272, up_threshold 90
+no DP video                 performance @ 1272   (the vendor state, untouched)
+DP video, first 8 s         performance @ 1272   (settle)
 DP video, pilot calm        performance @ 504
 DP video, pilot loaded      performance @ 1584
 ```
@@ -89,18 +91,37 @@ dp_high=1584000    # ceiling when pilot is loaded
 load_high=85       # ticks/s that lift it
 load_low=45        # ticks/s that lower it
 drop_secs=6        # how long it must stay low
-idle_min=408000    # floor of the idle ondemand range
+settle=8           # seconds at 1272 after DP appears
 ```
 
 Verified end to end after deploy: 504 on plain DP → AI HDR on → 1584 then 1272
-(pilot's own) → AI HDR off → back to 504 after six seconds.
+(pilot's own) → AI HDR off → back to 504 after six seconds. On a cable plug-in:
+boot → `dp` at ~21 s → 504 at ~29 s (log: `dp` then `dp-low settle`).
+
+## Why the clock is never lowered before the link is up
+
+The first version followed the load with `ondemand 408..1272` whenever DP video
+was absent — and that is exactly the window right after a cable is plugged in,
+while the USB gadget and the DP sink come up. Measured with a phone as the host:
+the glasses stopped being enumerated (the phone saw a partner on CC, no USB
+device, `displayPortAltModeInfo=null`, and the lenses stayed dark with no boot
+splash), 1 successful start out of ~5, only a replug helped. With the same
+glasses on a Mac it never failed — macOS renegotiates patiently where the phone
+gives up and needs the link to be there on the first try.
+
+Turning the daemon off (`cpufreq.off`, vendor `performance @ 1272`) made the
+phone work on the first attempt every time; that is how the daemon was
+identified as the cause, not the firmware or the app. Hence: no load-following
+governor at all, the no-DP state stays at the vendor clock, and the drop to 504
+happens only after the picture has been stable for `settle` seconds and the
+service starts 20 s into the boot.
 
 ## Reverting
 
 - `touch /usrdata/opt/cpufreq.off` — the daemon exits and restores
   `performance @ 1272` (the vendor state).
 - Or delete the `dp_max` line from `/usrdata/opt/cpufreq.conf` and restart the
-  service to go back to 1272 for DP while keeping the idle logic.
+  service to go back to 1272 for DP while keeping the settle logic.
 
 ## Traps
 
@@ -111,3 +132,7 @@ Verified end to end after deploy: 504 on plain DP → AI HDR on → 1584 then 12
   more" — pilot's own `normal` mode is 1272, which masked its 1584 request in
   the first round of measurements.
 - Do not read the load average as CPU load here; 5+ is normal on this box.
+- The 20 s delay lives in the init script (`S55-cpufreq`), so starting
+  `/usrdata/opt/cpufreqd.sh` by hand skips it — that is fine for a live test,
+  but never put the delay into the daemon itself and then start it from the
+  boot hook a second time.

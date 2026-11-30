@@ -1,4 +1,13 @@
 #!/bin/sh
-# S55-cpufreq - CPU clock follows the load (see /usrdata/opt/cpufreqd.sh).
+# S55-cpufreq - CPU clock follows the task (see /usrdata/opt/cpufreqd.sh).
+#
+# Starts late on purpose: the first seconds after a cable is plugged in are the
+# USB gadget and DP-sink bring-up, and a CPU throttled in that window cost the
+# phone link (the glasses were not enumerated, the lenses stayed dark, only a
+# replug helped - see the header of cpufreqd.sh). Nothing needs the daemon
+# earlier: the vendor boot leaves performance @ 1272 MHz, which is what the
+# link wants.
 # Disable: touch /usrdata/opt/cpufreq.off
+sleep 20
+[ -e /usrdata/opt/cpufreq.off ] && exit 0
 exec /usrdata/opt/cpufreqd.sh

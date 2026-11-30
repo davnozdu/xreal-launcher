@@ -7,9 +7,21 @@
 # the core voltage with the clock, so this daemon only picks governor/range and
 # lets the kernel do the rest.
 #
-#   no DP video (idle, launcher, our player)   ondemand 408..1272, up_threshold 90
+#   no DP video (boot, link negotiation)       performance @ 1272  (vendor state)
+#   DP video, first seconds after it appears   performance @ 1272  (settle)
 #   DP video, pilot calm (plain 2D picture)    performance @ 504   (vendor "low")
 #   DP video, pilot loaded (AI HDR, 2D->3D)    performance @ 1584  (vendor "over")
+#
+# Never throttle while the link is being negotiated. The old policy ran
+# `ondemand 408..1272` whenever no DP video was present - which is exactly the
+# window in which a host has just been plugged in and the USB gadget / DP sink
+# bring-up runs. Measured with a phone: the glasses stopped being enumerated
+# (the phone saw a partner on CC but no device and no DP alt mode, the lenses
+# stayed dark, only a replug helped) and the failure disappeared the moment the
+# daemon was switched off with vendor 1272. With a Mac the same glasses always
+# worked, because macOS renegotiates patiently where the phone gives up. So the
+# no-DP state stays at the vendor clock and the saving happens only after the
+# picture is up and has been stable for `settle` seconds.
 #
 # Measured on the device with a 1080p60 host picture (10 s and 25 s dwells,
 # pilot's CPU and the UAC capture sampled once a second):
@@ -33,11 +45,11 @@
 # needs it. A calm 2D picture sits at 28-54 ticks/s depending on the clock, AI HDR
 # goes past 280, so the thresholds are far apart.
 #
-# Governor choice is measured (15 s idle, no DP, ceiling 1272): schedutil and
-# conservative sat at 1272 MHz 100% of the time - Pilot, mpp_service and the
-# 1 kHz IMU interrupt wake the cores often enough to look busy - while ondemand
-# with up_threshold 90 stayed at 600-888 MHz (mostly ~700) and still jumps to
-# the ceiling as soon as a core is really loaded.
+# No load-following governor is used: measured earlier, schedutil and
+# conservative sat at 1272 MHz 100% of the time (Pilot, mpp_service and the
+# 1 kHz IMU interrupt look busy constantly) while ondemand dropped to 600-888 -
+# and ondemand in the no-DP window is what broke the phone link, so the clock is
+# now only ever switched between the explicit vendor steps (504 / 1272 / 1584).
 # The player lowers scaling_max_freq itself during steady playback; the daemon
 # sets the ceiling only on a decision, so the two do not fight.
 #
@@ -47,14 +59,13 @@
 #   load_high  pilot ticks/s that lift it       (default 85, = % of one core)
 #   load_low   pilot ticks/s that lower it      (default 45)
 #   drop_secs  how long it must stay low        (default 6)
-#   idle_min   floor of the idle ondemand range (default 408000)
+#   settle     seconds at 1272 after DP appears (default 8)
 #
 # Disable: touch /usrdata/opt/cpufreq.off (restores performance @ 1272 MHz).
 B=/usrdata/opt
 P=/sys/devices/system/cpu/cpufreq/policy0
 DP_FPS=/sys/devices/platform/soc/a0a0000.dp/dprx_video_attrs/fps
 LOG=$B/var/log/cpufreq.log
-IDLE_MIN=408000
 MAX=1272000
 VENDOR_MAX=1272000
 DP_MAX=504000
@@ -62,8 +73,9 @@ DP_HIGH=1584000
 LOAD_HIGH=85
 LOAD_LOW=45
 DROP_SECS=6
+SETTLE=8
 [ -r "$B/cpufreq.conf" ] && . "$B/cpufreq.conf"
-for v in DP_MAX DP_HIGH LOAD_HIGH LOAD_LOW DROP_SECS IDLE_MIN MAX; do
+for v in DP_MAX DP_HIGH LOAD_HIGH LOAD_LOW DROP_SECS SETTLE MAX; do
     eval "x=\$$v"
     case "$x" in ''|*[!0-9]*) eval "$v=\$VENDOR_MAX" ;; esac
 done
@@ -73,10 +85,6 @@ set_range() {   # set_range <governor> <min> <max>
     echo "$3" > $P/scaling_max_freq 2>/dev/null
     echo "$2" > $P/scaling_min_freq 2>/dev/null
     echo "$1" > $P/scaling_governor 2>/dev/null
-    if [ "$1" = ondemand ]; then   # tunables are per policy or global, depending on the kernel
-        echo 90 > $P/ondemand/up_threshold 2>/dev/null ||
-            echo 90 > /sys/devices/system/cpu/cpufreq/ondemand/up_threshold 2>/dev/null
-    fi
 }
 
 note() { echo "$(cut -d' ' -f1 /proc/uptime) $*" >> "$LOG"; }
@@ -91,6 +99,7 @@ mode=""
 ceil=""
 prev=""
 lowcnt=0
+dp_ticks=0
 while true; do
     if [ -e "$B/cpufreq.off" ]; then
         want=vendor
@@ -101,8 +110,9 @@ while true; do
 
     if [ "$want" != "$mode" ]; then
         case "$want" in
-            idle)   set_range ondemand $IDLE_MIN $MAX; ceil=idle ;;
-            dp)     set_range performance 100000 $DP_MAX; ceil=low; lowcnt=0 ;;
+            idle)   set_range performance 100000 $VENDOR_MAX; ceil=idle ;;
+            dp)     set_range performance 100000 $VENDOR_MAX
+                    ceil=settle; lowcnt=0; dp_ticks=0 ;;
             vendor) echo 100000 > $P/scaling_min_freq 2>/dev/null
                     echo $VENDOR_MAX > $P/scaling_max_freq 2>/dev/null
                     echo performance > $P/scaling_governor 2>/dev/null ;;
@@ -111,9 +121,19 @@ while true; do
         mode=$want
         prev=""
         [ "$want" = vendor ] && exit 0
-    elif [ "$want" = idle ] && [ "$(cat $P/scaling_governor 2>/dev/null)" != ondemand ]; then
-        set_range ondemand $IDLE_MIN $MAX; ceil=idle; note idle-reapply
+    elif [ "$want" = idle ] && [ "$(cat $P/scaling_governor 2>/dev/null)" != performance ]; then
+        set_range performance 100000 $VENDOR_MAX; ceil=idle; note idle-reapply
     elif [ "$want" = dp ]; then
+        if [ "$ceil" = settle ]; then
+            # keep the vendor clock until the link and pilot have settled
+            dp_ticks=$((dp_ticks + 1))
+            if [ "$dp_ticks" -ge "$SETTLE" ]; then
+                set_range performance 100000 $DP_MAX; ceil=low; note "dp-low settle"
+            fi
+            prev=$(pilot_ticks)
+            sleep 1
+            continue
+        fi
         # pilot's own CPU time decides the ceiling (see the table above)
         t=$(pilot_ticks)
         if [ -n "$t" ] && [ -n "$prev" ]; then
