@@ -62,6 +62,9 @@ cp -f "$HERE/opt/init.d/S50-launcher" "$B/init.d/S50-launcher" && chmod +x "$B/i
 cp -f "$HERE/opt/audiod.sh" "$B/audiod.sh" && chmod +x "$B/audiod.sh" || exit 1
 cp -f "$HERE/opt/audio_on.sh" "$B/audio_on.sh" && chmod +x "$B/audio_on.sh" || exit 1
 cp -f "$HERE/opt/init.d/S60-audio-on" "$B/init.d/S60-audio-on" && chmod +x "$B/init.d/S60-audio-on"
+# CPU clock follows the load instead of a fixed 1272 MHz
+cp -f "$HERE/opt/cpufreqd.sh" "$B/cpufreqd.sh" && chmod +x "$B/cpufreqd.sh" || exit 1
+cp -f "$HERE/opt/init.d/S55-cpufreq" "$B/init.d/S55-cpufreq" && chmod +x "$B/init.d/S55-cpufreq"
 if [ -n "$AUDQ" ] && [ -f "$AUDQ" ]; then
     cp -f "$AUDQ" "$B/bin/audq" && chmod +x "$B/bin/audq" && say "audq installed"
 elif [ -x "$B/bin/audq" ]; then

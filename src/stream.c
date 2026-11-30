@@ -185,6 +185,8 @@ static int start_player(struct stream_server *s, const char *id, long position, 
         }
         if (helper > 0) (void)waitpid(helper, NULL, 0);
         setenv("LD_LIBRARY_PATH", "/lib:/usr/lib:/usrdata/pilot/bin", 1);
+        /* Display buffers come from the idle DP-input VB pool 4 (see pilot-off.sh). */
+        setenv("XREAL_DISPLAY_POOL", "4", 1);
         /* Android decodes streamed audio and sends it to the selected output. */
         char *args[14] = {"xreal_miniplay", "--control-fd", control, "--status-fd",
                           telemetry, "--start-ms", seek, "--report-audio", "--no-audio"};

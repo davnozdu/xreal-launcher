@@ -1,15 +1,16 @@
 /* vbtool - release the MPP VB pools Pilot owns, so the H.264 decoder has room for 1080p.
  *
- *   vbtool down   destroy the idle frame-sized pools (blocks >= 1 MB) listed in
- *                 /tmp/vb_config_file and save
+ *   vbtool down <id>...  destroy the listed idle pools from /tmp/vb_config_file and save
  *                 the released records to /tmp/vb_released
  *   vbtool up     recreate the released pools in the same order and sizes; exit 0
  *                 only when every pool got its original id back
  *
- * Measured on One Pro: MMZ has ~40 MB free with Pilot running, a 1080p decoder
- * session needs ~50 MB plus the display buffers. `vbtool down` frees ~77 MB
- * (pools 2 and 6) with Pilot still running; pools 4 and 5 stay because the DP
- * input keeps blocks bound. The DP picture returns after a reboot.
+ * Measured on One Pro: MMZ has ~40 MB free with Pilot running and a 1080p decoder
+ * session needs ~57 MB plus the display buffers. Pool 6 (5 x 5.1 MB) is safe to
+ * release (+25 MB); the player then borrows its display buffers from the idle
+ * DP-input pool 4 (XREAL_DISPLAY_POOL). Pool 2 is NOT released: media_service keeps
+ * using its blocks and floods the kernel log (~24% CPU). The small 4 KB pools
+ * carry audio. Ids are the record ids written by mpp_vb_config on this firmware.
  *
  * No libc headers: the build links GLIBC_2.17 stubs and declares what it uses.
  * Pool record written by mpp_vb_config: 6 x int64 [pool_id, block_size, block_count, 0, 0, 0]. */
@@ -17,6 +18,7 @@ typedef unsigned long size_t;
 typedef long ssize_t;
 int printf(const char *, ...);
 int strcmp(const char *, const char *);
+long strtol(const char *, char **, int);
 int open(const char *, int, ...);
 ssize_t read(int, void *, size_t);
 ssize_t write(int, const void *, size_t);
@@ -27,9 +29,6 @@ char *dlerror(void);
 
 enum { RTLD_NOW = 2, RTLD_GLOBAL = 0x100, O_RDONLY = 0, O_WRONLY = 01, O_CREAT = 0100, O_TRUNC = 01000 };
 enum { MAX_POOLS = 16 };
-/* Only frame-sized pools are worth releasing. The small ones (4 KB blocks) carry
- * audio: releasing pools 0/1 silenced the speakers while Pilot kept running. */
-#define MIN_BLOCK_SIZE (1024 * 1024)
 #define CONFIG "/tmp/vb_config_file"
 #define RELEASED "/tmp/vb_released"
 
@@ -53,9 +52,9 @@ static int load(const char *path, struct record *records) {
 }
 
 int main(int argc, char **argv) {
-    int down = argc == 2 && !strcmp(argv[1], "down");
+    int down = argc >= 3 && !strcmp(argv[1], "down");
     if (!down && !(argc == 2 && !strcmp(argv[1], "up"))) {
-        printf("usage: vbtool down|up\n");
+        printf("usage: vbtool down <pool id>... | vbtool up\n");
         return 2;
     }
     void *library = dlopen("/lib/libdisplayservice.so", RTLD_NOW | RTLD_GLOBAL);
@@ -79,7 +78,10 @@ int main(int argc, char **argv) {
             return 1;
         }
         for (int i = 0; i < count; i++) {
-            if (pools[i].block_size < MIN_BLOCK_SIZE || pools[i].block_count <= 0) continue;
+            int listed = 0;
+            for (int a = 2; a < argc; a++)
+                if (pools[i].id == strtol(argv[a], 0, 10)) listed = 1;
+            if (!listed || pools[i].block_count <= 0) continue;
             int busy = destroy((unsigned)pools[i].id) != 0;
             printf("vbtool: pool %lld (%lld x %lld) %s\n", pools[i].id, pools[i].block_count,
                    pools[i].block_size, busy ? "busy, kept" : "released");

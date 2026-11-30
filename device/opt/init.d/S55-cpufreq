@@ -1,0 +1,4 @@
+#!/bin/sh
+# S55-cpufreq - CPU clock follows the load (see /usrdata/opt/cpufreqd.sh).
+# Disable: touch /usrdata/opt/cpufreq.off
+exec /usrdata/opt/cpufreqd.sh
