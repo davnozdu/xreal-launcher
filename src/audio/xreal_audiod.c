@@ -8,10 +8,12 @@
  * This daemon owns that endless file (/tmp/xreal-live-N.wav, 48 kHz stereo s32le), keeps it
  * LEAD_MS ahead of the playback position in real time, and fills it from whichever producer
  * is connected to the UNIX socket /tmp/xreal-audiod.sock (raw s32le stereo 48 kHz PCM).
- * No producer -> silence; idle for IDLE_S -> the daemon stops writing (the shim then hands
- * audio_service silence without blocking it) and resumes on the next producer. A new connection drops what is still buffered,
+ * No producer -> silence. The stream never pauses: after the shim had handed out silence
+ * on its own, audio_service did not read the file again. A watchdog starts a new stream
+ * if audio_service stops reading this one. A new connection drops what is still buffered,
  * so a player seeks by reconnecting. */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -32,7 +34,7 @@
 #define RING_BYTES (BPS * 2)
 #define RING_HIGH (BPS * 3 / 10)      /* stop reading the producer above 300 ms buffered */
 #define DECLARED 0x7FFF0000u          /* data bytes per stream file: ~93 min */
-#define IDLE_S 20
+#define STALL_US 2500000        /* no reading progress for this long: start a new stream */
 
 struct sockaddr_un_ { unsigned short family; char path[108]; };
 
@@ -101,6 +103,53 @@ static void stream_finish(struct stream *s) {
     }
     close(s->fd);
     s->active = 0;
+}
+
+/* where audio_service is reading our file (its fd for that path), -1 if not open */
+static long long reader_pos(const char *path) {
+    static char svc[24];
+    if (!svc[0] || access(svc, F_OK) != 0) {
+        svc[0] = 0;
+        DIR *proc = opendir("/proc");
+        struct dirent *e;
+        while (proc && (e = readdir(proc))) {
+            if (e->d_name[0] < '1' || e->d_name[0] > '9') continue;
+            char p[64], comm[32] = {0};
+            snprintf(p, sizeof(p), "/proc/%s/comm", e->d_name);
+            int fd = open(p, O_RDONLY);
+            if (fd < 0) continue;
+            ssize_t n = read(fd, comm, sizeof(comm) - 1);
+            close(fd);
+            if (n > 0 && !strncmp(comm, "audio_service", 13)) {
+                snprintf(svc, sizeof(svc), "/proc/%s", e->d_name);
+                break;
+            }
+        }
+        if (proc) closedir(proc);
+        if (!svc[0]) return -1;
+    }
+    char fdir[48];
+    snprintf(fdir, sizeof(fdir), "%s/fd", svc);
+    DIR *d = opendir(fdir);
+    struct dirent *e;
+    long long pos = -1;
+    while (d && (e = readdir(d))) {
+        char link[80], target[96];
+        snprintf(link, sizeof(link), "%s/%s", fdir, e->d_name);
+        ssize_t n = readlink(link, target, sizeof(target) - 1);
+        if (n <= 0) continue;
+        target[n] = 0;
+        if (strncmp(target, path, strlen(path))) continue;
+        char info[80], buf[128] = {0};
+        snprintf(info, sizeof(info), "%s/fdinfo/%s", svc, e->d_name);
+        int fd = open(info, O_RDONLY);
+        if (fd < 0) continue;
+        if (read(fd, buf, sizeof(buf) - 1) > 0) pos = strtoll(buf + 5, NULL, 10);   /* "pos:\t..." */
+        close(fd);
+        break;
+    }
+    if (d) closedir(d);
+    return pos;
 }
 
 static size_t ring_take(uint8_t *out, size_t n) {
@@ -223,9 +272,22 @@ int main(int argc, char **argv) {
             cur.written += (uint32_t)n;
         }
 
-        if (client < 0 && ring_n == 0 && now - last_audio > (int64_t)IDLE_S * 1000000) {
-            paused = 1;                       /* audio_service now waits at the end of the file */
-            say("idle, paused at", (long)(cur.written / BPS), 0);
+        /* watchdog: audio_service must keep reading; otherwise start a new stream */
+        static int64_t check_at, progress_at;
+        static long long last_pos = -2;
+        if (now >= check_at) {
+            check_at = now + 500000;
+            long long pos = reader_pos(cur.path);
+            if (pos != last_pos) { last_pos = pos; progress_at = now; }
+            else if (now - progress_at > STALL_US && now - cur.t0 > 3000000) {
+                say("audio_service stopped reading, new stream; pos", (long)pos, (long)cur.written);
+                close(cur.fd);
+                unlink(cur.path);
+                cur.active = 0;
+                if (stream_start(&cur, next_index++) != 0) return 1;
+                last_pos = -2;
+                progress_at = now;
+            }
         }
         if (cur.written > DECLARED - (uint32_t)BPS * 10 ||
             now - cur.t0 > (int64_t)(DECLARED / BPS - 10) * 1000000) {   /* idle silence counts too */
