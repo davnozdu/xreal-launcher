@@ -216,7 +216,6 @@ int main(int argc, char **argv) {
 
     struct stream cur = {.fd = -1};
     int client = -1, paused = 1, next_index = 0;
-    int64_t last_audio = 0;
     static uint8_t out[BPS / 10];
 
     for (;;) {
@@ -231,7 +230,6 @@ int main(int argc, char **argv) {
                 if (client >= 0) close(client);
                 client = c;
                 ring_r = ring_n = 0;           /* a new producer (or a seek) starts fresh */
-                last_audio = now;
                 say("producer connected", c, 0);
                 if (!cur.active) {
                     if (stream_start(&cur, next_index++) != 0) { say("stream start failed", errno, 0); return 1; }
@@ -244,7 +242,7 @@ int main(int argc, char **argv) {
         }
         if (client >= 0 && (p[1].revents & (POLLIN | POLLHUP | POLLERR))) {
             int n = ring_fill(client);
-            if (n > 0) last_audio = now;
+            if (n > 0)
             if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
                 close(client);
                 client = -1;
