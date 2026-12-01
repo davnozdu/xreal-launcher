@@ -76,6 +76,8 @@ while [ ! -e "$B/audiod.off" ]; do
         [ -n "$lastpid" ] && log "audio_service перезапущен ($lastpid -> $pid), включаю усилитель"
         sleep 2
         amp_on
+        # its continuous stream died with it: start xreal_audiod over
+        [ -n "$lastpid" ] && kill $(pidof xreal_audiod) 2>/dev/null
         lastpid=$pid
         xrun=0
     elif [ "$st" = "XRUN" ]; then
@@ -88,6 +90,14 @@ while [ ! -e "$B/audiod.off" ]; do
         fi
     else
         xrun=0
+    fi
+
+    # continuous audio stream for the players (needs the shim in audio_service, see
+    # /etc/services/audio_service/run); restarted if it ever exits
+    if [ -x "$B/bin/xreal_audiod" ] && [ -n "$pid" ] && ! pidof xreal_audiod > /dev/null 2>&1 &&
+       grep -q xreal_audio_shim /proc/$pid/maps 2>/dev/null; then
+        LD_LIBRARY_PATH=/lib:/usr/lib:/usrdata/pilot/bin "$B/bin/xreal_audiod" >> "$B/var/log/xreal-audiod.log" 2>&1 &
+        log "xreal_audiod запущен"
     fi
 
     tick=$((tick + 1))
