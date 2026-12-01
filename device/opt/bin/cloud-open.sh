@@ -27,7 +27,9 @@ echo "cloud-open: $1" >> $LOG
 wget -q -T 90 -O /dev/null "$CTL/start?pkg=$1" || echo "cloud-open: start $1 failed" >> $LOG
 sh $B/bin/pilot-off.sh >> $LOG 2>&1
 export LD_LIBRARY_PATH=/lib:/usr/lib:/usrdata/pilot/bin XREAL_LIVE=1
-# sound: Android's audio as its own stream into the continuous output (xreal_audiod)
+# sound: Android's audio as its own stream into the continuous output (xreal_audiod);
+# CLOUD_AUDIO=aac in source.conf for slow links (PCM needs ~1.5 Mbit/s)
+[ "$CLOUD_AUDIO" = aac ] && AUD="$AUD.aac"
 AUDIO="--audio-url $AUD"
 [ -n "$CLOUD_NO_AUDIO" ] && AUDIO="--no-audio"
 exec /usrdata/opt/packages/player/xreal_miniplay $AUDIO "$VID" >> $B/var/log/boot.log 2>&1
