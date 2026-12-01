@@ -2,9 +2,11 @@
  *
  * audio_service plays a WAV file by reading it in ~60 ms steps while it plays. For the files
  * of the live stream (/tmp/xreal-live*.wav, written in real time by xreal_audiod) a read at
- * the end of the file WAITS for more data instead of returning EOF (EOF made audio_service
- * loop its last chunk forever). Data already played is punched out of the tmpfs file, so the
- * endless stream does not use up RAM. /tmp/xreal-live.eof lets a stream end normally.
+ * the end of the file waits up to 40 ms for more data and then returns SILENCE without moving
+ * the file position, instead of EOF (EOF made audio_service loop its last chunk forever).
+ * audio_service never blocks, so its mixer keeps running (host/phone USB audio stays alive)
+ * whether xreal_audiod writes or not. Data already played is punched out of the tmpfs file,
+ * so the endless stream does not use up RAM. /tmp/xreal-live.eof lets a stream end normally.
  *
  * Freestanding: raw syscalls only, no libc calls, so it cannot disturb audio_service. */
 typedef long i64;
@@ -92,11 +94,16 @@ __attribute__((visibility("default"))) i64 read(int fd, void *buf, u64 count) {
     }
     char path[96];
     if (!is_live(fd, path, sizeof(path))) return 0;
-    /* end of the live file: wait for the writer (it keeps a lead; silence when idle) */
-    for (int waited = 0;; waited += 3) {
+    /* end of the live file: wait briefly for the writer, then hand out silence */
+    if (eof_requested()) return 0;
+    for (int waited = 0; waited < 40; waited += 3) {
         nap_ms(3);
         r = sc6(SYS_read, fd, (i64)buf, (i64)count, 0, 0, 0);
         if (r != 0) return r;
-        if (waited % 99 == 0 && eof_requested()) return 0;
     }
+    u64 n = count > 32768 ? 32768 : count;       /* ~85 ms of silence, position unchanged */
+    n &= ~7UL;
+    if (!n) n = count;
+    for (u64 i = 0; i < n; i++) ((char *)buf)[i] = 0;
+    return (i64)n;
 }

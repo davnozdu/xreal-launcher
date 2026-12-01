@@ -8,8 +8,8 @@
  * This daemon owns that endless file (/tmp/xreal-live-N.wav, 48 kHz stereo s32le), keeps it
  * LEAD_MS ahead of the playback position in real time, and fills it from whichever producer
  * is connected to the UNIX socket /tmp/xreal-audiod.sock (raw s32le stereo 48 kHz PCM).
- * No producer -> silence; idle for IDLE_S -> the stream pauses (audio_service waits, no
- * CPU) and resumes on the next producer. A new connection drops what is still buffered,
+ * No producer -> silence; idle for IDLE_S -> the daemon stops writing (the shim then hands
+ * audio_service silence without blocking it) and resumes on the next producer. A new connection drops what is still buffered,
  * so a player seeks by reconnecting. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -202,6 +202,13 @@ int main(int argc, char **argv) {
                 say("producer gone", (long)ring_n, 0);
             }
         }
+        if (cur.active && paused && now - cur.t0 > (int64_t)(DECLARED / BPS - 30) * 1000000) {
+            /* idle for ~90 min: audio_service reaches the declared end by itself; start over next time */
+            close(cur.fd);
+            cur.active = 0;
+            unlink(cur.path);
+            say("idle stream retired", cur.index, 0);
+        }
         if (!cur.active || paused) continue;
 
         /* keep the file LEAD_MS ahead of the playback position */
@@ -220,7 +227,8 @@ int main(int argc, char **argv) {
             paused = 1;                       /* audio_service now waits at the end of the file */
             say("idle, paused at", (long)(cur.written / BPS), 0);
         }
-        if (cur.written > DECLARED - (uint32_t)BPS * 10) {
+        if (cur.written > DECLARED - (uint32_t)BPS * 10 ||
+            now - cur.t0 > (int64_t)(DECLARED / BPS - 10) * 1000000) {   /* idle silence counts too */
             say("stream full, switching", cur.index, 0);
             stream_finish(&cur);
             char old[48];
