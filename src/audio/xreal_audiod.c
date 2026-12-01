@@ -31,7 +31,7 @@
 #define RATE 48000
 #define FRAME 8                       /* stereo s32le */
 #define BPS (RATE * FRAME)            /* 384000 bytes per second */
-#define LEAD_MS 100
+static int LEAD_MS = 100;            /* /usrdata/opt/var/audiod-lead-ms overrides */
 #define LEAD_BYTES (BPS * 150 / 1000)   /* where a skip puts the reader, behind the end */
 #define MAX_LAG (BPS * 450 / 1000)      /* reader further behind than this: skip forward */
 #define RING_BYTES (BPS * 2)
@@ -208,6 +208,18 @@ static int send_main(const char *src) {
 
 int main(int argc, char **argv) {
     if (argc > 2 && !strcmp(argv[1], "--send")) return send_main(argv[2]);
+    {
+        char v[16] = {0};
+        int f = open("/usrdata/opt/var/audiod-lead-ms", O_RDONLY);
+        if (f >= 0) {
+            if (read(f, v, sizeof(v) - 1) > 0) {
+                int ms = 0;
+                for (char *c = v; *c >= '0' && *c <= '9'; c++) ms = ms * 10 + (*c - '0');
+                if (ms >= 20 && ms <= 3000) LEAD_MS = ms;
+            }
+            close(f);
+        }
+    }
     if (!dlopen("libstdc++.so.6", RTLD_NOW | RTLD_GLOBAL)) { say("no libstdc++", 0, 0); return 1; }
     void *lib = dlopen("/lib/libaudio.so", RTLD_NOW | RTLD_GLOBAL);
     play_wav = lib ? (int (*)(const char *))dlsym(lib, "NRAudioPlayWavFile") : NULL;
@@ -221,7 +233,7 @@ int main(int argc, char **argv) {
         say("socket failed", errno, 0);
         return 1;
     }
-    say("listening", 0, 0);
+    say("listening, lead ms", LEAD_MS, 0);
 
     struct stream cur = {.fd = -1};
     long long underrun_bytes = 0;
