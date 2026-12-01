@@ -144,7 +144,12 @@ static long long reader_pos(const char *path) {
         snprintf(info, sizeof(info), "%s/fdinfo/%s", svc, e->d_name);
         int fd = open(info, O_RDONLY);
         if (fd < 0) continue;
-        if (read(fd, buf, sizeof(buf) - 1) > 0) pos = strtoll(buf + 5, NULL, 10);   /* "pos:\t..." */
+        if (read(fd, buf, sizeof(buf) - 1) > 0) {               /* "pos:\t<n>" */
+            const char *c = buf + 4;
+            while (*c == ' ' || *c == '\t') c++;
+            pos = 0;
+            while (*c >= '0' && *c <= '9') pos = pos * 10 + (*c++ - '0');
+        }
         close(fd);
         break;
     }
