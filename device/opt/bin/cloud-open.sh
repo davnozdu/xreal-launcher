@@ -16,8 +16,10 @@ CTL="http://$CLOUD_SERVER:${CLOUD_CONTROL_PORT:-27180}"
 VID="http://$CLOUD_SERVER:${CLOUD_VIDEO_PORT:-27191}"
 if [ -n "$CLOUD_PASSWORD" ]; then
     CTL="$CTL/p/$CLOUD_PASSWORD"
+    AUD="$VID/$CLOUD_PASSWORD/audio"
     VID="$VID/$CLOUD_PASSWORD/live"
 else
+    AUD="$VID/audio"
     VID="$VID/live"
 fi
 echo "cloud-open: $1" >> $LOG
@@ -25,4 +27,7 @@ echo "cloud-open: $1" >> $LOG
 wget -q -T 90 -O /dev/null "$CTL/start?pkg=$1" || echo "cloud-open: start $1 failed" >> $LOG
 sh $B/bin/pilot-off.sh >> $LOG 2>&1
 export LD_LIBRARY_PATH=/lib:/usr/lib:/usrdata/pilot/bin XREAL_LIVE=1
-exec /usrdata/opt/packages/player/xreal_miniplay --no-audio "$VID" >> $B/var/log/boot.log 2>&1
+# sound: Android's audio as its own stream into the continuous output (xreal_audiod)
+AUDIO="--audio-url $AUD"
+[ -n "$CLOUD_NO_AUDIO" ] && AUDIO="--no-audio"
+exec /usrdata/opt/packages/player/xreal_miniplay $AUDIO "$VID" >> $B/var/log/boot.log 2>&1
