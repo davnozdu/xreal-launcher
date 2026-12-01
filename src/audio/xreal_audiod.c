@@ -6,7 +6,8 @@
  * plays as a stream: audio_service waits at the end of the file instead of stopping.
  *
  * This daemon owns that endless file (/tmp/xreal-live-N.wav, 48 kHz stereo s32le), keeps it
- * LEAD_MS ahead of the playback position in real time, and fills it from whichever producer
+ * LEAD_BYTES ahead of audio_service's read position (its clock, not ours: pacing by our
+ * clock let the reader fall minutes behind), and fills it from whichever producer
  * is connected to the UNIX socket /tmp/xreal-audiod.sock (raw s32le stereo 48 kHz PCM).
  * No producer -> silence. The stream never pauses: after the shim had handed out silence
  * on its own, audio_service did not read the file again. A watchdog starts a new stream
@@ -31,6 +32,7 @@
 #define FRAME 8                       /* stereo s32le */
 #define BPS (RATE * FRAME)            /* 384000 bytes per second */
 #define LEAD_MS 100
+#define LEAD_BYTES (BPS * 150 / 1000)   /* written ahead of audio_service's read position */
 #define RING_BYTES (BPS * 2)
 #define RING_HIGH (BPS * 3 / 10)      /* stop reading the producer above 300 ms buffered */
 #define DECLARED 0x7FFF0000u          /* data bytes per stream file: ~93 min */
@@ -263,8 +265,16 @@ int main(int argc, char **argv) {
         }
         if (!cur.active || paused) continue;
 
-        /* keep the file LEAD_MS ahead of the playback position */
-        int64_t target = (now - cur.t0 + LEAD_MS * 1000) * BPS / 1000000;
+        /* keep the file LEAD_BYTES ahead of where audio_service reads (its clock decides);
+         * before it opened the file, follow our clock */
+        static int64_t pos_at;
+        static long long rpos = -1;
+        if (now - pos_at >= 10000) {
+            pos_at = now;
+            rpos = reader_pos(cur.path);
+        }
+        int64_t target = rpos >= 44 ? (int64_t)rpos - 44 + LEAD_BYTES
+                                    : (now - cur.t0 + LEAD_MS * 1000) * BPS / 1000000;
         target &= ~(int64_t)(FRAME - 1);
         while ((int64_t)cur.written < target) {
             size_t n = (size_t)(target - cur.written);
