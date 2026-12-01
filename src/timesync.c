@@ -88,6 +88,7 @@ static int query(const char *host, double *offset) {
 }
 
 int main(int argc, char **argv) {
+    alarm(25);   /* DNS without a network can block for a long time: never hang net.sh */
     int print_only = argc > 1 && !strcmp(argv[1], "--print");
     for (size_t i = 0; i < sizeof(servers) / sizeof(servers[0]); i++) {
         double offset = 0;
