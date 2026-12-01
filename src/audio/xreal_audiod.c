@@ -224,6 +224,8 @@ int main(int argc, char **argv) {
     say("listening", 0, 0);
 
     struct stream cur = {.fd = -1};
+    long long underrun_bytes = 0;
+    int64_t underrun_report = 0;
     int client = -1, paused = 1, next_index = 0;
     static uint8_t out[BPS / 10];
 
@@ -293,10 +295,16 @@ int main(int argc, char **argv) {
             if (n > sizeof(out)) n = sizeof(out);
             size_t got = ring_take(out, n);
             if (got < n) memset(out + got, 0, n - got);   /* underrun / no producer: silence */
+            if (client >= 0 && got < n) underrun_bytes += n - got;
             if (write_all(cur.fd, out, n) != 0) { say("write failed", errno, 0); break; }
             cur.written += (uint32_t)n;
         }
 
+        if (now >= underrun_report) {
+            underrun_report = now + 5000000;
+            if (underrun_bytes) say("underrun ms in 5 s (producer late)", (long)(underrun_bytes * 1000 / BPS), (long)ring_n);
+            underrun_bytes = 0;
+        }
         /* watchdog: audio_service must keep reading; otherwise start a new stream */
         static int64_t check_at, progress_at;
         static long long last_pos = -2;
