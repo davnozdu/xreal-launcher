@@ -248,6 +248,34 @@ static void encode_label(char *out, const char *label, size_t size) {
     *out = '\0';
 }
 
+#define PLEX_CONF "/usrdata/opt/var/plex.conf"
+
+static int plex_value_ok(const char *v) {
+    if (!v || !*v || strlen(v) > 96) return 0;
+    for (const char *p = v; *p; p++)
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') ||
+              *p == '.' || *p == ':' || *p == '/' || *p == '-' || *p == '_'))
+            return 0;
+    return 1;
+}
+
+/* TOKEN starts a new file, the other fields append, DONE puts it in place */
+static int plex_conf(const char *field, const char *value) {
+    if (!field) return -1;
+    if (!strcmp(field, "DONE")) return rename(PLEX_CONF ".new", PLEX_CONF);
+    if (!plex_value_ok(value)) return -1;
+    if (strcmp(field, "TOKEN") && strcmp(field, "CLIENT") && strcmp(field, "URL") && strcmp(field, "BITRATE"))
+        return -1;
+    if (!strcmp(field, "URL") && strncmp(value, "http://", 7)) return -1;
+    int fd = open(PLEX_CONF ".new", O_WRONLY | O_CREAT | (strcmp(field, "TOKEN") ? O_APPEND : O_TRUNC), 0600);
+    if (fd < 0) return -1;
+    char line[128];
+    int n = snprintf(line, sizeof(line), "%s=%s\n", field, value);
+    int ok = write(fd, line, (size_t)n) == n;
+    close(fd);
+    return ok ? 0 : -1;
+}
+
 static void answer(struct stream_server *s, int64_t now) {
     char reply[96] = "ERR invalid\n";
     char *save = NULL;
@@ -257,6 +285,12 @@ static void answer(struct stream_server *s, int64_t now) {
     if (!operation || !valid_session(id)) goto send_reply;
 
     long value = 0;
+    if (!strcmp(operation, "PLEX")) {
+        /* Plex sign-in from the phone: PLEX <id> TOKEN|CLIENT|URL|BITRATE <value>, then DONE */
+        char *field = argument, *data = strtok_r(NULL, " \r\n", &save);
+        snprintf(reply, sizeof(reply), plex_conf(field, data) == 0 ? "PLEX OK\n" : "ERR plex\n");
+        goto send_reply;
+    }
     if (!strcmp(operation, "START")) {
         char *track = strtok_r(NULL, " \r\n", &save);
         char *paused = strtok_r(NULL, " \r\n", &save);
