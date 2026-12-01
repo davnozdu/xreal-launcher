@@ -20,7 +20,7 @@ STUBS = [
         'memcpy', 'memset', 'malloc', 'calloc', 'realloc', 'free', 'setenv',
         'open', 'read', 'write', 'close', 'fcntl', 'ioctl', 'mkdir', 'unlink', 'pipe', 'dup2', 'access',
         'fork', 'execv', 'execl', 'waitpid', 'kill', 'poll', 'usleep', 'sync', 'pipe2', 'setpgid',
-        'readlink', 'strtoll', 'rename', 'socket', 'connect', 'bind', 'listen', 'accept4', 'send', 'sendto', 'setsockopt', 'inet_pton', 'inet_ntop',
+        'readlink', 'strtoll', 'rename', 'socket', 'recv', 'getaddrinfo', 'freeaddrinfo', 'settimeofday', 'connect', 'bind', 'listen', 'accept4', 'send', 'sendto', 'setsockopt', 'inet_pton', 'inet_ntop',
         'clock_gettime', 'sigaction', 'signal', 'opendir', 'readdir', 'closedir',
         '_exit', '__errno_location', '__assert_fail', 'abort', 'getpid', 'fwrite', 'vfprintf', 'fputc', 'fputs', 'fprintf',
     ]),
@@ -56,6 +56,7 @@ SOURCES = ['main.c', 'osd.c', 'keys.c', 'menu.c', 'stream.c', 'portal.c', 'keybo
 MOUSE_SOURCES = ['xrealmouse.c']
 VBTOOL_SOURCES = ['vbtool.c']
 AUDIOD_SOURCES = ['audio/xreal_audiod.c']
+TIMESYNC_SOURCES = ['timesync.c']
 
 
 def make_stub(clang, out_dir, soname, version, symbols):
@@ -100,7 +101,7 @@ def main():
     p.add_argument('--clang', default='clang')
     p.add_argument('--sysroot', default='/usr/aarch64-linux-gnu')
     p.add_argument('--output', type=Path)
-    p.add_argument('--target', choices=['launcher', 'mouse', 'vbtool', 'audiod', 'all'], default='all')
+    p.add_argument('--target', choices=['launcher', 'mouse', 'vbtool', 'audiod', 'timesync', 'all'], default='all')
     args = p.parse_args()
 
     with tempfile.TemporaryDirectory() as td:
@@ -121,6 +122,9 @@ def main():
         if args.target in ('audiod', 'all'):
             out = args.output if (args.output and args.target == 'audiod') else ROOT / 'dist/xreal_audiod'
             build_binary(args.clang, args.sysroot, stubs, crt, AUDIOD_SOURCES, out)
+        if args.target in ('timesync', 'all'):
+            out = args.output if (args.output and args.target == 'timesync') else ROOT / 'dist/xreal_timesync'
+            build_binary(args.clang, args.sysroot, stubs, crt, TIMESYNC_SOURCES, out)
         if args.target in ('vbtool', 'all'):
             out = args.output if (args.output and args.target == 'vbtool') else ROOT / 'dist/vbtool'
             build_binary(args.clang, args.sysroot, stubs, crt, VBTOOL_SOURCES, out)

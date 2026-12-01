@@ -163,11 +163,26 @@ reconcile() {
     have_default && icmp_ms "$PROBE" >/dev/null
 }
 
+# The clock: SNTP as soon as there is internet (TLS needs the real date), then every 6 h.
+TIMESYNC=/usrdata/opt/bin/xreal_timesync
+SYNCED=/tmp/time.synced
+sync_time() {
+    [ -x "$TIMESYNC" ] || return 0
+    [ "$1" = force ] || [ ! -f "$SYNCED" ] || return 0
+    if out=$("$TIMESYNC" 2>&1); then
+        date +%s > "$SYNCED"
+        log "$(echo "$out" | tail -1)"
+    else
+        log "time sync failed: $(echo "$out" | tail -1)"
+    fi
+}
+
 # One pass and out: this is what mdev calls when the cable goes in or out, so the
 # glasses react to the event instead of polling for it.
 if [ "$1" = "--once" ]; then
     if reconcile; then
         log "internet OK via $(default_gw) dev $(default_dev)"
+        sync_time
         exit 0
     fi
     log "internet lost"
@@ -188,7 +203,9 @@ log "start (pid=$$)"
 online=0
 while true; do
     if reconcile; then
-        [ "$online" = 1 ] || { log "internet OK via $(default_gw) dev $(default_dev)"; online=1; }
+        [ "$online" = 1 ] || { log "internet OK via $(default_gw) dev $(default_dev)"; online=1; sync_time force; }
+        last=$(cat "$SYNCED" 2>/dev/null || echo 0)
+        [ $(( $(date +%s) - last )) -gt 21600 ] && sync_time force
     else
         [ "$online" = 1 ] && log "internet lost"
         online=0

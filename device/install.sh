@@ -130,6 +130,13 @@ if [ -n "$MOUSE" ]; then
     mv -f "$B/bin/xrealmouse.new" "$B/bin/xrealmouse" && say "xrealmouse installed"
 fi
 
+# SNTP clock sync, run by net.sh when the internet comes up
+TIMESYNC=$(ls "$HERE/xreal_timesync" "$HERE/../xreal_timesync" "$HERE/../dist/xreal_timesync" 2>/dev/null | head -1)
+if [ -n "$TIMESYNC" ]; then
+    cp -f "$TIMESYNC" "$B/bin/xreal_timesync.new" && chmod +x "$B/bin/xreal_timesync.new" &&
+        mv -f "$B/bin/xreal_timesync.new" "$B/bin/xreal_timesync" && say "xreal_timesync installed"
+fi
+
 if [ "$NO_PLAYER" = 1 ]; then
     if [ -d "$B/packages/player" ]; then
         rm -rf "$B/packages/player" && say "player removed"

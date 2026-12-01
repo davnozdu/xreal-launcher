@@ -25,13 +25,14 @@ jobs:
           python3 build.py --clang clang --target mouse --output dist/xrealmouse
           python3 build.py --clang clang --target vbtool --output dist/vbtool
           python3 build.py --clang clang --target audiod --output dist/xreal_audiod
+          python3 build.py --clang clang --target timesync --output dist/xreal_timesync
           clang --target=aarch64-linux-gnu -O2 -shared -fPIC -nostdlib -ffreestanding -fno-builtin \
             -fvisibility=hidden -fuse-ld=lld -Wl,-soname,xreal_audio_shim.so \
             -o dist/xreal_audio_shim.so src/audio/shim.c
           readelf --dyn-syms dist/xreal_audio_shim.so | grep -w read
           file dist/xreal_launcher
           readelf -d dist/xreal_launcher | grep -E "NEEDED|RPATH|RUNPATH"
-          sha256sum dist/xreal_launcher dist/xrealmouse dist/vbtool dist/xreal_audiod dist/xreal_audio_shim.so > dist/SHA256SUMS.txt
+          sha256sum dist/xreal_launcher dist/xrealmouse dist/vbtool dist/xreal_audiod dist/xreal_timesync dist/xreal_audio_shim.so > dist/SHA256SUMS.txt
           cat dist/SHA256SUMS.txt
 
       - name: Build audq (USB-headset audio activation)
@@ -51,5 +52,6 @@ jobs:
             dist/vbtool
             dist/audq
             dist/xreal_audiod
+            dist/xreal_timesync
             dist/xreal_audio_shim.so
             dist/SHA256SUMS.txt
