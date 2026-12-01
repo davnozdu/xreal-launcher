@@ -128,7 +128,28 @@ static int ring_fill(int fd) {
     return (int)n;
 }
 
-int main(void) {
+/* xreal_audiod --send <file|->: stream raw s32le stereo 48 kHz PCM into the daemon */
+static int send_main(const char *src) {
+    int in = strcmp(src, "-") ? open(src, O_RDONLY) : 0;
+    int s = socket(1, SOCK_STREAM, 0);
+    struct sockaddr_un_ addr = {.family = 1};
+    snprintf(addr.path, sizeof(addr.path), "%s", SOCK_PATH);
+    if (in < 0 || s < 0 || connect(s, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        say("send: cannot connect", errno, 0);
+        return 1;
+    }
+    static uint8_t buf[65536];
+    for (;;) {
+        ssize_t n = read(in, buf, sizeof(buf));
+        if (n <= 0) break;
+        if (write_all(s, buf, (size_t)n) != 0) break;
+    }
+    close(s);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc > 2 && !strcmp(argv[1], "--send")) return send_main(argv[2]);
     if (!dlopen("libstdc++.so.6", RTLD_NOW | RTLD_GLOBAL)) { say("no libstdc++", 0, 0); return 1; }
     void *lib = dlopen("/lib/libaudio.so", RTLD_NOW | RTLD_GLOBAL);
     play_wav = lib ? (int (*)(const char *))dlsym(lib, "NRAudioPlayWavFile") : NULL;
