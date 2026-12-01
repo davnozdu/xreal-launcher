@@ -275,6 +275,35 @@ static int launch_app(const struct app_entry *a) {
 
 /* Runs what a portal card asked for and waits for it, so the menu comes back
  * when the video ends. */
+/* Refresh the portal catalogue from its server (portal-sync.sh; for XREAL Cloud this also
+ * wakes Android on the server) before the cards are drawn. Waits at most 2.5 s: a slow or
+ * missing server must not hold the menu, the cards on disk are used then. */
+#define PORTAL_SYNC "/usrdata/opt/bin/portal-sync.sh"
+static void portal_sync(void) {
+    if (access(PORTAL_SYNC, R_OK) != 0 || access("/usrdata/opt/var/portal/source.conf", R_OK) != 0) return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        int null = open("/dev/null", O_WRONLY);
+        if (null >= 0) { dup2(null, STDOUT_FILENO); dup2(null, STDERR_FILENO); }
+        setpgid(0, 0);
+        execl("/bin/sh", "sh", PORTAL_SYNC, (char *)NULL);
+        _exit(127);
+    }
+    if (pid < 0) return;
+    int64_t until = now_ms() + 2500;
+    int status = 0;
+    while (waitpid(pid, &status, WNOHANG) == 0) {
+        if (now_ms() >= until) {
+            kill(-pid, SIGKILL);
+            waitpid(pid, &status, 0);
+            log_msg("portal: sync took too long, using the cards on disk");
+            return;
+        }
+        usleep(50000);
+    }
+    log_msg("portal: synced (status %d)", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+}
+
 static void run_portal_action(const char *action) {
     const char *target = NULL;
     int mode = 0;   /* 0 video, 1 url, 2 app */
@@ -524,6 +553,7 @@ static void open_menu(int kfd, struct app_entry *apps, int *selected) {
                 if (grab != 0) {
                     osd_close(&display);
                 } else if (!strcmp(chosen.exec, "@portal")) {
+                    portal_sync();
                     char action[256] = {0};
                     int picked = portal_screen(&display, kfd, action, sizeof(action));
                     keys_ungrab(kfd);
