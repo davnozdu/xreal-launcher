@@ -32,7 +32,8 @@
 #define FRAME 8                       /* stereo s32le */
 #define BPS (RATE * FRAME)            /* 384000 bytes per second */
 #define LEAD_MS 100
-#define LEAD_BYTES (BPS * 150 / 1000)   /* written ahead of audio_service's read position */
+#define LEAD_BYTES (BPS * 150 / 1000)   /* where a skip puts the reader, behind the end */
+#define MAX_LAG (BPS * 450 / 1000)      /* reader further behind than this: skip forward */
 #define RING_BYTES (BPS * 2)
 #define RING_HIGH (BPS * 3 / 10)      /* stop reading the producer above 300 ms buffered */
 #define DECLARED 0x7FFF0000u          /* data bytes per stream file: ~93 min */
@@ -81,6 +82,7 @@ static int stream_start(struct stream *s, int index) {
     memcpy(h + 36, "data", 4); put_le(h + 40, DECLARED);
     snprintf(s->path, sizeof(s->path), "/tmp/xreal-live-%d.wav", index);
     unlink(s->path);
+    unlink("/tmp/xreal-live.skip");
     s->fd = open(s->path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (s->fd < 0 || write_all(s->fd, h, sizeof(h)) != 0) return -1;
     static uint8_t silence[BPS / 5];              /* 200 ms head start of silence */
@@ -265,17 +267,27 @@ int main(int argc, char **argv) {
         }
         if (!cur.active || paused) continue;
 
-        /* keep the file LEAD_BYTES ahead of where audio_service reads (its clock decides);
-         * before it opened the file, follow our clock */
-        static int64_t pos_at;
-        static long long rpos = -1;
-        if (now - pos_at >= 10000) {
-            pos_at = now;
-            rpos = reader_pos(cur.path);
-        }
-        int64_t target = rpos >= 44 ? (int64_t)rpos - 44 + LEAD_BYTES
-                                    : (now - cur.t0 + LEAD_MS * 1000) * BPS / 1000000;
+        /* real-time pacing, LEAD_MS ahead (feeding at audio_service's read pace inserted
+         * gaps: it reads in bursts). If its reader falls behind by more than MAX_LAG,
+         * the shim jumps it forward to LEAD_BYTES behind the end (one short cut). */
+        int64_t target = (now - cur.t0 + LEAD_MS * 1000) * BPS / 1000000;
         target &= ~(int64_t)(FRAME - 1);
+        static int64_t lag_at;
+        if (now - lag_at >= 500000) {
+            lag_at = now;
+            long long rpos = reader_pos(cur.path);
+            if (rpos >= 44 && (long long)cur.written - (rpos - 44) > MAX_LAG) {
+                long long to = 44 + ((long long)cur.written - LEAD_BYTES) / FRAME * FRAME;
+                char num[24];
+                int len = snprintf(num, sizeof(num), "%lld", to);
+                int sf = open("/tmp/xreal-live.skip.new", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                if (sf >= 0) {
+                    if (write(sf, num, (size_t)len) == len) rename("/tmp/xreal-live.skip.new", "/tmp/xreal-live.skip");
+                    close(sf);
+                }
+                say("reader behind, ms / skip to", (long)(((long long)cur.written - (rpos - 44)) * 1000 / BPS), (long)to);
+            }
+        }
         while ((int64_t)cur.written < target) {
             size_t n = (size_t)(target - cur.written);
             if (n > sizeof(out)) n = sizeof(out);

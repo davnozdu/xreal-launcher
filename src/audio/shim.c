@@ -52,6 +52,19 @@ static int is_live(int fd, char *path, int cap) {
     return 1;
 }
 
+/* xreal_audiod asks to drop what is behind when audio_service has fallen behind:
+ * /tmp/xreal-live.skip holds a file offset; reads below it jump there. */
+static i64 skip_offset(void) {
+    char buf[24];
+    i64 fd = sc6(SYS_openat, AT_FDCWD, (i64)"/tmp/xreal-live.skip", 0 /* O_RDONLY */, 0, 0, 0);
+    if (fd < 0) return 0;
+    i64 n = sc6(SYS_read, fd, (i64)buf, sizeof(buf) - 1, 0, 0, 0);
+    sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+    i64 v = 0;
+    for (i64 i = 0; i < n && buf[i] >= '0' && buf[i] <= '9'; i++) v = v * 10 + (buf[i] - '0');
+    return v;
+}
+
 static int eof_requested(void) {
     char st[128];
     return sc6(SYS_newfstatat, AT_FDCWD, (i64)"/tmp/xreal-live.eof", (i64)st, 0, 0, 0) == 0;
@@ -84,6 +97,13 @@ static void punch(const char *path, i64 pos) {
 }
 
 __attribute__((visibility("default"))) i64 read(int fd, void *buf, u64 count) {
+    if (count >= 4096) {                      /* audio chunk reads: honour a skip request */
+        char lp[96];
+        if (is_live(fd, lp, sizeof(lp))) {
+            i64 want = skip_offset(), pos = sc6(SYS_lseek, fd, 0, 1, 0, 0, 0);
+            if (want > pos && pos >= 44) sc6(SYS_lseek, fd, want, 0, 0, 0, 0);
+        }
+    }
     i64 r = sc6(SYS_read, fd, (i64)buf, (i64)count, 0, 0, 0);
     if (r != 0 || count == 0) {
         if (r >= 4096) {                /* audio chunk sized reads only: cheap filter */
