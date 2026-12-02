@@ -30,18 +30,26 @@ if ! wget -q -T 3 -O "$TMP" "${PORTAL_URL%/}/cards.tsv"; then
     exit 1
 fi
 
-# картинки: четвёртое поле каждой карточки, путь относительно каталога портала
+# the catalogue goes in place first (atomically): the launcher may stop this script after
+# 2.5 s, the cards then show placeholders until their pictures arrive next time
 busybox awk -F'\t' '!/^#/ && NF>=4 && $4!="" {print $4}' "$TMP" > $P/.imgs
-while read -r img; do
-    [ -z "$img" ] && continue
-    [ -s "$P/$img" ] && continue
-    mkdir -p "$P/$(dirname "$img")" 2>/dev/null
-    wget -q -T 5 -O "$P/$img" "${PORTAL_URL%/}/$img" || { rm -f "$P/$img"; echo "нет картинки $img"; }
-done < $P/.imgs
-rm -f $P/.imgs
-
 [ -f $P/local.tsv ] && busybox grep -v '^#' $P/local.tsv >> "$TMP"
 mv -f "$TMP" $P/cards.tsv
+
+# картинки: четвёртое поле каждой карточки, путь относительно каталога портала;
+# загрузка в .part и переименование, чтобы оборванная запись не считалась готовой
+while read -r img; do
+    [ -z "$img" ] && continue
+    case "$img" in /*|*..*) continue ;; esac
+    [ -s "$P/$img" ] && continue
+    mkdir -p "$P/$(dirname "$img")" 2>/dev/null
+    if wget -q -T 5 -O "$P/$img.part" "${PORTAL_URL%/}/$img"; then
+        mv -f "$P/$img.part" "$P/$img"
+    else
+        rm -f "$P/$img.part"; echo "нет картинки $img"
+    fi
+done < $P/.imgs
+rm -f $P/.imgs
 # картинки облачных карточек, которых больше нет в каталоге
 for f in $P/img/cloud/*.png; do
     [ -e "$f" ] || continue

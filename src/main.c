@@ -321,6 +321,13 @@ static void run_portal_action(const char *action) {
         } else if (mode == 1) {
             execl("/bin/sh", "sh", BROWSER_SCRIPT, target, (char *)NULL);
         } else {
+            /* cards.tsv can come from a server: an app: card may only name a script under
+             * /usrdata/opt/bin with plain arguments, never a shell command line */
+            if (strncmp(target, "/usrdata/opt/bin/", 17) || strpbrk(target, ";&|`$<>(){}\\\"'\n") ||
+                strstr(target, "..")) {
+                log_msg("portal: app action refused: %s", target);
+                _exit(126);
+            }
             execl("/bin/sh", "sh", "-c", target, (char *)NULL);
         }
         _exit(127);
@@ -515,17 +522,16 @@ static void open_menu(int kfd, struct app_entry *apps, int *selected) {
     if (count < 0) count = 0;
     log_msg("menu open, apps=%d", count);
 
+    /* buttons first, layers second: an app (AirMouse, a player) that holds event0 also
+     * owns the OSD layers, and opening them would disturb its picture */
+    if (keys_grab(kfd) != 0) {
+        log_msg("menu: event0 busy (airmouse or a player running?), menu not opened");
+        return;
+    }
     pause_pilot();
     if (osd_open(&display, g_cfg.rgb565) != 0) {
         log_msg("menu: osd open failed");
-        resume_pilot();
-        return;
-    }
-    /* event0 может быть уже захвачен демоном AirMouse: тогда меню не открываем,
-     * иначе оно висело бы с невидимым захватом и кнопки пропадали бы у Pilot. */
-    if (keys_grab(kfd) != 0) {
-        log_msg("menu: event0 busy (airmouse running?), menu not opened");
-        osd_close(&display);
+        keys_ungrab(kfd);
         resume_pilot();
         return;
     }
@@ -629,17 +635,16 @@ static void serve_keyboard_request(int kfd) {
     log_msg("keyboard: request title='%s' initial='%s' resp='%s'", title, initial, resp);
 
     struct osd display;
+    if (keys_grab(kfd) != 0) {
+        log_msg("keyboard: event0 busy, request dropped");
+        return;
+    }
     if (osd_open(&display, g_cfg.rgb565) != 0) {
         log_msg("keyboard: osd open failed");
+        keys_ungrab(kfd);
         return;
     }
     pause_pilot();
-    if (keys_grab(kfd) != 0) {
-        log_msg("keyboard: event0 busy, request dropped");
-        osd_close(&display);
-        resume_pilot();
-        return;
-    }
     char out[96] = {0};
     int ok = keyboard_run(&display, kfd, title[0] ? title : "TEXT", initial, out, sizeof(out));
     keys_ungrab(kfd);
