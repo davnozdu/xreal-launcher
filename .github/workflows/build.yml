@@ -6,6 +6,17 @@ on:
   workflow_dispatch:
 
 jobs:
+  console-tools:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build static nano + mc (Alpine arm64)
+        run: docker run --rm -v "$PWD:/w" -w /w arm64v8/alpine:3.20 sh tools/build-console-tools.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xreal-console-tools
+          path: dist/xreal-console-tools.tar.gz
+
   build:
     runs-on: ubuntu-24.04
     steps:
