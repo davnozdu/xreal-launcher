@@ -236,7 +236,42 @@ static void draw_screen(struct osd *d, const struct app_entry *apps, int count, 
 
 /* -------------------------------------------------------------- launching */
 
+/* Only one app at a time: the launcher waits for the app it started, so anything still running
+ * from /usrdata/opt/packages when a new app starts is a leftover (a portal whose exit hung, a
+ * player or a helper it left behind). It is closed first: SIGTERM, then SIGKILL after 3 s. */
+static int find_leftover_apps(pid_t *pids, int max) {
+    DIR *dir = opendir("/proc");
+    if (!dir) return 0;
+    int n = 0;
+    struct dirent *e;
+    while (n < max && (e = readdir(dir))) {
+        pid_t pid = (pid_t)atoi(e->d_name);
+        if (pid <= 1 || pid == getpid()) continue;
+        char path[64], exe[256];
+        snprintf(path, sizeof(path), "/proc/%d/exe", (int)pid);
+        ssize_t len = readlink(path, exe, sizeof(exe) - 1);
+        if (len <= 0) continue;
+        exe[len] = '\0';
+        if (!strncmp(exe, "/usrdata/opt/packages/", 22)) pids[n++] = pid;
+    }
+    closedir(dir);
+    return n;
+}
+
+static void close_leftover_apps(void) {
+    pid_t pids[16];
+    int n = find_leftover_apps(pids, 16);
+    if (!n) return;
+    log_msg("closing %d leftover app process(es)", n);
+    for (int i = 0; i < n; i++) kill(pids[i], SIGTERM);
+    for (int t = 0; t < 30 && find_leftover_apps(pids, 16); t++) usleep(100000);
+    n = find_leftover_apps(pids, 16);
+    for (int i = 0; i < n; i++) kill(pids[i], SIGKILL);
+    if (n) usleep(300000);
+}
+
 static int launch_app(const struct app_entry *a) {
+    close_leftover_apps();
     char args[sizeof(a->args)];
     snprintf(args, sizeof(args), "%s", a->args);
 
@@ -313,6 +348,7 @@ static void run_portal_action(const char *action) {
     if (!target || !*target) return;
 
     log_msg("portal: %s %s", mode == 0 ? "video" : mode == 1 ? "url" : "app", target);
+    close_leftover_apps();
     pid_t pid = fork();
     if (pid == 0) {
         if (mode == 0) {
