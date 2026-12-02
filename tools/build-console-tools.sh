@@ -28,8 +28,9 @@ PKG_CONFIG="pkg-config --static" ./configure --prefix="$PREFIX" --sysconfdir="$P
     --with-screen=ncurses --without-x --without-gpm-mouse --disable-nls --disable-vfs-sftp \
     --disable-vfs-smb --disable-doxygen-doc --disable-aspell --without-subshell \
     LDFLAGS=-static >/dev/null
-make -j"$(nproc)" >/dev/null
-make install DESTDIR="$STAGE" >/dev/null
+# libtool drops a plain -static at link time: -all-static makes mc really static
+make -j"$(nproc)" LDFLAGS=-all-static >/dev/null
+make install DESTDIR="$STAGE" LDFLAGS=-all-static >/dev/null
 
 R="$STAGE$PREFIX"
 strip "$R/bin/nano" "$R/bin/mc"
@@ -46,7 +47,9 @@ set nowrap
 set tabsize 4
 set historylog
 EOF
-file "$R/bin/nano" "$R/bin/mc" 2>/dev/null || true
+for b in nano mc; do
+    if readelf -l "$R/bin/$b" | grep -q INTERP; then echo "$b is not static"; exit 1; fi
+done
 ls -la "$R/bin"
 "$R/bin/nano" --version | head -1
 TERMINFO="$R/share/terminfo" "$R/bin/mc" --version | head -1
