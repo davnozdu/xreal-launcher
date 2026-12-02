@@ -177,7 +177,7 @@ static size_t ring_take(uint8_t *out, size_t n) {
 
 static int ring_fill(int fd) {
     size_t space = RING_BYTES - ring_n;
-    if (!space) return 0;
+    if (!space) { errno = EAGAIN; return -1; }   /* full is not the end of the stream */
     size_t w = (ring_r + ring_n) % RING_BYTES;
     size_t chunk = RING_BYTES - w;
     if (chunk > space) chunk = space;
@@ -265,7 +265,8 @@ int main(int argc, char **argv) {
         }
         if (client >= 0 && (p[1].revents & (POLLIN | POLLHUP | POLLERR))) {
             int n = ring_fill(client);
-            if (n > 0)
+            /* (a stray "if (n > 0)" here hid the EOF: a player that had gone kept the socket
+             * readable at HUP and the loop spun at 100-150 % CPU until the next producer) */
             if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
                 close(client);
                 client = -1;
