@@ -23,6 +23,8 @@ REPO_LAUNCHER=davnozdu/xreal-launcher
 REPO_PLAYER=davnozdu/xreal-one-pro-player
 ASSET_LAUNCHER=xreal_launcher
 ASSET_AUDQ=audq
+ASSET_MOUSE=xrealmouse
+ASSET_TIMESYNC=xreal_timesync
 ASSET_PLAYER=xreal_miniplay
 
 HOST=root@169.254.1.1
@@ -30,6 +32,8 @@ PORT=22
 KEY=${XREAL_KEY:-$HOME/.ssh/xreal_onepro_rsa}
 LAUNCHER=""
 AUDQ=""
+MOUSE=""
+TIMESYNC=""
 PLAYER=""
 NO_PLAYER=0
 TAG=""
@@ -46,6 +50,7 @@ while [ $# -gt 0 ]; do
         -k|--key) KEY=$2; shift 2 ;;
         --launcher) LAUNCHER=$2; shift 2 ;;
         --audq) AUDQ=$2; shift 2 ;;
+        --mouse) MOUSE=$2; shift 2 ;;
         --player) PLAYER=$2; shift 2 ;;
         --no-player) NO_PLAYER=1; shift ;;
         --tag) TAG=$2; shift 2 ;;
@@ -142,6 +147,13 @@ if [ -z "$AUDQ" ]; then
         AUDQ=""
     fi
 fi
+# AirMouse daemon and the SNTP clock sync: optional, older releases do not have them
+if [ -z "$MOUSE" ]; then
+    MOUSE=$TMP/$ASSET_MOUSE
+    ( grab "$REPO_LAUNCHER" "$ASSET_MOUSE" "$MOUSE" ) || { say "xrealmouse not in this release"; MOUSE=""; }
+fi
+TIMESYNC=$TMP/$ASSET_TIMESYNC
+( grab "$REPO_LAUNCHER" "$ASSET_TIMESYNC" "$TIMESYNC" ) || TIMESYNC=""
 if [ "$NO_PLAYER" = 0 ] && [ -z "$PLAYER" ]; then
     PLAYER=$TMP/$ASSET_PLAYER
     # the player repo is private: without gh/token this 404s, and that must not
@@ -177,6 +189,13 @@ fi
 if [ -n "$AUDQ" ]; then
     copy "$AUDQ" "$STAGE/audq"
     ARGS="$ARGS --audq $STAGE/audq"
+fi
+if [ -n "$MOUSE" ]; then
+    copy "$MOUSE" "$STAGE/xrealmouse"
+    ARGS="$ARGS --mouse $STAGE/xrealmouse"
+fi
+if [ -n "$TIMESYNC" ]; then
+    copy "$TIMESYNC" "$STAGE/xreal_timesync"   # install.sh picks it up next to itself
 fi
 if [ "$NO_PLAYER" = 1 ]; then
     ARGS="$ARGS --no-player"

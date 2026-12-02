@@ -25,7 +25,8 @@ param(
     [switch]$NoPlayer,
     [string]$Tag = "",
     [switch]$NoVerify,
-    [string]$Audq = ""
+    [string]$Audq = "",
+    [string]$Mouse = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -34,6 +35,8 @@ $RepoLauncher = "davnozdu/xreal-launcher"
 $RepoPlayer = "davnozdu/xreal-one-pro-player"
 $AssetLauncher = "xreal_launcher"
 $AssetAudq = "audq"
+$AssetMouse = "xrealmouse"
+$AssetTimesync = "xreal_timesync"
 $AssetPlayer = "xreal_miniplay"
 $Stage = "/tmp/xl-deploy"
 
@@ -153,6 +156,15 @@ try {
             $Audq = ""
         }
     }
+    if (-not $Mouse) {
+        $Mouse = Join-Path $Tmp $AssetMouse
+        try { Grab $RepoLauncher $AssetMouse $Mouse } catch {
+            Write-Host "install: xrealmouse unavailable in the selected release - $_"
+            $Mouse = ""
+        }
+    }
+    $Timesync = Join-Path $Tmp $AssetTimesync
+    try { Grab $RepoLauncher $AssetTimesync $Timesync } catch { $Timesync = "" }
     if (-not $NoPlayer -and -not $Player) {
         $Player = Join-Path $Tmp $AssetPlayer
         try { Grab $RepoPlayer $AssetPlayer $Player } catch {
@@ -179,6 +191,13 @@ try {
     if ($Audq) {
         Copy-ToGlasses $Audq "$Stage/audq"
         $installArgs = "$installArgs --audq $Stage/audq"
+    }
+    if ($Mouse) {
+        Copy-ToGlasses $Mouse "$Stage/xrealmouse"
+        $installArgs = "$installArgs --mouse $Stage/xrealmouse"
+    }
+    if ($Timesync) {
+        Copy-ToGlasses $Timesync "$Stage/xreal_timesync"   # install.sh picks it up next to itself
     }
     if ($NoPlayer) {
         $installArgs = "$installArgs --no-player"

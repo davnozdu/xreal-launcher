@@ -19,9 +19,10 @@ if running; then
 fi
 
 [ -x "$B/bin/xrealmouse" ] || { echo "AirMouse: нет $B/bin/xrealmouse"; exit 1; }
-# USB HID хоста держит Pilot; после видео с телефона он выгружен (pilot-off.sh)
-if [ -e /tmp/pilot-off ]; then
-    echo "AirMouse: Pilot выгружен для видео с телефона — перезагрузи очки (6 кликов)"
+# USB HID хоста держит Pilot: он должен работать. /tmp/pilot-off значит только, что
+# освобождён видеопул (pilot-off.sh), сам Pilot при этом жив — это не помеха.
+if ! pidof pilot >/dev/null 2>&1; then
+    echo "AirMouse: Pilot не запущен — перезагрузи очки (6 кликов)"
     exit 1
 fi
 

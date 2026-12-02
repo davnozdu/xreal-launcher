@@ -568,13 +568,26 @@ static void open_menu(int kfd, struct app_entry *apps, int *selected) {
                 log_msg("builtin page: osd open failed");
             }
         } else {
+            /* the menu does not hold event0 while an app runs: say so (airmouse.sh reads it) */
+            unlink(MENU_MARK);
             launch_app(&chosen);
         }
         if (osd_open(&display, g_cfg.rgb565) != 0) {
             log_msg("menu: reopen failed");
             break;
         }
-        keys_grab(kfd);
+        if (keys_grab(kfd) != 0) {
+            /* the app left a daemon holding the buttons (AirMouse): the menu closes */
+            log_msg("menu: event0 taken by %s, closing the menu", chosen.id);
+            break;
+        }
+        mark = open(MENU_MARK, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (mark >= 0) {
+            char pidbuf[16];
+            int len = snprintf(pidbuf, sizeof(pidbuf), "%d\n", (int)getpid());
+            if (write(mark, pidbuf, (size_t)len) < 0) { /* маркер необязателен */ }
+            close(mark);
+        }
         count = menu_load(MENU_LIST, apps, MENU_MAX_APPS);
         if (count < 0) count = 0;
     }
