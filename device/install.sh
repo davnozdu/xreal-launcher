@@ -137,6 +137,23 @@ if [ -n "$TIMESYNC" ]; then
         mv -f "$B/bin/xreal_timesync.new" "$B/bin/xreal_timesync" && say "xreal_timesync installed"
 fi
 
+# console tools (busybox has vi): nano, mc/mcedit, with their own terminfo, in $B/tools;
+# small wrappers in /usrdata/bin (already on root's PATH) set TERMINFO/TERM
+TOOLS=$(ls "$HERE/xreal-console-tools.tar.gz" "$HERE/../xreal-console-tools.tar.gz" \
+             "$HERE/../dist/xreal-console-tools.tar.gz" 2>/dev/null | head -1)
+if [ -n "$TOOLS" ]; then
+    rm -rf "$B/tools.new" && mkdir -p "$B/tools.new" &&
+        tar xzf "$TOOLS" -C "$B/tools.new" && [ -x "$B/tools.new/tools/bin/nano" ] &&
+        rm -rf "$B/tools" && mv "$B/tools.new/tools" "$B/tools" && rmdir "$B/tools.new" && {
+        mkdir -p /usrdata/bin
+        for t in nano mc mcedit mcview; do
+            printf '#!/bin/sh\nexport TERMINFO=%s/tools/share/terminfo\n[ -n "$TERM" ] && [ "$TERM" != dumb ] || export TERM=xterm-256color\nexec %s/tools/bin/%s "$@"\n' \
+                "$B" "$B" "$t" > "/usrdata/bin/$t" && chmod +x "/usrdata/bin/$t"
+        done
+        say "console tools installed (nano, mc, mcedit)"
+    } || { rm -rf "$B/tools.new"; say "console tools: unpack failed, skipped"; }
+fi
+
 if [ "$NO_PLAYER" = 1 ]; then
     if [ -d "$B/packages/player" ]; then
         rm -rf "$B/packages/player" && say "player removed"

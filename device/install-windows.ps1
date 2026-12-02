@@ -37,6 +37,7 @@ $AssetLauncher = "xreal_launcher"
 $AssetAudq = "audq"
 $AssetMouse = "xrealmouse"
 $AssetTimesync = "xreal_timesync"
+$AssetTools = "xreal-console-tools.tar.gz"
 $AssetPlayer = "xreal_miniplay"
 $Stage = "/tmp/xl-deploy"
 
@@ -165,6 +166,8 @@ try {
     }
     $Timesync = Join-Path $Tmp $AssetTimesync
     try { Grab $RepoLauncher $AssetTimesync $Timesync } catch { $Timesync = "" }
+    $Tools = Join-Path $Tmp $AssetTools
+    try { Grab $RepoLauncher $AssetTools $Tools } catch { $Tools = "" }
     if (-not $NoPlayer -and -not $Player) {
         $Player = Join-Path $Tmp $AssetPlayer
         try { Grab $RepoPlayer $AssetPlayer $Player } catch {
@@ -198,6 +201,9 @@ try {
     }
     if ($Timesync) {
         Copy-ToGlasses $Timesync "$Stage/xreal_timesync"   # install.sh picks it up next to itself
+    }
+    if ($Tools) {
+        Copy-ToGlasses $Tools "$Stage/$AssetTools"         # nano + mc, unpacked by install.sh
     }
     if ($NoPlayer) {
         $installArgs = "$installArgs --no-player"

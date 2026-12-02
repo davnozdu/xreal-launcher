@@ -327,6 +327,18 @@ int main(int argc, char **argv) {
             if (pos != last_pos) { last_pos = pos; progress_at = now; }
             else if (now - progress_at > STALL_US && now - cur.t0 > 3000000) {
                 say("audio_service stopped reading, new stream; pos", (long)pos, (long)cur.written);
+                /* Seen after a reboot: audio_service takes the first 8 KB of every new stream and
+                 * then reads nothing. New streams do not help, only restarting it does: after
+                 * three such streams in a row, ask audiod.sh for that and leave. */
+                static int dead_streams;
+                dead_streams = pos < 64 * 1024 ? dead_streams + 1 : 0;
+                if (dead_streams >= 3) {
+                    int sf = open("/tmp/xreal-audio-stuck", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                    if (sf >= 0) close(sf);
+                    say("audio_service is stuck, asking for its restart", dead_streams, 0);
+                    unlink(cur.path);
+                    return 3;
+                }
                 close(cur.fd);
                 unlink(cur.path);
                 cur.active = 0;

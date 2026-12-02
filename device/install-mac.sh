@@ -23,6 +23,7 @@ ASSET_LAUNCHER=xreal_launcher
 ASSET_AUDQ=audq
 ASSET_MOUSE=xrealmouse
 ASSET_TIMESYNC=xreal_timesync
+ASSET_TOOLS=xreal-console-tools.tar.gz
 ASSET_VBTOOL=vbtool
 ASSET_PLAYER=xreal_miniplay
 
@@ -162,6 +163,8 @@ if [ -z "$MOUSE" ]; then
 fi
 TIMESYNC=$TMP/$ASSET_TIMESYNC
 ( grab "$REPO_LAUNCHER" "$ASSET_TIMESYNC" "$TIMESYNC" ) || TIMESYNC=""
+TOOLS=$TMP/$ASSET_TOOLS
+( grab "$REPO_LAUNCHER" "$ASSET_TOOLS" "$TOOLS" ) || TOOLS=""
 if [ "$NO_PLAYER" = 0 ] && [ -z "$PLAYER" ]; then
     PLAYER=$TMP/$ASSET_PLAYER
     # the player repo is private: without gh/token this 404s, and that must not
@@ -208,6 +211,9 @@ if [ -n "$MOUSE" ]; then
 fi
 if [ -n "$TIMESYNC" ]; then
     copy "$TIMESYNC" "$STAGE/xreal_timesync"   # install.sh picks it up next to itself
+fi
+if [ -n "$TOOLS" ]; then
+    copy "$TOOLS" "$STAGE/$ASSET_TOOLS"         # nano + mc, unpacked by install.sh
 fi
 if [ "$NO_PLAYER" = 1 ]; then
     ARGS="$ARGS --no-player"

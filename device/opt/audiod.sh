@@ -80,6 +80,15 @@ while [ ! -e "$B/audiod.off" ]; do
         [ -n "$lastpid" ] && kill $(pidof xreal_audiod) 2>/dev/null
         lastpid=$pid
         xrun=0
+    elif [ -e /tmp/xreal-audio-stuck ]; then
+        # xreal_audiod saw audio_service stop reading every new stream: only a restart helps
+        rm -f /tmp/xreal-audio-stuck
+        log "audio_service не читает поток — перезапускаю"
+        kill $(pidof xreal_audiod) 2>/dev/null
+        restart_service
+        amp_on
+        lastpid=$(pidof audio_service 2>/dev/null)
+        xrun=0
     elif [ "$st" = "XRUN" ]; then
         xrun=$((xrun + 1))
         if [ "$xrun" -ge 2 ]; then
