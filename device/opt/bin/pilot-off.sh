@@ -14,6 +14,14 @@
 # The file keeps its old name because the launcher binary calls this path.
 MARK=/tmp/pilot-off
 [ -e "$MARK" ] && exit 0
+# With a DP picture coming in (a laptop on the cable) media_service uses pool 6: released,
+# it spins on the freed blocks (115% CPU) and floods the kernel log ("VB_USERSUB_PA:
+# phy_addr out of range", klogd + syslogd another ~110%). Keep it then.
+fps=$(cat /sys/devices/platform/soc/a0a0000.dp/dprx_video_attrs/fps 2>/dev/null)
+if [ "${fps:-0}" -gt 0 ] 2>/dev/null; then
+    echo "pilot-off: DP input active ($fps fps), pool 6 kept"
+    exit 0
+fi
 touch "$MARK"
 LD_LIBRARY_PATH=/lib:/usr/lib:/usrdata/pilot/bin /usrdata/opt/bin/vbtool down 6
 grep remain /proc/media-mem 2>/dev/null | sed 's/^ */pilot-off: MMZ /'
