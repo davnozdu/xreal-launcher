@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent
 STUBS = [
     ('libc.so.6', 'GLIBC_2.17', [
         '__libc_start_main', 'printf', 'puts', 'fflush', 'stdout', 'fopen', 'fclose', 'fgets',
-        'snprintf', 'vsnprintf', 'strtol', 'strcmp', 'strncmp', 'strchr', 'strtok_r', 'strlen',
+        'snprintf', 'vsnprintf', 'strtol', 'strcmp', 'strncmp', 'strchr', 'strrchr', 'strtok_r', 'strlen',
         'memcpy', 'memset', 'malloc', 'calloc', 'realloc', 'free', 'setenv',
         'open', 'read', 'write', 'close', 'fcntl', 'ioctl', 'mkdir', 'unlink', 'pipe', 'dup2', 'access',
         'fork', 'execv', 'execl', 'waitpid', 'kill', 'poll', 'usleep', 'sync', 'pipe2', 'setpgid',
@@ -52,7 +52,7 @@ __attribute__((naked)) void _start(void) {
 }
 """
 
-SOURCES = ['main.c', 'osd.c', 'keys.c', 'menu.c', 'stream.c', 'portal.c', 'keyboard.c']
+SOURCES = ['main.c', 'osd.c', 'keys.c', 'menu.c', 'stream.c', 'portal.c', 'keyboard.c', 'hw.c']
 MOUSE_SOURCES = ['xrealmouse.c']
 VBTOOL_SOURCES = ['vbtool.c']
 AUDIOD_SOURCES = ['audio/xreal_audiod.c']

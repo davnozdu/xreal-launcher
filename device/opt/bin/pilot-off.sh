@@ -1,22 +1,18 @@
 #!/bin/sh
-# pilot-off.sh - free MMZ for a 1080p phone stream (MMZ ~40 MB free -> ~65 MB, room for
-# the decoder and the player's own display pool; the DP-input pool 4 must not be lent).
-# The launcher runs it in the player's child before the decoder starts.
-#
-# Pilot is KEPT running. Unloading it was tried and dropped: the launcher stopped
-# answering the phone for >6 s (the phone gave up on the first attempt), the
-# glasses hung, and the lenses were no longer darkened. Only VB pool 6 is released:
-# pool 2 (DP input frames) makes media_service spin on the freed blocks (~24% CPU)
-# and the small 4 KB pools carry the audio. Measured with pool 6 + borrowed
-# display buffers: 1080p in hardware, 0 dropped, no extra CPU load.
-#
-# The normal DP picture comes back after a reboot: 6 clicks on the temple button.
-# The file keeps its old name because the launcher binary calls this path.
+# pilot-off.sh - completely unload Pilot via runit and free VB pool 6 for a 1080p stream.
+# Runs in the player child before the decoder starts (so it never blocks the launcher).
+# Unloading Pilot frees ~60 MB Linux RAM, releases /dev/icm45600_* (live IMU without EBUSY),
+# and stops Pilot from competing for /dev/ec and /dev/input/event0.
+SV_CTL=/etc/services/pilot/supervise/control
+if [ -p "$SV_CTL" ] && pidof pilot >/dev/null 2>&1; then
+    printf 'dk' > "$SV_CTL" 2>/dev/null || true
+    echo "pilot-off: unloaded Pilot via runit"
+fi
+
 MARK=/tmp/pilot-off
 [ -e "$MARK" ] && exit 0
 # With a DP picture coming in (a laptop on the cable) media_service uses pool 6: released,
-# it spins on the freed blocks (115% CPU) and floods the kernel log ("VB_USERSUB_PA:
-# phy_addr out of range", klogd + syslogd another ~110%). Keep it then.
+# it spins on the freed blocks (115% CPU) and floods the kernel log. Keep it then.
 fps=$(cat /sys/devices/platform/soc/a0a0000.dp/dprx_video_attrs/fps 2>/dev/null)
 if [ "${fps:-0}" -gt 0 ] 2>/dev/null; then
     echo "pilot-off: DP input active ($fps fps), pool 6 kept"

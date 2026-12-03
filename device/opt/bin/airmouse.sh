@@ -19,12 +19,8 @@ if running; then
 fi
 
 [ -x "$B/bin/xrealmouse" ] || { echo "AirMouse: нет $B/bin/xrealmouse"; exit 1; }
-# USB HID хоста держит Pilot: он должен работать. /tmp/pilot-off значит только, что
-# освобождён видеопул (pilot-off.sh), сам Pilot при этом жив — это не помеха.
-if ! pidof pilot >/dev/null 2>&1; then
-    echo "AirMouse: Pilot не запущен — перезагрузи очки (6 кликов)"
-    exit 1
-fi
+# USB HID (/dev/hidg1) обслуживается hid_report_service, а libimu.so без Pilot сам
+# читает /dev/icm45600_* — поэтому AirMouse работает и с Pilot, и без него.
 
 # Меню лаунчера держит event0 эксклюзивно — тогда режим не включаем,
 # иначе оба процесса застревают и кнопки пропадают у Pilot.

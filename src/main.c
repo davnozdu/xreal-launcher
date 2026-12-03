@@ -36,6 +36,7 @@
 #include "keyboard.h"
 #include "portal.h"
 #include "stream.h"
+#include "hw.h"
 
 #define CONF_PATH "/usrdata/xreal_launcher.conf"
 #define MENU_LIST "/usrdata/opt/var/menu.list"
@@ -68,7 +69,10 @@ static struct config g_cfg = {
 
 static volatile sig_atomic_t g_stop = 0;
 static int64_t g_next_kb_check = 0;
-static pid_t g_pilot_pid = -1;
+static int g_pilot_unloaded = 0;
+
+#define PILOT_SV_CTL "/etc/services/pilot/supervise/control"
+#define PILOT_OFF_MARK "/tmp/pilot-off"
 
 static int64_t now_ms(void) {
     struct timespec ts;
@@ -109,38 +113,77 @@ static pid_t find_pilot(void) {
     while ((de = readdir(dir)) != NULL) {
         if (de->d_name[0] < '1' || de->d_name[0] > '9') continue;
         char path[64];
-        snprintf(path, sizeof(path), "/proc/%.20s/comm", de->d_name);
+        snprintf(path, sizeof(path), "/proc/%.20s/stat", de->d_name);
         int fd = open(path, O_RDONLY);
         if (fd < 0) continue;
-        char comm[32];
-        ssize_t n = read(fd, comm, sizeof(comm) - 1);
+        char buf[128];
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
         close(fd);
         if (n <= 0) continue;
-        comm[n] = '\0';
-        if (!strcmp(comm, "pilot\n") || !strcmp(comm, "pilot")) {
-            found = (pid_t)strtol(de->d_name, NULL, 10);
-            break;
+        buf[n] = '\0';
+        char *lp = strchr(buf, '(');
+        char *rp = strrchr(buf, ')');
+        if (!lp || !rp || rp <= lp) continue;
+        if ((size_t)(rp - lp - 1) == 5 && !strncmp(lp + 1, "pilot", 5)) {
+            char state = (rp[1] == ' ') ? rp[2] : '\0';
+            if (state != 'Z' && state != 'X') {
+                found = (pid_t)strtol(de->d_name, NULL, 10);
+                break;
+            }
         }
     }
     closedir(dir);
     return found;
 }
 
+static int pilot_sv_send(const char *cmd) {
+    int fd = open(PILOT_SV_CTL, O_WRONLY | O_NONBLOCK);
+    if (fd < 0) return -1;
+    ssize_t n = write(fd, cmd, strlen(cmd));
+    close(fd);
+    return n == (ssize_t)strlen(cmd) ? 0 : -1;
+}
+
 static void resume_pilot(void) {
-    if (g_pilot_pid > 0) {
-        kill(g_pilot_pid, SIGCONT);
-        log_msg("resumed pilot %d", (int)g_pilot_pid);
-        g_pilot_pid = -1;
+    if (!g_pilot_unloaded) return;
+    g_pilot_unloaded = 0;
+    if (access(PILOT_OFF_MARK, F_OK) == 0) {
+        log_msg("pilot reload skipped (%s present)", PILOT_OFF_MARK);
+        return;
+    }
+    if (pilot_sv_send("o") == 0) {
+        log_msg("reloaded pilot (sv once)");
+    } else {
+        log_msg("failed to reload pilot via %s", PILOT_SV_CTL);
     }
 }
 
 static void pause_pilot(void) {
     if (!g_cfg.pause_pilot) return;
     pid_t pid = find_pilot();
-    if (pid > 0 && kill(pid, SIGSTOP) == 0) {
-        g_pilot_pid = pid;
-        log_msg("paused pilot %d", (int)pid);
+    if (pid <= 0) return;
+    int64_t t0 = now_ms();
+    /* Clean runit unload: want down + SIGTERM, then SIGKILL after 800 ms if still alive. */
+    if (pilot_sv_send("d") == 0) {
+        for (int i = 0; i < 16; i++) {
+            usleep(50000);
+            if (find_pilot() <= 0) break;
+        }
+        if (find_pilot() > 0) {
+            pilot_sv_send("dk");
+            for (int i = 0; i < 20; i++) {
+                usleep(50000);
+                if (find_pilot() <= 0) break;
+            }
+        }
+    } else {
+        kill(pid, SIGTERM);
+        usleep(300000);
+        if (find_pilot() > 0) kill(pid, SIGKILL);
     }
+    g_pilot_unloaded = 1;
+    log_msg("unloaded pilot (was pid %d, took %lld ms)", (int)pid, (long long)(now_ms() - t0));
+    hw_apply_active();
 }
 
 static void load_config(void) {
@@ -498,6 +541,7 @@ static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, 
         struct pollfd p = {.fd = kfd, .events = POLLIN};
         int ready = poll(&p, 1, 60);
         int64_t now = now_ms();
+        hw_proximity_tick(now, g_pilot_unloaded);
 
         if (ready > 0) {
             struct input_event ev;
@@ -601,6 +645,10 @@ static void open_menu(int kfd, struct app_entry *apps, int *selected) {
                     keys_ungrab(kfd);
                     osd_close(&display);
                     if (picked) run_portal_action(action);
+                } else if (!strcmp(chosen.exec, "@settings")) {
+                    settings_screen(&display, kfd, g_cfg.menu_key);
+                    keys_ungrab(kfd);
+                    osd_close(&display);
                 } else {
                     status_screen(&display, kfd);
                     keys_ungrab(kfd);
@@ -866,6 +914,7 @@ int main(int argc, char **argv) {
         int down = keys_is_down(fd, g_cfg.gesture_key);
         int64_t now = now_ms();
         stream_tick(&stream, now);
+        if (!stream.player) hw_proximity_tick(now, g_pilot_unloaded);
 
         if (down == 1 && !was_down) {
             was_down = 1;
@@ -912,5 +961,5 @@ int main(int argc, char **argv) {
     stream_close(&stream);
     resume_pilot();
     close(fd);
-    return 0;
+    _exit(0);
 }

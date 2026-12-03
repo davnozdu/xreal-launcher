@@ -37,6 +37,7 @@ int osd_open(struct osd *d, int rgb565) {
     }
 
     int (*init)(void) = dlsym(lib, "AR_MPI_SYS_Init");
+    int (*set_screen)(int) = dlsym(lib, "NRDisplaySetScreenEnableBsp");
     int (*create_pool)(struct display_pool_config *) = dlsym(lib, "AR_MPI_VB_CreatePool");
     int (*allocate)(struct display_frame *) = dlsym(lib, "get_osd_vb_frame");
     int (*enable)(int, int, int, int, int, int) = dlsym(lib, "enable_osd_vo_layer");
@@ -56,6 +57,8 @@ int osd_open(struct osd *d, int rgb565) {
         puts("osd: display API unavailable");
         return -1;
     }
+    /* Ensure Sony Micro-OLED panels stay powered on when Pilot has been unloaded. */
+    if (set_screen) (void)set_screen(1);
 
     int can_vo_scale = (set_layer_attr && set_layer_pos && enable_layer && set_chn_attr && enable_chn);
     d->width = OSD_WIDTH;
