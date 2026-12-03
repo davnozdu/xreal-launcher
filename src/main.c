@@ -63,7 +63,7 @@ struct config {
 
 static struct config g_cfg = {
     .clicks_menu = 4, .clicks_reboot = 6, .clicks_airmouse = 5, .settle_ms = 900,
-    .pause_pilot = 1, .auto_unload_no_dp = 1, .rgb565 = 1, .window_percent = 50,
+    .pause_pilot = 1, .auto_unload_no_dp = 0, .rgb565 = 1, .window_percent = 50,
     .gesture_key = 373,   /* center button opens the menu */
     .menu_key = 431,      /* inside the menu: 1 tap = OK, 2 taps = close */
 };
