@@ -54,6 +54,7 @@ struct config {
     int clicks_airmouse;
     int settle_ms;
     int pause_pilot;
+    int auto_unload_no_dp;
     int rgb565;
     int window_percent;
     int gesture_key;
@@ -62,7 +63,7 @@ struct config {
 
 static struct config g_cfg = {
     .clicks_menu = 4, .clicks_reboot = 6, .clicks_airmouse = 5, .settle_ms = 900,
-    .pause_pilot = 1, .rgb565 = 1, .window_percent = 50,
+    .pause_pilot = 1, .auto_unload_no_dp = 1, .rgb565 = 1, .window_percent = 50,
     .gesture_key = 373,   /* center button opens the menu */
     .menu_key = 431,      /* inside the menu: 1 tap = OK, 2 taps = close */
 };
@@ -70,9 +71,11 @@ static struct config g_cfg = {
 static volatile sig_atomic_t g_stop = 0;
 static int64_t g_next_kb_check = 0;
 static int g_pilot_unloaded = 0;
+static int g_no_dp_mode = 0;
 
 #define PILOT_SV_CTL "/etc/services/pilot/supervise/control"
 #define PILOT_OFF_MARK "/tmp/pilot-off"
+#define DP_FPS_PATH "/sys/devices/platform/soc/a0a0000.dp/dprx_video_attrs/fps"
 
 static int64_t now_ms(void) {
     struct timespec ts;
@@ -144,8 +147,21 @@ static int pilot_sv_send(const char *cmd) {
     return n == (ssize_t)strlen(cmd) ? 0 : -1;
 }
 
+static int dp_fps_active(void) {
+    int fd = open(DP_FPS_PATH, O_RDONLY);
+    if (fd < 0) return 0;
+    char buf[16] = {0};
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    return (n > 0 && strtol(buf, NULL, 10) > 0) ? 1 : 0;
+}
+
 static void resume_pilot(void) {
     if (!g_pilot_unloaded) return;
+    if (g_no_dp_mode) {
+        log_msg("pilot reload skipped (no-DP host mode)");
+        return;
+    }
     g_pilot_unloaded = 0;
     if (access(PILOT_OFF_MARK, F_OK) == 0) {
         log_msg("pilot reload skipped (%s present)", PILOT_OFF_MARK);
@@ -202,6 +218,7 @@ static void load_config(void) {
         else if ((!strcmp(line, "settle_ms") || !strcmp(line, "tap_gap_ms") || !strcmp(line, "tap_window_ms")) && value >= 300)
             g_cfg.settle_ms = value;
         else if (!strcmp(line, "pause_pilot")) g_cfg.pause_pilot = value ? 1 : 0;
+        else if (!strcmp(line, "auto_unload_no_dp")) g_cfg.auto_unload_no_dp = value ? 1 : 0;
         else if (!strcmp(line, "rgb565")) g_cfg.rgb565 = value ? 1 : 0;
         else if (!strcmp(line, "window_percent") && value >= 30 && value <= 100) g_cfg.window_percent = value;
         else if (!strcmp(line, "gesture_key") && value > 0) g_cfg.gesture_key = value;
@@ -907,12 +924,21 @@ int main(int argc, char **argv) {
     };
     int64_t first_tap = 0;
     int64_t last_tap = 0;
+    int64_t no_dp_check_at = g_cfg.auto_unload_no_dp ? now_ms() + 6000 : 0;
 
-    log_msg("started (menu=%d clicks, reboot=%d clicks, airmouse=%d clicks, gesture key=%d, menu key=%d, settle=%d ms)",
-            g_cfg.clicks_menu, g_cfg.clicks_reboot, g_cfg.clicks_airmouse, g_cfg.gesture_key, g_cfg.menu_key, g_cfg.settle_ms);
+    log_msg("started (menu=%d clicks, reboot=%d clicks, airmouse=%d clicks, gesture key=%d, menu key=%d, settle=%d ms, auto_unload_no_dp=%d)",
+            g_cfg.clicks_menu, g_cfg.clicks_reboot, g_cfg.clicks_airmouse, g_cfg.gesture_key, g_cfg.menu_key, g_cfg.settle_ms, g_cfg.auto_unload_no_dp);
     while (!g_stop) {
         int down = keys_is_down(fd, g_cfg.gesture_key);
         int64_t now = now_ms();
+        if (no_dp_check_at && now >= no_dp_check_at) {
+            no_dp_check_at = 0;
+            if (!dp_fps_active() && find_pilot() > 0) {
+                log_msg("no DP signal after boot -> auto-unloading pilot (prevents 20s DP/USB reset loop)");
+                g_no_dp_mode = 1;
+                pause_pilot();
+            }
+        }
         stream_tick(&stream, now);
         if (!stream.player) hw_proximity_tick(now, g_pilot_unloaded);
 
