@@ -990,7 +990,9 @@ int main(int argc, char **argv) {
             if (find_pilot() > 0) {
                 log_msg("auto menu: pilot up, opening (try %d)", auto_menu_tries + 1);
                 if (open_menu(fd, apps, &selected) == 0) {
-                    auto_menu_at = 0;
+                    /* Locked mode: the menu is what keeps the panel alive, so a
+                     * return means something closed it under us - bring it back. */
+                    auto_menu_at = g_menu_lock ? now + 1000 : 0;
                 } else if (++auto_menu_tries >= 10) {
                     auto_menu_at = 0;
                     log_msg("auto menu: giving up after %d tries", auto_menu_tries);
