@@ -64,7 +64,7 @@ struct config {
 };
 
 static struct config g_cfg = {
-    .clicks_menu = 4, .clicks_reboot = 6, .clicks_airmouse = 5, .settle_ms = 900,
+    .clicks_menu = 4, .clicks_airmouse = 5, .settle_ms = 900,
     .pause_pilot = 1, .auto_unload_no_dp = 0, .rgb565 = 1, .window_percent = 50,
     .gesture_key = 373,   /* center button opens the menu */
     .menu_key = 431,      /* inside the menu: 1 tap = OK, 2 taps = close */
@@ -602,6 +602,11 @@ static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, 
         }
 
         now = now_ms();
+        /* Holding ALT for 6 s reboots, same as outside the menu. */
+        if (alt_down_at && now - alt_down_at >= 6000) {
+            log_msg("menu: ALT held %lld ms -> reboot", (long long)(now - alt_down_at));
+            reboot_now();
+        }
         if (alt_taps > 0 && now >= alt_deadline) {
             int taps = alt_taps;
             alt_taps = 0;
@@ -613,11 +618,7 @@ static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, 
             } else if (g_menu_lock) {
                 /* pilot_autostart=0: the menu is the only thing holding the
                  * display up, so there is nothing to go back to. Double tap is
-                 * ignored; a long series still reboots the glasses. */
-                if (taps >= g_cfg.clicks_reboot) {
-                    log_msg("menu locked: reboot by %d taps", taps);
-                    reboot_now();
-                }
+                 * ignored; a 6 s hold on ALT still reboots the glasses. */
                 log_msg("menu locked: %d taps ignored, staying", taps);
             } else {
                 return MENU_CLOSED;   /* double click = exit */
@@ -951,12 +952,13 @@ int main(int argc, char **argv) {
     };
     int64_t first_tap = 0;
     int64_t last_tap = 0;
+    int64_t alt_held_at = 0;   /* X or ALT pressed and not released: 6 s = reboot */
     int64_t no_dp_check_at = g_cfg.auto_unload_no_dp ? now_ms() + 6000 : 0;
     int auto_menu_tries = 0;
     int64_t auto_menu_at = g_cfg.pilot_autostart ? 0 : now_ms() + 2000;
 
-    log_msg("started (menu=%d clicks, reboot=%d clicks, airmouse=%d clicks, gesture key=%d, menu key=%d, settle=%d ms, auto_unload_no_dp=%d, pilot_autostart=%d)",
-            g_cfg.clicks_menu, g_cfg.clicks_reboot, g_cfg.clicks_airmouse, g_cfg.gesture_key, g_cfg.menu_key, g_cfg.settle_ms, g_cfg.auto_unload_no_dp, g_cfg.pilot_autostart);
+    log_msg("started (menu=%d clicks, reboot=hold 6s, airmouse=%d clicks, gesture key=%d, menu key=%d, settle=%d ms, auto_unload_no_dp=%d, pilot_autostart=%d)",
+            g_cfg.clicks_menu, g_cfg.clicks_airmouse, g_cfg.gesture_key, g_cfg.menu_key, g_cfg.settle_ms, g_cfg.auto_unload_no_dp, g_cfg.pilot_autostart);
     while (!g_stop) {
         int down = keys_is_down(fd, g_cfg.gesture_key);
         int64_t now = now_ms();
@@ -992,6 +994,19 @@ int main(int argc, char **argv) {
                 auto_menu_at = now + 500;
             }
         }
+        /* Holding either temple button for 6 s reboots. The old 6-click series is
+         * gone: repeated taps kept re-running the same menu item. */
+        int alt_down = keys_is_down(fd, KEY_CODE_ALT);
+        int x_down = keys_is_down(fd, KEY_CODE_MODE);
+        if (alt_down == 1 || x_down == 1) {
+            if (alt_held_at == 0) alt_held_at = now;
+            else if (now - alt_held_at >= 6000) {
+                log_msg("button held %lld ms -> reboot", (long long)(now - alt_held_at));
+                reboot_now();
+            }
+        } else if (alt_down == 0 && x_down == 0) {
+            alt_held_at = 0;
+        }
         stream_tick(&stream, now);
         if (!stream.player) hw_proximity_tick(now, g_pilot_unloaded);
 
@@ -1018,8 +1033,6 @@ int main(int argc, char **argv) {
                 /* The player owns the temple keys while it streams (clicks, AirMouse, menu):
                  * a burst of presses there must not reboot the glasses or start AirMouse. */
                 log_msg("series of %d ignored: stream player running", series);
-            } else if (series >= g_cfg.clicks_reboot) {
-                reboot_now();
             } else if (series == g_cfg.clicks_menu && !stream.player) {
                 open_menu(fd, apps, &selected);
             } else if (series == g_cfg.clicks_airmouse) {
