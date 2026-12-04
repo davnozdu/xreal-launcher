@@ -676,7 +676,7 @@ static void open_menu(int kfd, struct app_entry *apps, int *selected) {
                      * погасить всё при закрытии страницы */
                     run_capture(FILES_SCRIPT, "--start", buf, sizeof(buf));
                     log_msg("files: start -> %s", buf[0] ? buf : "no answer");
-                    page_screen(&display, kfd, FILES_SCRIPT, "FILES");
+                    page_screen(&display, kfd, FILES_SCRIPT, "WEB SERVER");
                     run_capture(FILES_SCRIPT, "--stop", buf, sizeof(buf));
                     log_msg("files: stop -> %s", buf[0] ? buf : "no answer");
                     keys_ungrab(kfd);
@@ -836,7 +836,7 @@ static int snapshot(const char *what, const char *path) {
         draw_keyboard_preview(&fake, "SEARCH", text);
         log_msg("snapshot keyboard");
     } else if (!strcmp(what, "files")) {
-        draw_status(&fake, "FILES",
+        draw_status(&fake, "WEB SERVER",
                     "PORTAL  http://169.254.1.1:8080\nFILES   /media_data  2143 MB free\nSHELL   telnet 169.254.1.1 2223",
                     "ALT = check    2xALT = close");
         log_msg("snapshot files");
