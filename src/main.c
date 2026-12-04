@@ -937,14 +937,11 @@ void launcher_reboot(void) { reboot_now(); }
 static void reboot_now(void) {
     log_msg("reboot requested");
     sync();
-    /* busybox init on this ROM restarts on SIGTERM - that is the path that rebooted
-     * the glasses on the device. `busybox reboot` alone did not get the kernel to
-     * reset, and `-f` makes the applet exit on the bad flag, leaving the unit with
-     * services stopped and a dead USB link. */
+    /* The only thing that reboots this ROM. `busybox reboot` (with or without -f)
+     * and /sbin/reboot leave the glasses with services stopped and no reset, so
+     * they are not attempted any more - they only waste the one chance we get. */
     kill(1, SIGTERM);
-    for (int i = 0; i < 40; i++) usleep(50000);   /* up to 2 s for init to act */
-    execl("/bin/busybox", "busybox", "reboot", (char *)NULL);
-    execl("/sbin/reboot", "reboot", (char *)NULL);
+    for (int i = 0; i < 60; i++) usleep(50000);   /* keep the process alive while init goes down */
     _exit(0);
 }
 
