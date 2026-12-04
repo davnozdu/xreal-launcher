@@ -937,19 +937,12 @@ void launcher_reboot(void) { reboot_now(); }
 static void reboot_now(void) {
     log_msg("reboot requested");
     sync();
-    /* `busybox reboot` without -f politely SIGTERMs init and, on this ROM, stops
-     * right there: services go down, the kernel never resets, the USB link dies.
-     * -f goes straight to reboot(2). sysrq is not even compiled into this kernel,
-     * so the fallback is the hardware watchdog: take it over and stop feeding it. */
-    execl("/bin/busybox", "busybox", "reboot", "-f", (char *)NULL);
-    execl("/sbin/reboot", "reboot", "-f", (char *)NULL);
-    int wd = open("/dev/watchdog", O_WRONLY);
-    if (wd >= 0) {
-        if (write(wd, "1", 1) < 0) { /* best effort */ }
-        log_msg("reboot: holding the watchdog, waiting for the SoC to reset");
-        for (;;) usleep(500000);   /* fd stays open: the SoC resets when it stops ticking */
-    }
-    /* Last resort: init restarts on SIGTERM. */
+    /* This exact sequence is the one that reboots reliably on this ROM (it is what
+     * the old 6-click path used). Do not add -f: busybox rejects the flag, exits,
+     * and the glasses are left with services stopped and no reset. sysrq is not
+     * compiled into the kernel either, so there is nothing to fall back to. */
+    execl("/bin/busybox", "busybox", "reboot", (char *)NULL);
+    execl("/sbin/reboot", "reboot", (char *)NULL);
     kill(1, SIGTERM);
     _exit(0);
 }
