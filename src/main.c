@@ -937,11 +937,18 @@ void launcher_reboot(void) { reboot_now(); }
 static void reboot_now(void) {
     log_msg("reboot requested");
     sync();
-    /* The only thing that reboots this ROM. `busybox reboot` (with or without -f)
-     * and /sbin/reboot leave the glasses with services stopped and no reset, so
-     * they are not attempted any more - they only waste the one chance we get. */
-    kill(1, SIGTERM);
-    for (int i = 0; i < 60; i++) usleep(50000);   /* keep the process alive while init goes down */
+    /* SIGTERM to init is the only thing that reboots this ROM, but sending it from
+     * inside the process that holds the OSD layer and event0 makes init's shutdown
+     * hang. So: fork a detached child that waits a second and signals init, then
+     * exit right away to hand the display and the buttons back. */
+    pid_t pid = fork();
+    if (pid == 0) {
+        setsid();
+        for (int fd = 3; fd < 64; fd++) close(fd);   /* drop the inherited grab and layers */
+        usleep(1000000);
+        kill(1, SIGTERM);
+        _exit(0);
+    }
     _exit(0);
 }
 
