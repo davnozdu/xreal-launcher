@@ -41,9 +41,9 @@
 #define CONF_PATH "/usrdata/xreal_launcher.conf"
 #define MENU_LIST "/usrdata/opt/var/menu.list"
 #define KB_REQ "/usrdata/opt/var/kb.req"
-#define MENU_MARK "/usrdata/opt/var/menu.open"
+#define MENU_MARK "/tmp/menu.open"
 #define SCAN_SCRIPT "/usrdata/opt/lib/scan_apps.sh"
-#define LOG_PATH "/usrdata/opt/var/log/launcher.log"
+#define LOG_PATH "/tmp/launcher.log"  /* RAM only: /tmp is tmpfs, the eMMC stays idle */
 #define PLAYER_BIN "/usrdata/opt/packages/player/xreal_miniplay"
 #define PLAYER_ENV "LD_LIBRARY_PATH=/lib:/usr/lib:/usrdata/pilot/bin"
 #define BROWSER_SCRIPT "/usrdata/opt/bin/portal-browser.sh"

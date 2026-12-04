@@ -26,13 +26,13 @@ fi
 
 # Меню лаунчера держит event0 эксклюзивно — тогда режим не включаем,
 # иначе оба процесса застревают и кнопки пропадают у Pilot.
-if [ -f "$B/var/menu.open" ]; then
-    lpid=$(cat "$B/var/menu.open" 2>/dev/null)
+if [ -f /tmp/menu.open ]; then
+    lpid=$(cat /tmp/menu.open 2>/dev/null)
     if [ -n "$lpid" ] && kill -0 "$lpid" 2>/dev/null; then
         echo "AirMouse: открыто меню лаунчера — закрой его и повтори"
         exit 1
     fi
-    rm -f "$B/var/menu.open"
+    rm -f /tmp/menu.open
 fi
 
 # Гироскоп и магнитометр включаем только на время режима: их 400-800 Гц прерывания

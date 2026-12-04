@@ -40,6 +40,7 @@
     opt/net-event.sh                    хук mdev: реакция на втыкание кабеля
     opt/lib/scan_apps.sh                сборка menu.list / menu.json
     opt/init.d/S45-net                  сервис: держит сеть в актуальном состоянии
+    opt/init.d/S46-timesync             сервис: синхронизирует часы при появлении сети
     opt/init.d/S50-launcher             сервис: сам лаунчер
     opt/packages/netstatus/app.conf     пункт меню "Network status" (exec=@net, рисует лаунчер)
     etc/xreal_launcher.conf             конфиг лаунчера (ставится только если его нет)
@@ -53,11 +54,12 @@
     /usrdata/opt/net-event.sh
     /usrdata/opt/lib/scan_apps.sh
     /usrdata/opt/init.d/S45-net
+    /usrdata/opt/init.d/S46-timesync
     /usrdata/opt/init.d/S50-launcher
     /usrdata/opt/packages/netstatus/app.conf
     /usrdata/opt/var/menu.list          список приложений
     /usrdata/opt/var/log/net.log        сеть: лизы, маршрут, проверки
-    /usrdata/opt/var/log/launcher.log   лаунчер: старт, жесты, запуск приложений
+    /tmp/launcher.log                    лаунчер: старт, жесты, запуск приложений (tmpfs, RAM)
     /usrdata/xreal_launcher.conf        настройки лаунчера
     /etc/mdev.conf                      правило usb[01] -> net-event.sh
 
