@@ -943,7 +943,7 @@ static void reboot_now(void) {
      * exit right away to hand the display and the buttons back. */
     pid_t pid = fork();
     if (pid == 0) {
-        setsid();
+        setpgid(0, 0);
         for (int fd = 3; fd < 64; fd++) close(fd);   /* drop the inherited grab and layers */
         usleep(1000000);
         kill(1, SIGTERM);
