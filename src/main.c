@@ -936,12 +936,21 @@ void launcher_reboot(void);
 void launcher_reboot(void) { reboot_now(); }
 
 static void reboot_now(void) {
-    /* Exactly the telnet line that does work: sync, SIGTERM to init. The process
-     * stays alive afterwards - exiting here tore the OSD and the grabbed buttons
-     * out from under init in the middle of its shutdown. */
-    log_msg("reboot requested (direct SIGTERM to init)");
+    /* Two stages, in order of politeness:
+     *  1. SIGTERM to init - the line that reboots the glasses from a shell.
+     *  2. If init does not take it within 3 s, cut the leash on the SoC watchdog:
+     *     ar_wdt_service feeds it every second, so stopping the service makes the
+     *     chip reset us on its own. That path does not involve init at all. */
+    log_msg("reboot requested: init SIGTERM, then the hardware watchdog");
     sync();
     kill(1, SIGTERM);
+    for (int i = 0; i < 60; i++) usleep(50000);
+    execl("/bin/sh", "sh", "-c",
+          "echo d > /etc/services/ar_wdt_service/supervise/control 2>/dev/null; "
+          "echo k > /etc/services/ar_wdt_service/supervise/control 2>/dev/null; "
+          "pkill -9 -f ar_wdt_service 2>/dev/null; "
+          "echo heartbeat > /dev/watchdog 2>/dev/null; "
+          "sleep 30", (char *)NULL);
     for (;;) usleep(500000);
 }
 
