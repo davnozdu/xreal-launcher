@@ -60,6 +60,7 @@ struct config {
     int window_percent;
     int gesture_key;
     int menu_key;
+    int pilot_autostart;
 };
 
 static struct config g_cfg = {
@@ -67,6 +68,8 @@ static struct config g_cfg = {
     .pause_pilot = 1, .auto_unload_no_dp = 0, .rgb565 = 1, .window_percent = 50,
     .gesture_key = 373,   /* center button opens the menu */
     .menu_key = 431,      /* inside the menu: 1 tap = OK, 2 taps = close */
+    .pilot_autostart = 0, /* 1 = boot straight into the menu (Pilot is released as
+                           * soon as the display pipeline answers, see main loop) */
 };
 
 static volatile sig_atomic_t g_stop = 0;
@@ -224,6 +227,7 @@ static void load_config(void) {
         else if (!strcmp(line, "window_percent") && value >= 30 && value <= 100) g_cfg.window_percent = value;
         else if (!strcmp(line, "gesture_key") && value > 0) g_cfg.gesture_key = value;
         else if (!strcmp(line, "menu_key") && value > 0) g_cfg.menu_key = value;
+        else if (!strcmp(line, "pilot_autostart")) g_cfg.pilot_autostart = value ? 1 : 0;
     }
     fclose(f);
 }
@@ -616,7 +620,7 @@ static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, 
     return MENU_CLOSED;
 }
 
-static void open_menu(int kfd, struct app_entry *apps, int *selected) {
+static int open_menu(int kfd, struct app_entry *apps, int *selected) {
     struct osd display;
     run_scan();
     int count = menu_load(MENU_LIST, apps, MENU_MAX_APPS);
@@ -627,14 +631,14 @@ static void open_menu(int kfd, struct app_entry *apps, int *selected) {
      * owns the OSD layers, and opening them would disturb its picture */
     if (keys_grab(kfd) != 0) {
         log_msg("menu: event0 busy (airmouse or a player running?), menu not opened");
-        return;
+        return -1;
     }
     pause_pilot();
     if (osd_open(&display, g_cfg.rgb565) != 0) {
         log_msg("menu: osd open failed");
         keys_ungrab(kfd);
         resume_pilot();
-        return;
+        return -1;
     }
     int mark = open(MENU_MARK, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (mark >= 0) {
@@ -719,6 +723,7 @@ static void open_menu(int kfd, struct app_entry *apps, int *selected) {
     osd_close(&display);
     resume_pilot();
     log_msg("menu closed");
+    return 0;
 }
 
 /* Клавиатура по запросу: любой процесс (скрипт, будущий браузер) кладёт файл
@@ -945,9 +950,11 @@ int main(int argc, char **argv) {
     int64_t first_tap = 0;
     int64_t last_tap = 0;
     int64_t no_dp_check_at = g_cfg.auto_unload_no_dp ? now_ms() + 6000 : 0;
+    int auto_menu_tries = 0;
+    int64_t auto_menu_at = g_cfg.pilot_autostart ? now_ms() + 1500 : 0;
 
-    log_msg("started (menu=%d clicks, reboot=%d clicks, airmouse=%d clicks, gesture key=%d, menu key=%d, settle=%d ms, auto_unload_no_dp=%d)",
-            g_cfg.clicks_menu, g_cfg.clicks_reboot, g_cfg.clicks_airmouse, g_cfg.gesture_key, g_cfg.menu_key, g_cfg.settle_ms, g_cfg.auto_unload_no_dp);
+    log_msg("started (menu=%d clicks, reboot=%d clicks, airmouse=%d clicks, gesture key=%d, menu key=%d, settle=%d ms, auto_unload_no_dp=%d, pilot_autostart=%d)",
+            g_cfg.clicks_menu, g_cfg.clicks_reboot, g_cfg.clicks_airmouse, g_cfg.gesture_key, g_cfg.menu_key, g_cfg.settle_ms, g_cfg.auto_unload_no_dp, g_cfg.pilot_autostart);
     while (!g_stop) {
         int down = keys_is_down(fd, g_cfg.gesture_key);
         int64_t now = now_ms();
@@ -957,6 +964,28 @@ int main(int argc, char **argv) {
                 log_msg("no DP signal after boot -> auto-unloading pilot (prevents 20s DP/USB reset loop)");
                 g_no_dp_mode = 1;
                 pause_pilot();
+            }
+        }
+        /* pilot_autostart: boot straight into the menu. Pilot is what brings the
+         * display pipeline up, so wait for it and let open_menu() take the
+         * buttons and release pilot in one go. A failed osd_open means the VO is
+         * not answering yet - retry, but do not hammer it. */
+        if (auto_menu_at && now >= auto_menu_at) {
+            if (find_pilot() > 0) {
+                log_msg("auto menu: pilot up, opening (try %d)", auto_menu_tries + 1);
+                if (open_menu(fd, apps, &selected) == 0) {
+                    auto_menu_at = 0;
+                } else if (++auto_menu_tries >= 10) {
+                    auto_menu_at = 0;
+                    log_msg("auto menu: giving up after %d tries", auto_menu_tries);
+                } else {
+                    auto_menu_at = now + 1200;
+                }
+            } else if (++auto_menu_tries >= 40) {
+                auto_menu_at = 0;
+                log_msg("auto menu: no pilot, giving up");
+            } else {
+                auto_menu_at = now + 500;
             }
         }
         stream_tick(&stream, now);

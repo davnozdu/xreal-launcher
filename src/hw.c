@@ -24,6 +24,8 @@
 #define CAP_GET_STATE 0x80014901UL  /* 1 = near/worn, 2 = far/removed */
 
 #define CPU_MAX_PATH  "/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq"
+#define LAUNCHER_CONF "/usrdata/xreal_launcher.conf"
+#define AUTOSTART_KEY "pilot_autostart="
 
 struct hw_settings g_hw = {
     .brightness = 500,  /* default: maximum brightness */
@@ -251,6 +253,50 @@ static void draw_bar(struct osd *d, int x, int y, int w, int h, int pct, int act
     }
 }
 
+static int autostart_get(void) {
+    FILE *f = fopen(LAUNCHER_CONF, "r");
+    if (!f) return 0;
+    char line[200];
+    int value = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (!strncmp(line, AUTOSTART_KEY, strlen(AUTOSTART_KEY))) {
+            value = (int)strtol(line + strlen(AUTOSTART_KEY), NULL, 10) ? 1 : 0;
+            break;
+        }
+    }
+    fclose(f);
+    return value;
+}
+
+static void autostart_set(int value) {
+    /* The launcher config stays the single source of truth for the boot mode,
+     * so the switch only has to rewrite one line of it. */
+    const char *tmp = LAUNCHER_CONF ".new";
+    FILE *in = fopen(LAUNCHER_CONF, "r");
+    FILE *out = fopen(tmp, "w");
+    if (!out) {
+        if (in) fclose(in);
+        return;
+    }
+    int found = 0;
+    if (in) {
+        char line[400];
+        while (fgets(line, sizeof(line), in)) {
+            if (!strncmp(line, AUTOSTART_KEY, strlen(AUTOSTART_KEY))) {
+                fprintf(out, "pilot_autostart=%d\n", value ? 1 : 0);
+                found = 1;
+            } else {
+                fputs(line, out);
+            }
+        }
+        fclose(in);
+    }
+    if (!found) fprintf(out, "pilot_autostart=%d\n", value ? 1 : 0);
+    fclose(out);
+    rename(tmp, LAUNCHER_CONF);
+    sync();
+}
+
 static void draw_settings(struct osd *d, int row, int editing) {
     int w = d->width, h = d->height;
     osd_fill(d, 0, 0, w, h, 4);
@@ -267,9 +313,9 @@ static void draw_settings(struct osd *d, int row, int editing) {
     osd_fill(d, px, py, pw, title_h, 34);
     osd_text(d, px + 36, py + 20, "SETTINGS", 3, 20);
 
-    const char *labels[3] = {"Brightness", "Lens Dimming", "Global Volume"};
-    char val_str[3][24];
-    int pct[3];
+    const char *labels[4] = {"Brightness", "Lens Dimming", "Global Volume", "Pilot Autostart"};
+    char val_str[4][24];
+    int pct[4];
 
     pct[0] = g_hw.brightness * 100 / 500;
     snprintf(val_str[0], sizeof(val_str[0]), "%d%%", pct[0]);
@@ -281,17 +327,20 @@ static void draw_settings(struct osd *d, int row, int editing) {
     pct[2] = g_hw.volume * 100 / 1000;
     snprintf(val_str[2], sizeof(val_str[2]), "%d%%", pct[2]);
 
-    int row_h = 84;
-    int top = py + title_h + 26;
-    for (int i = 0; i < 3; i++) {
+    int autostart = autostart_get();
+    snprintf(val_str[3], sizeof(val_str[3]), "%s", autostart ? "ON" : "OFF");
+
+    int row_h = 76;
+    int top = py + title_h + 20;
+    for (int i = 0; i < 4; i++) {
         int y = top + i * row_h;
         if (i == row) {
             if (editing) osd_box(d, px + 16, y, pw - 32, row_h - 10, 36, 78, 118);
             else osd_fill(d, px + 16, y, pw - 32, row_h - 10, 56);
         }
-        osd_text(d, px + 36, y + 26, labels[i], 2, 18);
-        draw_bar(d, px + 360, y + 24, 340, 26, pct[i], i == row && editing);
-        osd_text(d, px + 725, y + 26, val_str[i], 2, 12);
+        osd_text(d, px + 36, y + 22, labels[i], 2, 18);
+        if (i < 3) draw_bar(d, px + 360, y + 20, 340, 26, pct[i], i == row && editing);
+        osd_text(d, px + 725, y + 22, val_str[i], 2, 12);
     }
 
     osd_fill(d, px, py + ph - footer_h, pw, footer_h, 34);
@@ -312,6 +361,8 @@ static void adjust_row(int row, int delta) {
     } else if (row == 2) {
         g_hw.volume = clamp_int(g_hw.volume + delta * 100, 0, 1000);
         hw_set_volume(g_hw.volume);
+    } else if (row == 3) {
+        autostart_set(!autostart_get());
     }
 }
 
@@ -340,7 +391,8 @@ void settings_screen(struct osd *d, int kfd, int menu_key) {
             while (read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
                 if (ev.type != EV_KEY) continue;
                 if (ev.code == KEY_CODE_MODE && ev.value == 1) {
-                    editing = !editing;
+                    if (row == 3) autostart_set(!autostart_get());
+                    else editing = !editing;
                     dirty = 1;
                 } else if (ev.code == menu_key) {
                     if (ev.value == 1) {
@@ -352,12 +404,12 @@ void settings_screen(struct osd *d, int kfd, int menu_key) {
                         alt_deadline = hw_now_ms() + 380;
                     }
                 } else if (ev.code == KEY_CODE_UP && ev.value == 1) {
-                    if (editing) adjust_row(row, +1);
-                    else row = (row + 2) % 3;
+                    if (editing && row < 3) adjust_row(row, +1);
+                    else row = (row + 3) % 4;
                     dirty = 1;
                 } else if (ev.code == KEY_CODE_DOWN && ev.value == 1) {
-                    if (editing) adjust_row(row, -1);
-                    else row = (row + 1) % 3;
+                    if (editing && row < 3) adjust_row(row, -1);
+                    else row = (row + 1) % 4;
                     dirty = 1;
                 }
             }
