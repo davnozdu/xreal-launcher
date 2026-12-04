@@ -5,7 +5,7 @@
  * EVIOCGRAB on /dev/input/event0:
  *
  *   4 clicks on the center button      -> open the app menu
- *   6+ clicks                          -> sync + reboot the glasses
+ *   hold X or ALT for 3 s              -> sync + reboot the glasses
  *
  * Inside the menu the device is grabbed exclusively, so Pilot and other apps do
  * not see the navigation presses: "+"/"-" move the cursor, the center button
@@ -529,6 +529,7 @@ static void page_screen(struct osd *d, int kfd, const char *helper, const char *
 
         taps = 0;
         deadline = 0;
+        int64_t mode_at = 0, alt_at = 0;
         int64_t until = now_ms() + 6000;   /* refresh on its own every 6 s */
         while (now_ms() < until) {
             struct pollfd p = {.fd = kfd, .events = POLLIN};
@@ -536,12 +537,25 @@ static void page_screen(struct osd *d, int kfd, const char *helper, const char *
                 struct input_event ev;
                 while (read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
                     if (ev.type != EV_KEY) continue;
-                    if (ev.code == KEY_CODE_MODE && ev.value == 1) return;
-                    if (ev.code == g_cfg.menu_key && ev.value == 0) {
-                        taps++;
-                        deadline = now_ms() + 380;
+                    if (ev.code == KEY_CODE_MODE) {
+                        if (ev.value == 1) mode_at = now_ms();
+                        else if (ev.value == 0) { mode_at = 0; return; }
+                    } else if (ev.code == g_cfg.menu_key) {
+                        if (ev.value == 1) {
+                            alt_at = now_ms();
+                        } else if (ev.value == 0) {
+                            alt_at = 0;
+                            taps++;
+                            deadline = now_ms() + 380;
+                        }
                     }
                 }
+            }
+            /* a hold on a page reboots just like everywhere else */
+            if ((mode_at && now_ms() - mode_at >= HOLD_REBOOT_MS) ||
+                (alt_at && now_ms() - alt_at >= HOLD_REBOOT_MS)) {
+                log_msg("page %s: button held -> reboot", title);
+                launcher_reboot();
             }
             if (taps > 0 && now_ms() >= deadline) {
                 if (taps >= 2) return;
@@ -562,6 +576,7 @@ static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, 
     osd_present(d);
 
     int64_t alt_down_at = 0;    /* second button: 1 tap = OK, 2 taps = close */
+    int64_t mode_down_at = 0;   /* center button: runs on release, so a hold can reboot */
     int alt_taps = 0;
     int64_t alt_deadline = 0;
     int dirty = 0;
@@ -576,11 +591,21 @@ static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, 
             struct input_event ev;
             while (read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
                 if (ev.type != EV_KEY) continue;
-                if (ev.code == KEY_CODE_MODE && ev.value == 1) {
-                    /* center button opens the menu, so inside it just runs */
-                    if (count > 0) {
-                        *selected = cursor;
-                        return MENU_RUN;
+                if (ev.code == KEY_CODE_MODE) {
+                    /* the center button runs the entry on RELEASE: a long hold is a
+                     * reboot, and acting on press would steal it */
+                    if (ev.value == 1) {
+                        mode_down_at = now_ms();
+                    } else if (ev.value == 0) {
+                        if (mode_down_at == 0) continue;
+                        int64_t held = now_ms() - mode_down_at;
+                        mode_down_at = 0;
+                        if (held < HOLD_REBOOT_MS) {
+                            if (count > 0) {
+                                *selected = cursor;
+                                return MENU_RUN;
+                            }
+                        }
                     }
                 } else if (ev.code == g_cfg.menu_key) {
                     if (ev.value == 1) {
@@ -602,9 +627,11 @@ static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, 
         }
 
         now = now_ms();
-        /* Holding ALT for 6 s reboots, same as outside the menu. */
-        if (alt_down_at && now - alt_down_at >= 6000) {
-            log_msg("menu: ALT held %lld ms -> reboot", (long long)(now - alt_down_at));
+        /* Holding either button reboots, same as outside the menu. */
+        if ((alt_down_at && now - alt_down_at >= HOLD_REBOOT_MS) ||
+            (mode_down_at && now - mode_down_at >= HOLD_REBOOT_MS)) {
+            log_msg("menu: button held %lld ms -> reboot",
+                    (long long)(now - (alt_down_at ? alt_down_at : mode_down_at)));
             reboot_now();
         }
         if (alt_taps > 0 && now >= alt_deadline) {
@@ -903,6 +930,10 @@ static int dump_keys(int seconds) {
     return 0;
 }
 
+void launcher_reboot(void);
+
+void launcher_reboot(void) { reboot_now(); }
+
 static void reboot_now(void) {
     log_msg("reboot requested");
     sync();
@@ -1000,7 +1031,7 @@ int main(int argc, char **argv) {
         int x_down = keys_is_down(fd, KEY_CODE_MODE);
         if (alt_down == 1 || x_down == 1) {
             if (alt_held_at == 0) alt_held_at = now;
-            else if (now - alt_held_at >= 6000) {
+            else if (now - alt_held_at >= HOLD_REBOOT_MS) {
                 log_msg("button held %lld ms -> reboot", (long long)(now - alt_held_at));
                 reboot_now();
             }

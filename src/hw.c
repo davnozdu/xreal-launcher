@@ -372,6 +372,7 @@ void settings_screen(struct osd *d, int kfd, int menu_key) {
     int editing = 0;
     int dirty = 1;
     int64_t alt_down_at = 0;
+    int64_t mode_down_at = 0;
     int alt_taps = 0;
     int64_t alt_deadline = 0;
 
@@ -390,10 +391,18 @@ void settings_screen(struct osd *d, int kfd, int menu_key) {
             struct input_event ev;
             while (read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
                 if (ev.type != EV_KEY) continue;
-                if (ev.code == KEY_CODE_MODE && ev.value == 1) {
-                    if (row == 3) autostart_set(!autostart_get());
-                    else editing = !editing;
-                    dirty = 1;
+                if (ev.code == KEY_CODE_MODE) {
+                    /* act on release so a hold can mean "reboot" */
+                    if (ev.value == 1) {
+                        mode_down_at = hw_now_ms();
+                    } else if (ev.value == 0) {
+                        if (mode_down_at && hw_now_ms() - mode_down_at < HOLD_REBOOT_MS) {
+                            if (row == 3) autostart_set(!autostart_get());
+                            else editing = !editing;
+                            dirty = 1;
+                        }
+                        mode_down_at = 0;
+                    }
                 } else if (ev.code == menu_key) {
                     if (ev.value == 1) {
                         alt_down_at = hw_now_ms();
@@ -416,6 +425,11 @@ void settings_screen(struct osd *d, int kfd, int menu_key) {
         }
 
         now = hw_now_ms();
+        if ((alt_down_at && now - alt_down_at >= HOLD_REBOOT_MS) ||
+            (mode_down_at && now - mode_down_at >= HOLD_REBOOT_MS)) {
+            hw_save();
+            launcher_reboot();   /* never returns */
+        }
         if (alt_taps > 0 && now >= alt_deadline) {
             int taps = alt_taps;
             alt_taps = 0;

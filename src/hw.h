@@ -27,6 +27,10 @@ int  hw_is_worn(void);  /* 1 = worn/near, 0 = off/far, -1 = error */
  * or power-save state if glasses are currently taken off. */
 void hw_apply_active(void);
 
+/* Hold either temple button this long and the launcher reboots the glasses. */
+#define HOLD_REBOOT_MS 3000
+void launcher_reboot(void);
+
 /* Call periodically while Pilot is unloaded. Handles worn/removed transitions:
  * removed -> EC clear (1), OLED off, CPU power-save;
  * worn    -> EC dimming, OLED on, brightness restored, CPU restored. */
