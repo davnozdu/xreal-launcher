@@ -937,24 +937,19 @@ void launcher_reboot(void) { reboot_now(); }
 static void reboot_now(void) {
     log_msg("reboot requested");
     sync();
-    /* Hard kernel reset first: on this ROM init gets SIGTERM'd out of the picture
-     * and `busybox reboot` then leaves the unit dark with a dead USB link. The
-     * magic key path goes straight to the kernel, so nothing can stop it mid-way.
-     * sysrq ships disabled, hence the write to /proc/sys/kernel/sysrq. */
-    int s = open("/proc/sys/kernel/sysrq", O_WRONLY);
-    if (s >= 0) {
-        if (write(s, "1", 1) < 0) { /* best effort */ }
-        close(s);
+    /* `busybox reboot` without -f politely SIGTERMs init and, on this ROM, stops
+     * right there: services go down, the kernel never resets, the USB link dies.
+     * -f goes straight to reboot(2). sysrq is not even compiled into this kernel,
+     * so the fallback is the hardware watchdog: take it over and stop feeding it. */
+    execl("/bin/busybox", "busybox", "reboot", "-f", (char *)NULL);
+    execl("/sbin/reboot", "reboot", "-f", (char *)NULL);
+    int wd = open("/dev/watchdog", O_WRONLY);
+    if (wd >= 0) {
+        if (write(wd, "1", 1) < 0) { /* best effort */ }
+        log_msg("reboot: holding the watchdog, waiting for the SoC to reset");
+        for (;;) sleep(1);   /* the fd stays open: the SoC resets when it stops ticking */
     }
-    int t = open("/proc/sysrq-trigger", O_WRONLY);
-    if (t >= 0) {
-        if (write(t, "b", 1) < 0) { /* best effort */ }
-        close(t);
-    }
-    execl("/bin/busybox", "busybox", "reboot", (char *)NULL);
-    execl("/sbin/reboot", "reboot", (char *)NULL);
-    /* Last resort, proven on the device: init reboots on SIGTERM. This is also the
-     * only way back for the DP input after a phone stream released its pools. */
+    /* Last resort: init restarts on SIGTERM. */
     kill(1, SIGTERM);
     _exit(0);
 }
