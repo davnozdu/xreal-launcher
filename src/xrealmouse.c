@@ -313,6 +313,59 @@ static void on_term(int sig) {
     g_quit = 1;
 }
 
+
+/* Гироскоп и магнитометр в простое выключены (энергосбережение): 800 Гц прерываний
+ * стоят ~12 % ядра. AirMouse включает буферы IIO на время режима и гасит обратно. */
+static void iio_wr(const char *dir, const char *name, const char *val) {
+    char path[220];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fputs(val, f);
+    fclose(f);
+}
+
+static int g_iio_on = 0;
+
+static void iio_sensors(int on) {
+    DIR *d = opendir("/sys/bus/iio/devices");
+    if (!d) return;
+    char imu[80] = "", mag[80] = "";
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (!imu[0] && !strncmp(e->d_name, "icm45600_", 9)) snprintf(imu, sizeof imu, "%s", e->d_name);
+        else if (!mag[0] && !strncmp(e->d_name, "mmc5603", 7)) snprintf(mag, sizeof mag, "%s", e->d_name);
+    }
+    closedir(d);
+    if (!imu[0]) return;
+    char dir[120], mdir[120];
+    snprintf(dir, sizeof dir, "/sys/bus/iio/devices/%s", imu);
+    if (mag[0]) snprintf(mdir, sizeof mdir, "/sys/bus/iio/devices/%s", mag);
+    if (on) {
+        iio_wr(dir, "in_accel_enable", "0");
+        iio_wr(dir, "in_anglvel_enable", "0");
+        iio_wr(dir, "scan_elements/in_accel_en", "1");
+        iio_wr(dir, "buffer/length", "2048");
+        iio_wr(dir, "buffer/enable", "1");
+        iio_wr(dir, "misc_batchmode_timeout", "0");
+        iio_wr(dir, "in_high_res_mode", "1");
+        iio_wr(dir, "in_accel_scale", "4");
+        iio_wr(dir, "in_accel_rate", "800");
+        iio_wr(dir, "in_accel_enable", "1");
+        iio_wr(dir, "in_anglvel_scale", "4");
+        iio_wr(dir, "in_anglvel_rate", "800");
+        iio_wr(dir, "in_anglvel_enable", "1");
+        if (mag[0]) iio_wr(mdir, "buffer/enable", "1");
+        g_iio_on = 1;
+    } else if (g_iio_on) {
+        iio_wr(dir, "in_accel_enable", "0");
+        iio_wr(dir, "in_anglvel_enable", "0");
+        iio_wr(dir, "buffer/enable", "0");
+        if (mag[0]) iio_wr(mdir, "buffer/enable", "0");
+        g_iio_on = 0;
+    }
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     (void)argv;
@@ -377,6 +430,7 @@ int main(int argc, char **argv) {
         fflush(stdout);
         return 3;
     }
+    iio_sensors(1);
     if (imu_start() != 0) {
         printf("[xrealmouse] NRImuStart failed\n");
         fflush(stdout);
@@ -482,6 +536,7 @@ int main(int argc, char **argv) {
         printf("[xrealmouse] pilot resumed\n");
     }
     if (imu_stop) imu_stop();
+    iio_sensors(0);
     unlink(PID_PATH);
     printf("[xrealmouse] stop\n");
     fflush(stdout);

@@ -14,6 +14,8 @@ running() {
 if running; then
     kill "$(cat "$PIDF")" 2>/dev/null
     rm -f "$PIDF"
+    # IMU и магнитометр держим выключенными, пока AirMouse не нужен (экономия энергии)
+    [ -x "$B/bin/sensors.sh" ] && "$B/bin/sensors.sh" off >/dev/null 2>&1
     echo "AirMouse: выключен"
     exit 0
 fi
@@ -33,10 +35,15 @@ if [ -f "$B/var/menu.open" ]; then
     rm -f "$B/var/menu.open"
 fi
 
+# Гироскоп и магнитометр включаем только на время режима: их 400-800 Гц прерывания
+# стоят ~12 % ядра каждое, а в простое не нужны никому.
+[ -x "$B/bin/sensors.sh" ] && "$B/bin/sensors.sh" on 400 >/dev/null 2>&1
+
 "$B/bin/xrealmouse" >"$LOG" 2>&1 &
 sleep 1
 if ! kill -0 $! 2>/dev/null; then
     rm -f "$PIDF"
+    [ -x "$B/bin/sensors.sh" ] && "$B/bin/sensors.sh" off >/dev/null 2>&1
     echo "AirMouse: не включился — $(tail -2 "$LOG" 2>/dev/null | tr '\n' ' ')"
     exit 1
 fi
