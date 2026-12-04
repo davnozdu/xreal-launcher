@@ -952,7 +952,7 @@ int main(int argc, char **argv) {
     int64_t last_tap = 0;
     int64_t no_dp_check_at = g_cfg.auto_unload_no_dp ? now_ms() + 6000 : 0;
     int auto_menu_tries = 0;
-    int64_t auto_menu_at = g_cfg.pilot_autostart ? 0 : now_ms() + 1500;
+    int64_t auto_menu_at = g_cfg.pilot_autostart ? 0 : now_ms() + 2000;
 
     log_msg("started (menu=%d clicks, reboot=%d clicks, airmouse=%d clicks, gesture key=%d, menu key=%d, settle=%d ms, auto_unload_no_dp=%d, pilot_autostart=%d)",
             g_cfg.clicks_menu, g_cfg.clicks_reboot, g_cfg.clicks_airmouse, g_cfg.gesture_key, g_cfg.menu_key, g_cfg.settle_ms, g_cfg.auto_unload_no_dp, g_cfg.pilot_autostart);
