@@ -937,11 +937,26 @@ void launcher_reboot(void) { reboot_now(); }
 static void reboot_now(void) {
     log_msg("reboot requested");
     sync();
+    /* Hard kernel reset first: on this ROM init gets SIGTERM'd out of the picture
+     * and `busybox reboot` then leaves the unit dark with a dead USB link. The
+     * magic key path goes straight to the kernel, so nothing can stop it mid-way.
+     * sysrq ships disabled, hence the write to /proc/sys/kernel/sysrq. */
+    int s = open("/proc/sys/kernel/sysrq", O_WRONLY);
+    if (s >= 0) {
+        if (write(s, "1", 1) < 0) { /* best effort */ }
+        close(s);
+    }
+    int t = open("/proc/sysrq-trigger", O_WRONLY);
+    if (t >= 0) {
+        if (write(t, "b", 1) < 0) { /* best effort */ }
+        close(t);
+    }
     execl("/bin/busybox", "busybox", "reboot", (char *)NULL);
     execl("/sbin/reboot", "reboot", (char *)NULL);
     /* Last resort, proven on the device: init reboots on SIGTERM. This is also the
      * only way back for the DP input after a phone stream released its pools. */
     kill(1, SIGTERM);
+    _exit(0);
 }
 
 int main(int argc, char **argv) {
