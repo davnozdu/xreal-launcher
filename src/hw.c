@@ -425,8 +425,7 @@ void settings_screen(struct osd *d, int kfd, int menu_key) {
         }
 
         now = hw_now_ms();
-        if ((alt_down_at && now - alt_down_at >= HOLD_REBOOT_MS) ||
-            (mode_down_at && now - mode_down_at >= HOLD_REBOOT_MS)) {
+        if (mode_down_at && now - mode_down_at >= HOLD_REBOOT_MS) {
             hw_save();
             launcher_reboot();   /* never returns */
         }

@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usrdata/opt/timesync.sh

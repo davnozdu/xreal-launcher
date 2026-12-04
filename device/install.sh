@@ -48,7 +48,7 @@ done
 
 mkdir -p "$B/bin" "$B/lib" "$B/init.d" "$B/packages" "$B/apps" "$B/var/log"
 
-for f in net.sh udhcpc.script net-event.sh; do
+for f in net.sh udhcpc.script net-event.sh timesync.sh; do
     cp -f "$HERE/opt/$f" "$B/$f" && chmod +x "$B/$f" || exit 1
 done
 # menu entries and the launcher call these from /usrdata/opt/bin
@@ -57,6 +57,7 @@ for f in airmouse.sh sensors.sh portal-sync.sh portal-browser.sh portal-demo.sh 
 done
 cp -f "$HERE/opt/lib/scan_apps.sh" "$B/lib/scan_apps.sh" && chmod +x "$B/lib/scan_apps.sh"
 cp -f "$HERE/opt/init.d/S45-net" "$B/init.d/S45-net" && chmod +x "$B/init.d/S45-net"
+cp -f "$HERE/opt/init.d/S46-timesync" "$B/init.d/S46-timesync" && chmod +x "$B/init.d/S46-timesync"
 cp -f "$HERE/opt/init.d/S50-launcher" "$B/init.d/S50-launcher" && chmod +x "$B/init.d/S50-launcher"
 # звук для режима обычной USB-гарнитуры: усилитель очков сам не включается
 cp -f "$HERE/opt/audiod.sh" "$B/audiod.sh" && chmod +x "$B/audiod.sh" || exit 1
@@ -130,7 +131,7 @@ if [ -n "$MOUSE" ]; then
     mv -f "$B/bin/xrealmouse.new" "$B/bin/xrealmouse" && say "xrealmouse installed"
 fi
 
-# SNTP clock sync, run by net.sh when the internet comes up
+# SNTP helper for the clock service
 TIMESYNC=$(ls "$HERE/xreal_timesync" "$HERE/../xreal_timesync" "$HERE/../dist/xreal_timesync" 2>/dev/null | head -1)
 if [ -n "$TIMESYNC" ]; then
     cp -f "$TIMESYNC" "$B/bin/xreal_timesync.new" && chmod +x "$B/bin/xreal_timesync.new" &&
@@ -193,12 +194,13 @@ if [ "$RESTART" = 1 ]; then
         p=${d#/proc/}
         c=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null)
         case "$c" in
-            *"$B/net.sh"*|*"$B/bin/xreal_launcher"*) kill "$p" 2>/dev/null ;;
+            *"$B/net.sh"*|*"$B/timesync.sh"*|*"$B/bin/xreal_launcher"*) kill "$p" 2>/dev/null ;;
         esac
     done
     sleep 1
     rm -f /tmp/net.pid
     "$B/bin/optctl" start S45-net >/dev/null 2>&1
+    "$B/bin/optctl" start S46-timesync >/dev/null 2>&1
     "$B/bin/optctl" start S50-launcher >/dev/null 2>&1
     "$B/bin/optctl" start S60-audio-on >/dev/null 2>&1
     say "services restarted"

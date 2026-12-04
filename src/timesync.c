@@ -1,11 +1,11 @@
 /* xreal_timesync: sets the clock from SNTP as soon as the glasses have internet.
  *
  * The glasses have no battery-backed clock that survives everything and no NTP client in
- * the firmware; net.sh runs this when the uplink comes up (and every few hours), so TLS
+ * the firmware; timesync.sh runs this when the uplink comes up (and every few hours), so TLS
  * certificate checks (xreal-plex) and logs see the real date.
  *
  *   xreal_timesync            try a few servers, set the clock, exit 0 on success
- *   xreal_timesync --print    only print the offset
+ *   xreal_timesync --print [host]    only print the offset
  */
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -21,8 +21,8 @@
 
 #define NTP_UNIX_DELTA 2208988800ULL
 
-static const char *servers[] = {"time.cloudflare.com", "pool.ntp.org", "time.google.com",
-                                "162.159.200.1", "216.239.35.0"};
+static const char *servers[] = {"162.159.200.1", "216.239.35.0",
+                                "time.cloudflare.com", "pool.ntp.org", "time.google.com"};
 
 static double now_real(void) {
     struct timespec ts;
@@ -55,6 +55,10 @@ static int query(const char *host, double *offset) {
     }
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) return -1;
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
     unsigned char pkt[48];
     memset(pkt, 0, sizeof(pkt));
     pkt[0] = 0x23;   /* LI 0, version 4, mode 3 (client) */
@@ -68,15 +72,15 @@ static int query(const char *host, double *offset) {
     unsigned char sent[8];
     memcpy(sent, pkt + 40, 8);
     int ok = -1;
-    if (sendto(fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&addr, sizeof(addr)) == (ssize_t)sizeof(pkt)) {
+    if (send(fd, pkt, sizeof(pkt), 0) == (ssize_t)sizeof(pkt)) {
         struct pollfd p = {.fd = fd, .events = POLLIN};
         if (poll(&p, 1, 2500) > 0) {
-            unsigned char r[48];
+            unsigned char r[512];
             ssize_t n = recv(fd, r, sizeof(r), 0);
             double t4 = now_real();
-            int mode = r[0] & 7, stratum = r[1];
-            if (n == (ssize_t)sizeof(r) && mode == 4 && stratum >= 1 && stratum <= 15 && !memcmp(r + 24, sent, 8) &&
-                be32(r + 40) != 0) {
+            if (n >= 48 && (r[0] & 7) == 4 && (r[0] >> 6) != 3 &&
+                r[1] >= 1 && r[1] <= 15 && !memcmp(r + 24, sent, 8) &&
+                be32(r + 32) != 0 && be32(r + 40) != 0) {
                 double t2 = ntp_time(r + 32), t3 = ntp_time(r + 40);
                 *offset = ((t2 - t1) + (t3 - t4)) / 2;
                 ok = 0;
@@ -90,13 +94,16 @@ static int query(const char *host, double *offset) {
 int main(int argc, char **argv) {
     alarm(25);   /* DNS without a network can block for a long time: never hang net.sh */
     int print_only = argc > 1 && !strcmp(argv[1], "--print");
-    for (size_t i = 0; i < sizeof(servers) / sizeof(servers[0]); i++) {
+    if (argc > (print_only ? 3 : 1)) return 2;
+    size_t count = argc == 3 ? 1 : sizeof(servers) / sizeof(servers[0]);
+    for (size_t i = 0; i < count; i++) {
+        const char *server = argc == 3 ? argv[2] : servers[i];
         double offset = 0;
-        if (query(servers[i], &offset) != 0) {
-            printf("timesync: %s no answer\n", servers[i]);
+        if (query(server, &offset) != 0) {
+            printf("timesync: %s no answer\n", server);
             continue;
         }
-        printf("timesync: %s offset %.3f s\n", servers[i], offset);
+        printf("timesync: %s offset %.3f s\n", server, offset);
         if (print_only) return 0;
         if (offset > -0.5 && offset < 0.5) return 0;
         double target = now_real() + offset;

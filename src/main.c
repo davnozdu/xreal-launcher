@@ -552,10 +552,9 @@ static void page_screen(struct osd *d, int kfd, const char *helper, const char *
                     }
                 }
             }
-            /* a hold on a page reboots just like everywhere else */
-            if ((mode_at && now_ms() - mode_at >= HOLD_REBOOT_MS) ||
-                (alt_at && now_ms() - alt_at >= HOLD_REBOOT_MS)) {
-                log_msg("page %s: button held -> reboot", title);
+            /* a hold on a page reboots just like everywhere else - X only */
+            if (mode_at && now_ms() - mode_at >= HOLD_REBOOT_MS) {
+                log_msg("page %s: X held -> reboot", title);
                 launcher_reboot();
             }
             if (taps > 0 && now_ms() >= deadline) {
@@ -635,11 +634,9 @@ static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, 
         }
 
         now = now_ms();
-        /* Holding either button reboots, same as outside the menu. */
-        if ((alt_down_at && now - alt_down_at >= HOLD_REBOOT_MS) ||
-            (mode_down_at && now - mode_down_at >= HOLD_REBOOT_MS)) {
-            log_msg("menu: button held %lld ms -> reboot",
-                    (long long)(now - (alt_down_at ? alt_down_at : mode_down_at)));
+        /* Only the center button reboots: ALT is a plain tap key here. */
+        if (mode_down_at && now - mode_down_at >= HOLD_REBOOT_MS) {
+            log_msg("menu: X held %lld ms -> reboot", (long long)(now - mode_down_at));
             reboot_now();
         }
         if (alt_taps > 0 && now >= alt_deadline) {
@@ -1043,17 +1040,16 @@ int main(int argc, char **argv) {
                 auto_menu_at = now + 500;
             }
         }
-        /* Holding either temple button for 6 s reboots. The old 6-click series is
-         * gone: repeated taps kept re-running the same menu item. */
-        int alt_down = keys_is_down(fd, KEY_CODE_ALT);
+        /* Only X reboots (hold). ALT is a plain tap key on this unit, so it is not
+         * part of the hold at all. The old 6-click series stays gone. */
         int x_down = keys_is_down(fd, KEY_CODE_MODE);
-        if (alt_down == 1 || x_down == 1) {
+        if (x_down == 1) {
             if (alt_held_at == 0) alt_held_at = now;
             else if (now - alt_held_at >= HOLD_REBOOT_MS) {
-                log_msg("button held %lld ms -> reboot", (long long)(now - alt_held_at));
+                log_msg("X held %lld ms -> reboot", (long long)(now - alt_held_at));
                 reboot_now();
             }
-        } else if (alt_down == 0 && x_down == 0) {
+        } else {
             alt_held_at = 0;
         }
         stream_tick(&stream, now);
