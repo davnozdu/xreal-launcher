@@ -666,66 +666,52 @@ static int open_menu(int kfd, struct app_entry *apps, int *selected) {
         if (result != MENU_RUN || count == 0) break;
         struct app_entry chosen = apps[*selected];
         log_msg("chosen: id=%s exec=%s", chosen.id, chosen.exec);
-        /* apps draw on the same layers, so hand the display back first */
-        keys_ungrab(kfd);
-        osd_close(&display);
         if (chosen.exec[0] == '@') {
-            char buf[1024] = {0};
-            /* builtin page: the launcher keeps the display and draws it itself */
-            if (osd_open(&display, g_cfg.rgb565) == 0) {
-                int grab = keys_grab(kfd);
-                log_msg("builtin page %s: grab=%d", chosen.exec, grab);
-                if (grab != 0) {
-                    osd_close(&display);
-                } else if (!strcmp(chosen.exec, "@portal")) {
-                    portal_sync();
-                    char action[256] = {0};
-                    int picked = portal_screen(&display, kfd, action, sizeof(action));
-                    keys_ungrab(kfd);
-                    osd_close(&display);
-                    if (picked) run_portal_action(action);
-                } else if (!strcmp(chosen.exec, "@settings")) {
-                    settings_screen(&display, kfd, g_cfg.menu_key);
-                    keys_ungrab(kfd);
-                    osd_close(&display);
-                } else if (!strcmp(chosen.exec, "@files")) {
-                    /* портал очков: поднять сервер+telnet, показать адрес,
-                     * погасить всё при закрытии страницы */
-                    run_capture(FILES_SCRIPT, "--start", buf, sizeof(buf));
-                    log_msg("files: start -> %s", buf[0] ? buf : "no answer");
-                    page_screen(&display, kfd, FILES_SCRIPT, "WEB SERVER");
-                    run_capture(FILES_SCRIPT, "--stop", buf, sizeof(buf));
-                    log_msg("files: stop -> %s", buf[0] ? buf : "no answer");
-                    keys_ungrab(kfd);
-                    osd_close(&display);
-                } else {
-                    page_screen(&display, kfd, "/usrdata/opt/net.sh", "NETWORK");
-                    keys_ungrab(kfd);
-                    osd_close(&display);
-                }
+            /* Builtin page: keep the OSD handle we already own and the buttons we
+             * already hold. Handing the display back and reopening it cost the
+             * picture on some boots - the second osd_open came up black. */
+            if (!strcmp(chosen.exec, "@portal")) {
+                portal_sync();
+                char action[256] = {0};
+                int picked = portal_screen(&display, kfd, action, sizeof(action));
+                if (picked) run_portal_action(action);
+            } else if (!strcmp(chosen.exec, "@settings")) {
+                settings_screen(&display, kfd, g_cfg.menu_key);
+            } else if (!strcmp(chosen.exec, "@files")) {
+                /* портал очков: поднять сервер+telnet, показать адрес,
+                 * погасить всё при закрытии страницы */
+                char buf[1024] = {0};
+                run_capture(FILES_SCRIPT, "--start", buf, sizeof(buf));
+                log_msg("files: start -> %s", buf[0] ? buf : "no answer");
+                page_screen(&display, kfd, FILES_SCRIPT, "WEB SERVER");
+                run_capture(FILES_SCRIPT, "--stop", buf, sizeof(buf));
+                log_msg("files: stop -> %s", buf[0] ? buf : "no answer");
             } else {
-                log_msg("builtin page: osd open failed");
+                page_screen(&display, kfd, "/usrdata/opt/net.sh", "NETWORK");
             }
         } else {
+            /* real app: hand the display and the buttons over, take them back after */
+            keys_ungrab(kfd);
+            osd_close(&display);
             /* the menu does not hold event0 while an app runs: say so (airmouse.sh reads it) */
             unlink(MENU_MARK);
             launch_app(&chosen);
-        }
-        if (osd_open(&display, g_cfg.rgb565) != 0) {
-            log_msg("menu: reopen failed");
-            break;
-        }
-        if (keys_grab(kfd) != 0) {
-            /* the app left a daemon holding the buttons (AirMouse): the menu closes */
-            log_msg("menu: event0 taken by %s, closing the menu", chosen.id);
-            break;
-        }
-        mark = open(MENU_MARK, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (mark >= 0) {
-            char pidbuf[16];
-            int len = snprintf(pidbuf, sizeof(pidbuf), "%d\n", (int)getpid());
-            if (write(mark, pidbuf, (size_t)len) < 0) { /* маркер необязателен */ }
-            close(mark);
+            if (osd_open(&display, g_cfg.rgb565) != 0) {
+                log_msg("menu: reopen failed");
+                break;
+            }
+            if (keys_grab(kfd) != 0) {
+                /* the app left a daemon holding the buttons (AirMouse): the menu closes */
+                log_msg("menu: event0 taken by %s, closing the menu", chosen.id);
+                break;
+            }
+            mark = open(MENU_MARK, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (mark >= 0) {
+                char pidbuf[16];
+                int len = snprintf(pidbuf, sizeof(pidbuf), "%d\n", (int)getpid());
+                if (write(mark, pidbuf, (size_t)len) < 0) { /* маркер необязателен */ }
+                close(mark);
+            }
         }
         count = menu_load(MENU_LIST, apps, MENU_MAX_APPS);
         if (count < 0) count = 0;
