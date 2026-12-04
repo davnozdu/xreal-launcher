@@ -530,7 +530,7 @@ static void page_screen(struct osd *d, int kfd, const char *helper, const char *
 
         taps = 0;
         deadline = 0;
-        int64_t mode_at = 0, alt_at = 0;
+        int64_t mode_at = 0;
         int64_t until = now_ms() + 6000;   /* refresh on its own every 6 s */
         while (now_ms() < until) {
             struct pollfd p = {.fd = kfd, .events = POLLIN};
@@ -542,10 +542,7 @@ static void page_screen(struct osd *d, int kfd, const char *helper, const char *
                         if (ev.value == 1) mode_at = now_ms();
                         else if (ev.value == 0) { mode_at = 0; return; }
                     } else if (ev.code == g_cfg.menu_key) {
-                        if (ev.value == 1) {
-                            alt_at = now_ms();
-                        } else if (ev.value == 0) {
-                            alt_at = 0;
+                        if (ev.value == 0) {
                             taps++;
                             deadline = now_ms() + 380;
                         }
