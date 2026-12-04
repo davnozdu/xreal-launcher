@@ -937,13 +937,14 @@ void launcher_reboot(void) { reboot_now(); }
 static void reboot_now(void) {
     log_msg("reboot requested");
     sync();
-    /* This exact sequence is the one that reboots reliably on this ROM (it is what
-     * the old 6-click path used). Do not add -f: busybox rejects the flag, exits,
-     * and the glasses are left with services stopped and no reset. sysrq is not
-     * compiled into the kernel either, so there is nothing to fall back to. */
+    /* busybox init on this ROM restarts on SIGTERM - that is the path that rebooted
+     * the glasses on the device. `busybox reboot` alone did not get the kernel to
+     * reset, and `-f` makes the applet exit on the bad flag, leaving the unit with
+     * services stopped and a dead USB link. */
+    kill(1, SIGTERM);
+    for (int i = 0; i < 40; i++) usleep(50000);   /* up to 2 s for init to act */
     execl("/bin/busybox", "busybox", "reboot", (char *)NULL);
     execl("/sbin/reboot", "reboot", (char *)NULL);
-    kill(1, SIGTERM);
     _exit(0);
 }
 
