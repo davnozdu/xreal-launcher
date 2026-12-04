@@ -68,7 +68,7 @@ static struct config g_cfg = {
     .pause_pilot = 1, .auto_unload_no_dp = 0, .rgb565 = 1, .window_percent = 50,
     .gesture_key = 373,   /* center button opens the menu */
     .menu_key = 431,      /* inside the menu: 1 tap = OK, 2 taps = close */
-    .pilot_autostart = 0, /* 1 = boot straight into the menu (Pilot is released as
+    .pilot_autostart = 1, /* 1 = boot straight into the menu (Pilot is released as
                            * soon as the display pipeline answers, see main loop) */
 };
 
