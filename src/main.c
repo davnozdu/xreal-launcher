@@ -76,6 +76,7 @@ static struct config g_cfg = {
 static volatile sig_atomic_t g_stop = 0;
 static int64_t g_next_kb_check = 0;
 static int g_pilot_unloaded = 0;
+static int g_menu_lock = 0;      /* pilot_autostart=0: the menu cannot be closed */
 static int g_no_dp_mode = 0;
 
 #define PILOT_SV_CTL "/etc/services/pilot/supervise/control"
@@ -552,6 +553,8 @@ static void page_screen(struct osd *d, int kfd, const char *helper, const char *
 
 /* ------------------------------------------------------------------ menu */
 
+static void reboot_now(void);
+
 static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, int *selected) {
     int cursor = *selected;
     if (cursor >= count) cursor = 0;
@@ -607,6 +610,15 @@ static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, 
                     *selected = cursor;
                     return MENU_RUN;
                 }
+            } else if (g_menu_lock) {
+                /* pilot_autostart=0: the menu is the only thing holding the
+                 * display up, so there is nothing to go back to. Double tap is
+                 * ignored; a long series still reboots the glasses. */
+                if (taps >= g_cfg.clicks_reboot) {
+                    log_msg("menu locked: reboot by %d taps", taps);
+                    reboot_now();
+                }
+                log_msg("menu locked: %d taps ignored, staying", taps);
             } else {
                 return MENU_CLOSED;   /* double click = exit */
             }
@@ -921,6 +933,9 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
 
     load_config();
+    /* Auto-menu mode (pilot_autostart=0) leaves the menu holding the display on
+     * its own, so closing it would take the picture down with it. */
+    g_menu_lock = g_cfg.pilot_autostart ? 0 : 1;
     mkdir("/usrdata/opt/var/log", 0755);
 
     if (argc > 1 && !strcmp(argv[1], "--shot")) {
