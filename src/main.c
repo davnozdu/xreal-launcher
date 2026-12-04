@@ -47,6 +47,7 @@
 #define PLAYER_BIN "/usrdata/opt/packages/player/xreal_miniplay"
 #define PLAYER_ENV "LD_LIBRARY_PATH=/lib:/usr/lib:/usrdata/pilot/bin"
 #define BROWSER_SCRIPT "/usrdata/opt/bin/portal-browser.sh"
+#define FILES_SCRIPT   "/usrdata/opt/bin/files.sh"
 
 struct config {
     int clicks_menu;
@@ -471,7 +472,7 @@ static int run_capture(const char *path, const char *arg, char *out, size_t outs
     return 0;
 }
 
-static void draw_status(struct osd *d, const char *text, const char *footer) {
+static void draw_status(struct osd *d, const char *title, const char *text, const char *footer) {
     int w = d->width, h = d->height;
     osd_fill(d, 0, 0, w, h, 4);
     int pw = w * g_cfg.window_percent / 100;
@@ -484,7 +485,7 @@ static void draw_status(struct osd *d, const char *text, const char *footer) {
     int title_h = ph / 10;
     int footer_h = ph / 12;
     osd_fill(d, px, py, pw, title_h, 34);
-    osd_text(d, px + pw / 24, py + (title_h - 24) / 2, "NETWORK", 3, 24);
+    osd_text(d, px + pw / 24, py + (title_h - 24) / 2, title, 3, 24);
 
     int y = py + title_h + 20;
     const int line_h = 46;
@@ -506,15 +507,18 @@ static void draw_status(struct osd *d, const char *text, const char *footer) {
     osd_text(d, px + pw / 24, py + ph - footer_h + (footer_h - 16) / 2, footer, 2, 40);
 }
 
-static void status_screen(struct osd *d, int kfd) {
+/* Страница, содержимое которой отдаёт внешний скрипт: @net, @files.
+ * helper вызывается с --status каждые 6 с; страница держит экран и кнопки
+ * до 2xALT, поэтому сервер портала живёт ровно столько, сколько она открыта. */
+static void page_screen(struct osd *d, int kfd, const char *helper, const char *title) {
     static char buf[1024];
     int taps = 0;
     int64_t deadline = 0;
 
     for (;;) {
-        run_capture("/usrdata/opt/net.sh", "--status", buf, sizeof(buf));
-        if (buf[0] == '\0') snprintf(buf, sizeof(buf), "LINK  no answer\nNET   unknown");
-        draw_status(d, buf, "ALT = check    2xALT = close");
+        run_capture(helper, "--status", buf, sizeof(buf));
+        if (buf[0] == '\0') snprintf(buf, sizeof(buf), "no answer");
+        draw_status(d, title, buf, "ALT = check    2xALT = close");
         osd_present(d);
 
         taps = 0;
@@ -649,6 +653,7 @@ static void open_menu(int kfd, struct app_entry *apps, int *selected) {
         keys_ungrab(kfd);
         osd_close(&display);
         if (chosen.exec[0] == '@') {
+            char buf[1024] = {0};
             /* builtin page: the launcher keeps the display and draws it itself */
             if (osd_open(&display, g_cfg.rgb565) == 0) {
                 int grab = keys_grab(kfd);
@@ -666,8 +671,18 @@ static void open_menu(int kfd, struct app_entry *apps, int *selected) {
                     settings_screen(&display, kfd, g_cfg.menu_key);
                     keys_ungrab(kfd);
                     osd_close(&display);
+                } else if (!strcmp(chosen.exec, "@files")) {
+                    /* портал очков: поднять сервер+telnet, показать адрес,
+                     * погасить всё при закрытии страницы */
+                    run_capture(FILES_SCRIPT, "--start", buf, sizeof(buf));
+                    log_msg("files: start -> %s", buf[0] ? buf : "no answer");
+                    page_screen(&display, kfd, FILES_SCRIPT, "FILES");
+                    run_capture(FILES_SCRIPT, "--stop", buf, sizeof(buf));
+                    log_msg("files: stop -> %s", buf[0] ? buf : "no answer");
+                    keys_ungrab(kfd);
+                    osd_close(&display);
                 } else {
-                    status_screen(&display, kfd);
+                    page_screen(&display, kfd, "/usrdata/opt/net.sh", "NETWORK");
                     keys_ungrab(kfd);
                     osd_close(&display);
                 }
@@ -820,6 +835,11 @@ static int snapshot(const char *what, const char *path) {
         char text[64] = "192.168.0.205:8080";
         draw_keyboard_preview(&fake, "SEARCH", text);
         log_msg("snapshot keyboard");
+    } else if (!strcmp(what, "files")) {
+        draw_status(&fake, "FILES",
+                    "PORTAL  http://169.254.1.1:8080\nFILES   /media_data  2143 MB free\nSHELL   telnet 169.254.1.1 2223",
+                    "ALT = check    2xALT = close");
+        log_msg("snapshot files");
     } else if (!strcmp(what, "menu")) {
         struct app_entry apps[MENU_MAX_APPS];
         run_scan();
