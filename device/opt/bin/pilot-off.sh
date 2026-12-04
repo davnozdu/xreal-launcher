@@ -14,11 +14,15 @@ MARK=/tmp/pilot-off
 # With a DP picture coming in (a laptop on the cable) media_service uses pool 6: released,
 # it spins on the freed blocks (115% CPU) and floods the kernel log. Keep it then.
 fps=$(cat /sys/devices/platform/soc/a0a0000.dp/dprx_video_attrs/fps 2>/dev/null)
-if [ "${fps:-0}" -gt 0 ] 2>/dev/null; then
-    echo "pilot-off: DP input active ($fps fps), pool 6 kept"
-    exit 0
-fi
-touch "$MARK"
-LD_LIBRARY_PATH=/lib:/usr/lib:/usrdata/pilot/bin /usrdata/opt/bin/vbtool down 6
+case "$fps" in
+    0) ;;
+    *) echo "pilot-off: DP state ($fps), pool 6 kept"; exit 0 ;;
+esac
+released=$(LD_LIBRARY_PATH=/lib:/usr/lib:/usrdata/pilot/bin /usrdata/opt/bin/vbtool down 6) || exit 1
+printf '%s\n' "$released"
+case "$released" in
+    *"pool 6 ("*" released"*) touch "$MARK" || exit 1 ;;
+    *) exit 1 ;;
+esac
 grep remain /proc/media-mem 2>/dev/null | sed 's/^ */pilot-off: MMZ /'
 exit 0
