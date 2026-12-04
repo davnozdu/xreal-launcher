@@ -235,6 +235,15 @@ static void load_config(void) {
     fclose(f);
 }
 
+static int wait_for_child(pid_t pid, int *status) {
+    for (;;) {
+        pid_t result = waitpid(pid, status, 0);
+        if (result == pid) return 0;
+        if (result < 0 && errno == EINTR) continue;
+        return -1;
+    }
+}
+
 static int run_scan(void) {
     pid_t pid = fork();
     if (pid == 0) {
@@ -243,7 +252,7 @@ static int run_scan(void) {
     }
     if (pid < 0) return -1;
     int status = 0;
-    waitpid(pid, &status, 0);
+    if (wait_for_child(pid, &status) != 0) return -1;
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
@@ -320,22 +329,51 @@ static int find_leftover_apps(pid_t *pids, int max) {
         ssize_t len = readlink(path, exe, sizeof(exe) - 1);
         if (len <= 0) continue;
         exe[len] = '\0';
-        if (!strncmp(exe, "/usrdata/opt/packages/", 22)) pids[n++] = pid;
+        if (!strncmp(exe, "/usrdata/opt/packages/", sizeof("/usrdata/opt/packages/") - 1) ||
+            !strncmp(exe, "/usrdata/opt/apps/", sizeof("/usrdata/opt/apps/") - 1))
+            pids[n++] = pid;
     }
     closedir(dir);
     return n;
 }
 
 static void close_leftover_apps(void) {
-    pid_t pids[16];
-    int n = find_leftover_apps(pids, 16);
+    pid_t pids[64];
+    int n = find_leftover_apps(pids, 64);
     if (!n) return;
     log_msg("closing %d leftover app process(es)", n);
     for (int i = 0; i < n; i++) kill(pids[i], SIGTERM);
-    for (int t = 0; t < 30 && find_leftover_apps(pids, 16); t++) usleep(100000);
-    n = find_leftover_apps(pids, 16);
+    for (int t = 0; t < 30 && find_leftover_apps(pids, 64); t++) usleep(100000);
+    n = find_leftover_apps(pids, 64);
     for (int i = 0; i < n; i++) kill(pids[i], SIGKILL);
-    if (n) usleep(300000);
+    for (int t = 0; n > 0 && t < 10; t++) {
+        usleep(100000);
+        n = find_leftover_apps(pids, 64);
+    }
+    if (n) log_msg("%d leftover app process(es) did not exit after SIGKILL", n);
+}
+
+static void mark_menu_open(void) {
+    int mark = open(MENU_MARK, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (mark >= 0) {
+        char pidbuf[16];
+        int len = snprintf(pidbuf, sizeof(pidbuf), "%d\n", (int)getpid());
+        if (write(mark, pidbuf, (size_t)len) < 0) { /* optional marker */ }
+        close(mark);
+    }
+}
+
+static int reopen_menu(struct osd *display, int kfd, const char *id) {
+    if (osd_open(display, g_cfg.rgb565) != 0) {
+        log_msg("menu: reopen failed after %s", id);
+        return -1;
+    }
+    if (keys_grab(kfd) != 0) {
+        log_msg("menu: event0 taken by %s, closing the menu", id);
+        return -1;
+    }
+    mark_menu_open();
+    return 0;
 }
 
 static int launch_app(const struct app_entry *a) {
@@ -371,7 +409,10 @@ static int launch_app(const struct app_entry *a) {
     if (pid < 0) return -1;
     log_msg("started %s", a->exec);
     int status = 0;
-    waitpid(pid, &status, 0);
+    if (wait_for_child(pid, &status) != 0) {
+        log_msg("waitpid failed for %s (errno=%d)", a->exec, errno);
+        return -1;
+    }
     log_msg("app finished status=%d", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
     return 0;
 }
@@ -395,10 +436,19 @@ static void portal_sync(void) {
     if (pid < 0) return;
     int64_t until = now_ms() + 2500;
     int status = 0;
-    while (waitpid(pid, &status, WNOHANG) == 0) {
+    for (;;) {
+        pid_t result = waitpid(pid, &status, WNOHANG);
+        if (result == pid) break;
+        if (result < 0) {
+            if (errno == EINTR) continue;
+            log_msg("portal: sync waitpid failed (errno=%d)", errno);
+            kill(-pid, SIGKILL);
+            (void)wait_for_child(pid, &status);
+            return;
+        }
         if (now_ms() >= until) {
             kill(-pid, SIGKILL);
-            waitpid(pid, &status, 0);
+            (void)wait_for_child(pid, &status);
             log_msg("portal: sync took too long, using the cards on disk");
             return;
         }
@@ -438,7 +488,10 @@ static void run_portal_action(const char *action) {
     }
     if (pid > 0) {
         int status = 0;
-        waitpid(pid, &status, 0);
+        if (wait_for_child(pid, &status) != 0) {
+            log_msg("portal: waitpid failed (errno=%d)", errno);
+            return;
+        }
         log_msg("portal: child finished status=%d", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
     }
 }
@@ -475,7 +528,10 @@ static int run_capture(const char *path, const char *arg, char *out, size_t outs
     out[used] = '\0';
     close(fds[0]);
     int status = 0;
-    waitpid(pid, &status, 0);
+    if (wait_for_child(pid, &status) != 0) {
+        log_msg("capture: waitpid failed for %s (errno=%d)", path, errno);
+        return -1;
+    }
     return 0;
 }
 
@@ -683,13 +739,7 @@ static int open_menu(int kfd, struct app_entry *apps, int *selected) {
         resume_pilot();
         return -1;
     }
-    int mark = open(MENU_MARK, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (mark >= 0) {
-        char pidbuf[16];
-        int len = snprintf(pidbuf, sizeof(pidbuf), "%d\n", (int)getpid());
-        if (write(mark, pidbuf, (size_t)len) < 0) { /* маркер необязателен */ }
-        close(mark);
-    }
+    mark_menu_open();
 
     for (;;) {
         int result = menu_loop(&display, kfd, apps, count, selected);
@@ -704,7 +754,15 @@ static int open_menu(int kfd, struct app_entry *apps, int *selected) {
                 portal_sync();
                 char action[256] = {0};
                 int picked = portal_screen(&display, kfd, action, sizeof(action));
-                if (picked) run_portal_action(action);
+                if (picked) {
+                    /* The selected action needs exclusive ownership of the display
+                     * and event0, just like an app selected from the main menu. */
+                    keys_ungrab(kfd);
+                    osd_close(&display);
+                    unlink(MENU_MARK);
+                    run_portal_action(action);
+                    if (reopen_menu(&display, kfd, "portal action") != 0) break;
+                }
             } else if (!strcmp(chosen.exec, "@settings")) {
                 settings_screen(&display, kfd, g_cfg.menu_key);
             } else if (!strcmp(chosen.exec, "@files")) {
@@ -726,22 +784,7 @@ static int open_menu(int kfd, struct app_entry *apps, int *selected) {
             /* the menu does not hold event0 while an app runs: say so (airmouse.sh reads it) */
             unlink(MENU_MARK);
             launch_app(&chosen);
-            if (osd_open(&display, g_cfg.rgb565) != 0) {
-                log_msg("menu: reopen failed");
-                break;
-            }
-            if (keys_grab(kfd) != 0) {
-                /* the app left a daemon holding the buttons (AirMouse): the menu closes */
-                log_msg("menu: event0 taken by %s, closing the menu", chosen.id);
-                break;
-            }
-            mark = open(MENU_MARK, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-            if (mark >= 0) {
-                char pidbuf[16];
-                int len = snprintf(pidbuf, sizeof(pidbuf), "%d\n", (int)getpid());
-                if (write(mark, pidbuf, (size_t)len) < 0) { /* маркер необязателен */ }
-                close(mark);
-            }
+            if (reopen_menu(&display, kfd, chosen.id) != 0) break;
         }
         count = menu_load(MENU_LIST, apps, MENU_MAX_APPS);
         if (count < 0) count = 0;
