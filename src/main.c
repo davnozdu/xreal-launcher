@@ -43,6 +43,7 @@
 #define KB_REQ "/usrdata/opt/var/kb.req"
 #define MENU_MARK "/tmp/menu.open"
 #define SCAN_SCRIPT "/usrdata/opt/lib/scan_apps.sh"
+#define BUILD_TAG "direct-sigterm 2026-12-04"
 #define LOG_PATH "/tmp/launcher.log"  /* RAM only: /tmp is tmpfs, the eMMC stays idle */
 #define PLAYER_BIN "/usrdata/opt/packages/player/xreal_miniplay"
 #define PLAYER_ENV "LD_LIBRARY_PATH=/lib:/usr/lib:/usrdata/pilot/bin"
@@ -935,21 +936,13 @@ void launcher_reboot(void);
 void launcher_reboot(void) { reboot_now(); }
 
 static void reboot_now(void) {
-    log_msg("reboot requested");
+    /* Exactly the telnet line that does work: sync, SIGTERM to init. The process
+     * stays alive afterwards - exiting here tore the OSD and the grabbed buttons
+     * out from under init in the middle of its shutdown. */
+    log_msg("reboot requested (direct SIGTERM to init)");
     sync();
-    /* SIGTERM to init is the only thing that reboots this ROM, but sending it from
-     * inside the process that holds the OSD layer and event0 makes init's shutdown
-     * hang. So: fork a detached child that waits a second and signals init, then
-     * exit right away to hand the display and the buttons back. */
-    pid_t pid = fork();
-    if (pid == 0) {
-        setpgid(0, 0);
-        for (int fd = 3; fd < 64; fd++) close(fd);   /* drop the inherited grab and layers */
-        usleep(1000000);
-        kill(1, SIGTERM);
-        _exit(0);
-    }
-    _exit(0);
+    kill(1, SIGTERM);
+    for (;;) usleep(500000);
 }
 
 int main(int argc, char **argv) {
@@ -996,7 +989,8 @@ int main(int argc, char **argv) {
     int auto_menu_tries = 0;
     int64_t auto_menu_at = g_cfg.pilot_autostart ? 0 : now_ms() + 2000;
 
-    log_msg("started (menu=%d clicks, reboot=hold 6s, airmouse=%d clicks, gesture key=%d, menu key=%d, settle=%d ms, auto_unload_no_dp=%d, pilot_autostart=%d)",
+    log_msg("build: %s", BUILD_TAG);
+    log_msg("started (menu=%d clicks, reboot=hold 3s, airmouse=%d clicks, gesture key=%d, menu key=%d, settle=%d ms, auto_unload_no_dp=%d, pilot_autostart=%d)",
             g_cfg.clicks_menu, g_cfg.clicks_airmouse, g_cfg.gesture_key, g_cfg.menu_key, g_cfg.settle_ms, g_cfg.auto_unload_no_dp, g_cfg.pilot_autostart);
     while (!g_stop) {
         int down = keys_is_down(fd, g_cfg.gesture_key);
