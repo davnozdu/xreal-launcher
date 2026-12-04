@@ -592,6 +592,13 @@ static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, 
             struct input_event ev;
             while (read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
                 if (ev.type != EV_KEY) continue;
+                {   /* key debug: `touch /tmp/keydebug` to see every button event */
+                    int dbg = open("/tmp/keydebug", O_RDONLY);
+                    if (dbg >= 0) {
+                        close(dbg);
+                        log_msg("key code=%d value=%d", ev.code, ev.value);
+                    }
+                }
                 if (ev.code == KEY_CODE_MODE) {
                     /* the center button runs the entry on RELEASE: a long hold is a
                      * reboot, and acting on press would steal it */
