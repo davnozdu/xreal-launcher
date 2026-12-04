@@ -947,7 +947,7 @@ static void reboot_now(void) {
     if (wd >= 0) {
         if (write(wd, "1", 1) < 0) { /* best effort */ }
         log_msg("reboot: holding the watchdog, waiting for the SoC to reset");
-        for (;;) sleep(1);   /* the fd stays open: the SoC resets when it stops ticking */
+        for (;;) usleep(500000);   /* fd stays open: the SoC resets when it stops ticking */
     }
     /* Last resort: init restarts on SIGTERM. */
     kill(1, SIGTERM);
