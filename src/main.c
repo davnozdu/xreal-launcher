@@ -68,8 +68,9 @@ static struct config g_cfg = {
     .pause_pilot = 1, .auto_unload_no_dp = 0, .rgb565 = 1, .window_percent = 50,
     .gesture_key = 373,   /* center button opens the menu */
     .menu_key = 431,      /* inside the menu: 1 tap = OK, 2 taps = close */
-    .pilot_autostart = 1, /* 1 = boot straight into the menu (Pilot is released as
-                           * soon as the display pipeline answers, see main loop) */
+    .pilot_autostart = 1, /* 1 = Pilot boots and runs the usual way. 0 = Pilot is only
+                           * used to bring the display up: the menu then opens by
+                           * itself and Pilot is released (see main loop) */
 };
 
 static volatile sig_atomic_t g_stop = 0;
@@ -951,7 +952,7 @@ int main(int argc, char **argv) {
     int64_t last_tap = 0;
     int64_t no_dp_check_at = g_cfg.auto_unload_no_dp ? now_ms() + 6000 : 0;
     int auto_menu_tries = 0;
-    int64_t auto_menu_at = g_cfg.pilot_autostart ? now_ms() + 1500 : 0;
+    int64_t auto_menu_at = g_cfg.pilot_autostart ? 0 : now_ms() + 1500;
 
     log_msg("started (menu=%d clicks, reboot=%d clicks, airmouse=%d clicks, gesture key=%d, menu key=%d, settle=%d ms, auto_unload_no_dp=%d, pilot_autostart=%d)",
             g_cfg.clicks_menu, g_cfg.clicks_reboot, g_cfg.clicks_airmouse, g_cfg.gesture_key, g_cfg.menu_key, g_cfg.settle_ms, g_cfg.auto_unload_no_dp, g_cfg.pilot_autostart);
@@ -966,7 +967,7 @@ int main(int argc, char **argv) {
                 pause_pilot();
             }
         }
-        /* pilot_autostart: boot straight into the menu. Pilot is what brings the
+        /* pilot_autostart=0: boot straight into the menu. Pilot is what brings the
          * display pipeline up, so wait for it and let open_menu() take the
          * buttons and release pilot in one go. A failed osd_open means the VO is
          * not answering yet - retry, but do not hammer it. */
