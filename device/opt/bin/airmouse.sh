@@ -14,8 +14,8 @@ running() {
 if running; then
     kill "$(cat "$PIDF")" 2>/dev/null
     rm -f "$PIDF"
-    # IMU и магнитометр держим выключенными, пока AirMouse не нужен (экономия энергии)
-    [ -x "$B/bin/sensors.sh" ] && "$B/bin/sensors.sh" off >/dev/null 2>&1
+    # Датчики не гасим сами: их состоянием управляет sensors-follow.sh (2 с),
+    # иначе off→on дёргает драйвер лишний раз. Он же вернёт IMU пилоту.
     echo "AirMouse: выключен"
     exit 0
 fi
