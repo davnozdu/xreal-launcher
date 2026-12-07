@@ -1,0 +1,552 @@
+/* dpgdc - show DP on the lenses without Pilot by feeding the GDC chain Pilot
+ * leaves running (VO low-delay + line buffer + GDC per eye).
+ *
+ * Pilot's own calls were captured with gdchook (gdc_templates.h):
+ *   NRGdcInit(init[eye])  - warp @+0x21, mesh @+0x2d, weight @+0x39 (u64 phys)
+ *   per frame, both eyes: NRGdcProcess(proc[eye], 0) with
+ *     +0x0c w,h,strideY,strideU,strideV (taken from the frame),
+ *     +0x44/+0x48/+0x4c u32 phys Y/U/V, +0xb9 u64 mesh phys,
+ *     +0x89.. homography (identity in Pilot's static mode)
+ * reset=0 only calls AR_MPI_GDC_ADV_Process (GDC stays started);
+ * reset=1 = Stop + line buffer disable/enable + Process + ResetLineBufferPrs.
+ *
+ * Warp/mesh/weight contents were copied from Pilot's MMZ (gdcdump) into
+ * /usrdata/opt/var/gdc/{warp,mesh,weight}{0,1}.bin; we put them into our own MMZ.
+ *
+ * env: SECS (default 30), RESET1 (first Process per eye with reset=1),
+ *      HOLD (frames held before release, default 2), TMO (GetFrame ms, 100)
+ */
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "gdc_templates.h"
+
+#define LIB "/lib/libdisplayservice.so"
+#define OFF_GETFRAME 0x7928
+#define OFF_FETCH 0x5d08
+#define OFF_GOT_CTX 0x30fd8
+#define GDCDIR "/usrdata/opt/var/gdc/"
+
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
+static uint32_t r32(const uint8_t *b, int o) { uint32_t v; memcpy(&v, b + o, 4); return v; }
+static uint64_t r64(const uint8_t *b, int o) { uint64_t v; memcpy(&v, b + o, 8); return v; }
+static void w32(uint8_t *b, int o, uint32_t v) { memcpy(b + o, &v, 4); }
+static void w64(uint8_t *b, int o, uint64_t v) { memcpy(b + o, &v, 8); }
+
+typedef int (*mmz_alloc_t)(uint64_t *, void **, const char *, const char *, uint32_t);
+
+/* VO-synchronous feeding (Pilot's way): libdisplayservice calls ctx+0x11b8
+ * cb(eye_is_vo0, event, info, 32) from the VO IRQ: event 1 = irq bit5,
+ * 2 = bit0, 4 = bit6 (VO0 registers type 64, VO1 type 33). */
+static volatile int cb_count[2][8];
+static int (*g_proc)(const void *, int);
+static uint8_t g_proc_tpl[2][256];
+static volatile uint32_t g_cur[3];   /* phys Y/U/V of the newest DP frame */
+static volatile uint32_t g_dims[5];
+static volatile int g_have_frame, g_cb_mode, g_cb_event[2] = {-1, -1};
+static volatile int cb_proc_err;
+/* Live GDC control: /tmp/gdc_h lines "eye mode m00 m01 m02 m10 m11 m12 m20 m21 m22"
+ * (eye -1 = both).  Polled at 10 Hz by ctl_thread; vo_cb copies into the param. */
+#include <pthread.h>
+static volatile int g_hmode[2] = {-1, -1}, g_hupd[2];
+static float g_h[2][9];
+static volatile unsigned g_hseq;
+static void *ctl_thread(void *arg) {
+    (void)arg;
+    char last[1024] = "";
+    for (;;) {
+        usleep(100000);
+        FILE *f = fopen("/tmp/gdc_h", "r");
+        if (!f) continue;
+        char buf[1024]; size_t n = fread(buf, 1, sizeof buf - 1, f); fclose(f); buf[n] = 0;
+        if (!strcmp(buf, last)) continue;
+        strcpy(last, buf);
+        char *line = strtok(buf, "\n");
+        while (line) {
+            int e, m, u = 0; float h[9];
+            if (sscanf(line, "%d %d %f %f %f %f %f %f %f %f %f %d", &e, &m, h, h + 1, h + 2, h + 3, h + 4, h + 5, h + 6, h + 7, h + 8, &u) >= 11)
+                for (int k = 0; k < 2; k++) if (e < 0 || e == k) { memcpy(g_h[k], h, sizeof h); g_hmode[k] = m; g_hupd[k] = u; }
+            line = strtok(NULL, "\n");
+        }
+        g_hseq++;
+        printf("ctl: eye0 mode %d [%g %g %g; %g %g %g; %g %g %g]\n", g_hmode[0], g_h[0][0], g_h[0][1], g_h[0][2], g_h[0][3], g_h[0][4], g_h[0][5], g_h[0][6], g_h[0][7], g_h[0][8]);
+    }
+    return NULL;
+}
+/* Live warp-table edit (3DoF test): /tmp/gdc_w = "dx dy" pixels -> every matrix of the
+ * 35x61 block table gets H' = T(dx,dy) * H (row0 += dx*row2, row1 += dy*row2). */
+#define WARP_MATS (35 * 61)
+static float *g_warp_va[2], *g_warp_base[2];
+static int g_warp_n;
+static void warp_apply(const double T[2][9]) {
+    for (int e = 0; e < 2; e++) {
+        if (!g_warp_va[e] || !g_warp_base[e] || g_warp_n < WARP_MATS * 9) continue;
+        for (int m = 0; m < WARP_MATS; m++) {
+            const float *b = g_warp_base[e] + m * 9; float o[9];
+            for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++)
+                o[i * 3 + j] = (float)(T[e][i * 3 + 0] * b[0 * 3 + j] + T[e][i * 3 + 1] * b[1 * 3 + j] + T[e][i * 3 + 2] * b[2 * 3 + j]);
+            memcpy(g_warp_va[e] + m * 9, o, sizeof o);
+        }
+    }
+    __sync_synchronize();
+}
+/* 3DoF: pose from /dev/shm/xreal_pose (phost POSED).  Display pixel p shows the
+ * world-locked virtual-screen pixel s = A * M^T * A^-1 * p, M = R_now^T * R_ref,
+ * A = [f 0 -cx; 0 -f -cy; 0 0 -1] (camera looks along -Z, Y up).  The table maps
+ * display -> source, so every matrix becomes T * H (T also carries zoom / shift).
+ * Control /tmp/gdc_w: "dx dy [zoom [f [sx sy sz]]]"; touch /tmp/pose_recenter. */
+#include <math.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include "xreal_pose.h"
+static double g_ctl_dx, g_ctl_dy, g_zoom = 1.0, g_f = 1101.5, g_sgn[3] = {1, 1, 1};
+static int g_3dof, g_conv;
+static double g_tau = 1.2;   /* smooth follow time constant, s (0 = world-locked) */
+static void qmat(const double q[4], double R[9]) { /* x y z w -> rotation matrix */
+    double x = q[0], y = q[1], z = q[2], w = q[3];
+    R[0] = 1 - 2 * (y * y + z * z); R[1] = 2 * (x * y - w * z);     R[2] = 2 * (x * z + w * y);
+    R[3] = 2 * (x * y + w * z);     R[4] = 1 - 2 * (x * x + z * z); R[5] = 2 * (y * z - w * x);
+    R[6] = 2 * (x * z - w * y);     R[7] = 2 * (y * z + w * x);     R[8] = 1 - 2 * (x * x + y * y);
+}
+static void mul3(const double *a, const double *b, double *o) {
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) o[i * 3 + j] = a[i * 3] * b[j] + a[i * 3 + 1] * b[3 + j] + a[i * 3 + 2] * b[6 + j];
+}
+static void build_T(const double *Mt /* M^T or NULL */, double T[9]) {
+    const double cx = 960, cy = 540, f = g_f;
+    double A[9] = {f, 0, -cx, 0, -f, -cy, 0, 0, -1};
+    double Ai[9] = {1 / f, 0, -cx / f, 0, -1 / f, cy / f, 0, 0, -1};
+    double I[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}, t1[9], R[9];
+    mul3(A, Mt ? Mt : I, t1); mul3(t1, Ai, R);
+    /* zoom about centre in source space + manual shift: Z = [1/z 0 cx(1-1/z)+dx; ...] */
+    double iz = 1.0 / g_zoom;
+    double Z[9] = {iz, 0, cx * (1 - iz) + g_ctl_dx, 0, iz, cy * (1 - iz) + g_ctl_dy, 0, 0, 1};
+    mul3(Z, R, T);
+}
+static void *pose_thread(void *arg) {
+    (void)arg;
+    struct xreal_pose_shm *sh = NULL;
+    double Rref[9]; int have_ref = 0; unsigned n = 0;
+    for (;;) {
+        usleep(4000);
+        if (!g_3dof) continue;
+        { /* follow speed from the launcher config, re-read every second:
+           * follow_mode=0 world-locked / 1 follow (default); follow_tau=seconds (default 1.2) */
+            static unsigned tick; static time_t mt;
+            if ((tick++ % 250) == 0) {
+                struct stat st;
+                if (!stat("/usrdata/xreal_launcher.conf", &st) && st.st_mtime != mt) {
+                    mt = st.st_mtime;
+                    FILE *cf = fopen("/usrdata/xreal_launcher.conf", "r");
+                    if (cf) {
+                        char l[128]; int mode = 1; double tau = 1.2;
+                        while (fgets(l, sizeof l, cf)) {
+                            if (!strncmp(l, "follow_mode=", 12)) mode = atoi(l + 12);
+                            else if (!strncmp(l, "follow_tau=", 11)) tau = atof(l + 11);
+                        }
+                        fclose(cf);
+                        if (tau < 0.05) tau = 0.05; if (tau > 10) tau = 10;
+                        g_tau = mode ? tau : 0;
+                        printf("3dof: follow_mode %d tau %.2f s\n", mode, tau);
+                    }
+                }
+            }
+        }
+        if (!sh) {
+            int fd = open("/dev/shm/xreal_pose", O_RDONLY);
+            if (fd < 0) { usleep(200000); continue; }
+            sh = mmap(0, 4096, PROT_READ, MAP_SHARED, fd, 0); close(fd);
+            if (sh == MAP_FAILED) { sh = NULL; continue; }
+            printf("3dof: pose shm attached\n");
+        }
+        double q[4]; uint32_t s1, s2;
+        do { s1 = sh->seq; __sync_synchronize(); for (int i = 0; i < 4; i++) q[i] = sh->q[i]; __sync_synchronize(); s2 = sh->seq; } while (s1 != s2 || (s1 & 1));
+        if (!sh->valid || sh->packets < 3000) continue;   /* let the filter settle on gravity first */
+        q[0] *= g_sgn[0]; q[1] *= g_sgn[1]; q[2] *= g_sgn[2];
+        double R[9]; qmat(q, R);
+        if (!have_ref || access("/tmp/pose_recenter", F_OK) == 0) { memcpy(Rref, R, sizeof R); have_ref = 1; unlink("/tmp/pose_recenter"); printf("3dof: recentered\n"); }
+        if (g_tau > 0) { /* smooth follow: reference slerps toward the current head pose */
+            static double last; struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+            double now = ts.tv_sec + ts.tv_nsec * 1e-9, dt = last > 0 ? now - last : 0; last = now;
+            double a = 1 - exp(-dt / g_tau);
+            /* relative rotation D = Rref^T R, scaled by a (axis-angle), Rref = Rref * D^a */
+            double Rrt[9], D[9];
+            for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) Rrt[i * 3 + j] = Rref[j * 3 + i];
+            mul3(Rrt, R, D);
+            double c = (D[0] + D[4] + D[8] - 1) / 2; if (c > 1) c = 1; if (c < -1) c = -1;
+            double ang = acos(c);
+            if (ang > 1e-6) {
+                double ax = D[7] - D[5], ay = D[2] - D[6], az = D[3] - D[1], n2 = sqrt(ax * ax + ay * ay + az * az);
+                if (n2 > 1e-9) {
+                    ax /= n2; ay /= n2; az /= n2;
+                    double t = ang * a, ct = cos(t), st = sin(t), vt = 1 - ct;
+                    double S[9] = {ct + ax * ax * vt, ax * ay * vt - az * st, ax * az * vt + ay * st,
+                                   ay * ax * vt + az * st, ct + ay * ay * vt, ay * az * vt - ax * st,
+                                   az * ax * vt - ay * st, az * ay * vt + ax * st, ct + az * az * vt};
+                    double nr[9]; mul3(Rref, S, nr); memcpy(Rref, nr, sizeof nr);
+                }
+            }
+        }
+        double Rt[9], M[9], Mt[9];
+        for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) Rt[i * 3 + j] = R[j * 3 + i];
+        if (g_conv & 1) { double Rrt[9]; for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) Rrt[i * 3 + j] = Rref[j * 3 + i]; mul3(R, Rrt, M); }
+        else mul3(Rt, Rref, M);
+        if (g_conv & 4) { /* head frame X right, Y forward, Z up -> camera X right, Y up, Z back */
+            static const double P[9] = {1, 0, 0, 0, 0, 1, 0, -1, 0};
+            double t1[9], Pt[9]; for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) Pt[i * 3 + j] = P[j * 3 + i];
+            mul3(P, M, t1); mul3(t1, Pt, M);
+        }
+        if (g_conv & 2) { double t[9]; memcpy(t, M, sizeof t); for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) M[i * 3 + j] = t[j * 3 + i]; }
+        for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) Mt[i * 3 + j] = M[j * 3 + i];
+        double T[9], TT[2][9];
+        build_T(Mt, T);
+        if (g_conv & 8) { /* affine: shift of the centre + in-plane rotation, no perspective row */
+            const double cx = 960, cy = 540, e = 1.0;
+            double p0[2], px[2], py[2];
+            #define MAP(x, y, o) do { double w_ = T[6] * (x) + T[7] * (y) + T[8]; o[0] = (T[0] * (x) + T[1] * (y) + T[2]) / w_; o[1] = (T[3] * (x) + T[4] * (y) + T[5]) / w_; } while (0)
+            MAP(cx, cy, p0); MAP(cx + e, cy, px); MAP(cx, cy + e, py);
+            double a = atan2(px[1] - p0[1], px[0] - p0[0]);
+            if (g_conv & 16) a = 0; else if (g_conv & 32) a = -a;
+            double c = cos(a), sn = sin(a);
+            double iz = 1.0 / g_zoom;
+            /* x_src = iz*Rot(a)*(x - c) + p0 */
+            T[0] = iz * c; T[1] = -iz * sn; T[2] = p0[0] - iz * (c * cx - sn * cy);
+            T[3] = iz * sn; T[4] = iz * c;  T[5] = p0[1] - iz * (sn * cx + c * cy);
+            T[6] = 0; T[7] = 0; T[8] = 1;
+            (void)py;
+        }
+        memcpy(TT[0], T, sizeof T); memcpy(TT[1], T, sizeof T);
+        warp_apply(TT);
+        if ((++n % 125) == 0) {
+            printf("3dof: q %.3f %.3f %.3f %.3f conv %d M [%.3f %.3f %.3f; %.3f %.3f %.3f; %.3f %.3f %.3f] T/T22 [%.3f %.3f %.1f; %.3f %.3f %.1f; %.2e %.2e]\n",
+                   q[0], q[1], q[2], q[3], g_conv, M[0], M[1], M[2], M[3], M[4], M[5], M[6], M[7], M[8],
+                   T[0] / T[8], T[1] / T[8], T[2] / T[8], T[3] / T[8], T[4] / T[8], T[5] / T[8], T[6] / T[8], T[7] / T[8]);
+            FILE *rf = fopen("/tmp/pose_ref", "w"); if (rf) { fprintf(rf, "%f %f %f %f %f %f %f %f %f\n", Rref[0], Rref[1], Rref[2], Rref[3], Rref[4], Rref[5], Rref[6], Rref[7], Rref[8]); fclose(rf); }
+        }
+    }
+    return NULL;
+}
+static void *warp_thread(void *arg) {
+    (void)arg; char last[128] = "";
+    for (;;) {
+        usleep(50000);
+        FILE *f = fopen("/tmp/gdc_w", "r"); char line[128] = "";
+        if (!f) continue;
+        if (!fgets(line, sizeof line, f)) line[0] = 0;
+        fclose(f);
+        if (!strcmp(line, last)) continue;
+        strcpy(last, line);
+        double dx = 0, dy = 0, z = 1, fl = g_f, sg[3] = {g_sgn[0], g_sgn[1], g_sgn[2]};
+        int cv = g_conv; double tau = g_tau;
+        sscanf(line, "%lf %lf %lf %lf %lf %lf %lf %d %lf", &dx, &dy, &z, &fl, &sg[0], &sg[1], &sg[2], &cv, &tau);
+        g_conv = cv; g_tau = tau;
+        g_ctl_dx = dx; g_ctl_dy = dy; g_zoom = z > 0.1 ? z : 1; g_f = fl; memcpy(g_sgn, sg, sizeof sg);
+        if (!g_3dof) { double T[9], TT[2][9]; build_T(NULL, T); memcpy(TT[0], T, sizeof T); memcpy(TT[1], T, sizeof T); warp_apply(TT); }
+        printf("warp: shift %g %g zoom %g f %g sign %g %g %g\n", dx, dy, g_zoom, g_f, g_sgn[0], g_sgn[1], g_sgn[2]);
+    }
+    return NULL;
+}
+static int vo_cb(int is_vo0, int event, void *info, int size) {
+    (void)info; (void)size;
+    int vo = is_vo0 ? 0 : 1;
+    if (event >= 0 && event < 8) cb_count[vo][event]++;
+    if (!g_cb_mode || !g_have_frame) return 0;
+    if (g_cb_event[vo] >= 0 && event != g_cb_event[vo]) return 0;
+    int eye = vo;  /* VO0 = eye0 (gdc1), VO1 = eye1 (gdc0) */
+    uint8_t *p = g_proc_tpl[eye];
+    w32(p, 0x0c, g_dims[0]); w32(p, 0x10, g_dims[1]);
+    w32(p, 0x14, g_dims[2]); w32(p, 0x18, g_dims[3]); w32(p, 0x1c, g_dims[4]);
+    w32(p, 0x44, g_cur[0]); w32(p, 0x48, g_cur[1]); w32(p, 0x4c, g_cur[2]);
+    if (g_hmode[eye] >= 0) { w32(p, 0x85, (uint32_t)g_hmode[eye]); memcpy(p + 0x89, (const void *)g_h[eye], 36); p[0x84] = (uint8_t)g_hupd[eye]; }
+    if (g_proc(p, 0)) cb_proc_err++;
+    return 0;
+}
+
+static void *g_last_va; static long g_last_sz;
+static uint64_t load_mmz(mmz_alloc_t alloc, const char *name) {
+    char path[128];
+    snprintf(path, sizeof(path), GDCDIR "%s.bin", name);
+    FILE *f = fopen(path, "rb");
+    if (!f) { printf("missing %s\n", path); return 0; }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint64_t pa = 0;
+    void *va = NULL;
+    int rc = alloc(&pa, &va, name, NULL, (uint32_t)sz);
+    if (rc || !va) { printf("MmzAlloc %s rc=%x\n", name, rc); fclose(f); return 0; }
+    size_t n = fread(va, 1, sz, f);
+    fclose(f);
+    printf("%s: %ld bytes -> pa %llx (read %zu)\n", name, sz, (unsigned long long)pa, n);
+    g_last_va = va; g_last_sz = sz;
+    return pa;
+}
+
+#include <fcntl.h>
+#include <sys/ioctl.h>
+/* Electrochromic lens dimming, same ioctls as xreal-launcher hw_set_ec().
+ * Without Pilot the lenses boot in an uneven state (left dark, right clear). */
+static int ec_level(void) {
+    const char *e = getenv("EC");
+    if (e) return atoi(e);
+    int lvl = 253;
+    FILE *f = fopen("/usrdata/xreal_launcher.conf", "r");
+    if (f) { char l[128]; while (fgets(l, sizeof l, f)) if (!strncmp(l, "dimming=", 8)) lvl = atoi(l + 8); fclose(f); }
+    return lvl;
+}
+static int set_ec(int duty) {
+    if (duty < 1) duty = 1; if (duty > 253) duty = 253;
+    int fd = open("/dev/ec", O_RDWR);
+    if (fd < 0) return -1;
+    uint8_t cmd[2] = {(uint8_t)duty, 1};
+    int r1 = ioctl(fd, 0x40026502UL, cmd), r2 = ioctl(fd, 0x40026503UL, cmd);
+    close(fd);
+    return (r1 == 0 && r2 == 0) ? 0 : -1;
+}
+int main(void) {
+    { pthread_t th; pthread_create(&th, NULL, ctl_thread, NULL); pthread_detach(th); }
+    { int lv = ec_level(); printf("EC both lenses %d rc=%d\n", lv, set_ec(lv)); }
+    setvbuf(stdout, NULL, _IONBF, 0);
+    void *lib = dlopen(LIB, RTLD_NOW | RTLD_GLOBAL);
+    if (!lib) { printf("dlopen: %s\n", dlerror()); return 2; }
+    int (*get)(void *, int) = dlsym(lib, "NRDpGetFrame");
+    int (*rel)(void *) = dlsym(lib, "NRDpReleaseFrame");
+    int (*irq)(int) = dlsym(lib, "NRDpSetDataInterruptEnable");
+    int (*gdc_init)(const void *) = dlsym(lib, "NRGdcInit");
+    int (*gdc_proc)(const void *, int) = dlsym(lib, getenv("DOB") ? "NRGdcProcessDiscardOnBusy" : "NRGdcProcess");
+    int (*sys_init)(void) = dlsym(lib, "AR_MPI_SYS_Init");
+    mmz_alloc_t alloc = (mmz_alloc_t)dlsym(lib, "AR_MPI_SYS_MmzAlloc");
+    if (!get || !rel || !irq || !gdc_init || !gdc_proc || !alloc) { printf("missing symbols\n"); return 2; }
+
+    uint8_t *base = (uint8_t *)get - OFF_GETFRAME;
+    if (r32(base + OFF_GETFRAME, 0) != 0xa9be7bfd || r32(base + OFF_FETCH, 0) != 0xd10803ff) {
+        printf("unexpected libdisplayservice build, abort\n");
+        return 3;
+    }
+    uint8_t *ctx = **(uint8_t ***)(base + OFF_GOT_CTX);
+    if (!ctx) { printf("no ctx\n"); return 4; }
+    if (sys_init) printf("AR_MPI_SYS_Init rc=%d\n", sys_init());
+
+    uint8_t init[2][sizeof(tpl_init0)], proc[2][sizeof(tpl_proc0)];
+    memcpy(init[0], tpl_init0, sizeof(tpl_init0));
+    memcpy(init[1], tpl_init1, sizeof(tpl_init1));
+    memcpy(proc[0], tpl_proc0, sizeof(tpl_proc0));
+    memcpy(proc[1], tpl_proc1, sizeof(tpl_proc1));
+    for (int e = 0; e < 2; e++) {
+        char n[16];
+        snprintf(n, sizeof(n), "warp%d", e);
+        uint64_t warp = load_mmz(alloc, n);
+        g_warp_va[e] = (float *)g_last_va; g_warp_n = (int)(g_last_sz / 4);
+        g_warp_base[e] = malloc(g_last_sz); if (g_warp_base[e] && g_last_va) memcpy(g_warp_base[e], g_last_va, g_last_sz);
+        snprintf(n, sizeof(n), "mesh%d", e);
+        uint64_t mesh = load_mmz(alloc, n);
+        snprintf(n, sizeof(n), "weight%d", e);
+        uint64_t weight = load_mmz(alloc, n);
+        if (!warp || !mesh || !weight) return 5;
+        w64(init[e], 0x21, warp);
+        w64(init[e], 0x2d, mesh);
+        w64(init[e], 0x39, weight);
+        w64(proc[e], 0xb9, mesh);
+        if (!getenv("HOMOGRAPHY")) {
+            /* Pilot's warm-up frames use homography mode (+0x85 = 1) with a degenerate
+             * matrix -> black.  Its real low-delay frames use the warp table: GDC regs
+             * +0x60 bit0 = 0 and +0x64 = warp phys.  Select warp mode. */
+            w32(proc[e], 0x85, 0);
+        }
+    }
+
+    /* frame source without VO init (same trick as dpgrab) */
+    if (!getenv("OWNER")) {
+        *(uint32_t *)(ctx + 0x1180) = 1;
+        *(void **)(ctx + 0x1590) = base + OFF_FETCH;
+    }
+
+    for (int o = 0; o < 0x40; o += 16) {
+        printf("ctx11c0 +%02x:", o);
+        for (int i = 0; i < 16; i++) printf(" %02x", ctx[0x11c0 + o + i]);
+        printf("\n");
+    }
+    if (getenv("CTXFILE")) { /* overwrite ctx+0x11c0 with Pilot's bytes */
+        FILE *cf = fopen(getenv("CTXFILE"), "rb");
+        if (cf) { size_t n = fread(ctx + 0x11c0, 1, 0x40, cf); fclose(cf); printf("ctx11c0 from file: %zu bytes\n", n); }
+    }
+    if (getenv("VOFLAG")) {
+        /* libmpi_vo keeps a per-process "dev enabled" flag (g_vo_wrapper + dev*0x1c1f8 + 0x1c);
+         * VO was enabled by Pilot's process, so ours says "not enabled" (0x800f8108)
+         * and never reaches the driver. */
+        void *vo = dlopen("/usr/lib/libmpi_vo.so", RTLD_NOW | RTLD_GLOBAL);
+        uint8_t *g = vo ? dlsym(vo, "g_vo_wrapper") : NULL;
+        int (*dis_lb)(int) = vo ? dlsym(vo, "AR_MPI_VO_DisableLineBuffer") : NULL;
+        if (g && dis_lb) {
+            dis_lb(7); /* invalid dev: only runs the wrapper's lazy init */
+            for (int d = 0; d < 2; d++) {
+                uint8_t *dc = g + (size_t)d * 0x1c1f8;
+                printf("vo dev%d: inited=%u fd=%d enabled=%u -> 1\n", d, *(uint32_t *)g, *(int32_t *)(dc + 0x18), *(uint32_t *)(dc + 0x1c));
+                *(uint32_t *)(dc + 0x1c) = 1;
+            }
+        } else printf("g_vo_wrapper not found\n");
+    }
+    for (int e = 0; e < 2; e++) printf("NRGdcInit(%d) rc=%d\n", e, gdc_init(init[e]));
+    int owner = getenv("OWNER") != NULL;
+    if (owner) {
+        /* Pilot-free boot: do exactly what Pilot does (captured by gdchook):
+         * NRGdcInit x2 (done above) -> NRDisplayConfigService({4,0x280,1}) ->
+         * two warm-up NRGdcProcess per eye on a 64x36 dummy -> DP frame loop.
+         * Pilot never calls NRDpSetDataInterruptEnable. */
+        int (*conf)(const uint32_t *) = dlsym(lib, "NRDisplayConfigService");
+        uint32_t cfg[3] = {4, 0x280, 1};
+        if (getenv("CFG1")) cfg[1] = atoi(getenv("CFG1"));
+        if (getenv("CFG2")) cfg[2] = atoi(getenv("CFG2"));
+        int rc = conf(cfg);
+        printf("NRDisplayConfigService(%u,%u,%u) rc=%d vo_ready=%u fetch=%p\n", cfg[0], cfg[1], cfg[2], rc,
+               *(uint32_t *)(ctx + 0x1180), *(void **)(ctx + 0x1590));
+        if (rc) _exit(6);
+        int (*setcb)(void *, void *, void *, int) = dlsym(lib, "NRDisplaySetCallback");
+        g_proc = gdc_proc;
+        memcpy(g_proc_tpl[0], proc[0], sizeof(tpl_proc0));
+        memcpy(g_proc_tpl[1], proc[1], sizeof(tpl_proc1));
+        g_cb_mode = getenv("CBMODE") != NULL;
+        if (getenv("CBEV0")) g_cb_event[0] = atoi(getenv("CBEV0"));
+        if (getenv("CBEV1")) g_cb_event[1] = atoi(getenv("CBEV1"));
+        if (setcb) printf("NRDisplaySetCallback rc=%d (cbmode %d ev %d/%d)\n", setcb((void *)vo_cb, NULL, NULL, 1), g_cb_mode, g_cb_event[0], g_cb_event[1]);
+        if (!*(void **)(ctx + 0x1590)) *(void **)(ctx + 0x1590) = base + OFF_FETCH;
+        uint64_t dpa = 0; void *dva = NULL;
+        if (alloc(&dpa, &dva, "DummyYUV", NULL, 4096) || !dva) { printf("dummy alloc failed\n"); _exit(7); }
+        /* proper 64x36 YUV420P black: Y 64*36 at 0, U 32*18 at 2304, V at 2880 */
+        memset(dva, 0x10, 2304);
+        memset((uint8_t *)dva + 2304, 0x80, 4096 - 2304);
+        const unsigned char *dt[2][2] = {{tpl_dummy1_e0, tpl_dummy1_e1}, {tpl_dummy2_e0, tpl_dummy2_e1}};
+        for (int n = 0; n < 2; n++)
+            for (int e = 0; e < 2; e++) {
+                uint8_t d[sizeof(tpl_dummy1_e0)];
+                memcpy(d, dt[n][e], sizeof(d));
+                memset(d + 0x50, 0, 0x34);   /* Pilot's own pointers: not read by the lib */
+                w32(d, 0x44, (uint32_t)dpa);
+                w32(d, 0x48, (uint32_t)dpa + 2304);
+                w32(d, 0x4c, (uint32_t)dpa + 2880);
+                w32(d, 0x14, 64); w32(d, 0x18, 32); w32(d, 0x1c, 32); /* strides */
+                if (!getenv("HOMOGRAPHY")) w32(d, 0x85, 0);  /* warp mode, same as real frames */
+                w64(d, 0xb9, r64(proc[e], 0xb9));
+                printf("warm-up %d eye %d rc=%d\n", n, e, gdc_proc(d, 0));
+            }
+        if (!getenv("NOPIPE")) {
+            /* Pilot's NRDisplaySetPipelineInfo: restarts VO with the real config
+             * (log: "update vo config: 1920x1080@120 ... restart_vo_and_vi ... resume gdc0/1") */
+            int (*pipe)(void *) = dlsym(lib, "NRDisplaySetPipelineInfo");
+            static uint8_t pi[0xa0];
+            memset(pi, 0, sizeof pi);
+            w32(pi, 0x40, getenv("PIPE40") ? atoi(getenv("PIPE40")) : 4);
+            w32(pi, 0x44, 1);
+            static const uint8_t tail[] = {0x01, 0x02, 0, 0, 0, 0x01, 0, 0, 0, 0, 0, 0, 0, 0x80, 0x02, 0, 0, 0x01, 0, 0};
+            memcpy(pi + 0x80, tail, sizeof tail);
+            printf("NRDisplaySetPipelineInfo rc=%d\n", pipe ? pipe(pi) : -99);
+        }
+    }
+    if (!owner && !getenv("NOLINES64")) {
+        /* Pilot's param blocks have lines64 = 1 at eye+0x1bc (set_gdc_lines64_param);
+         * our process guessed 0 from VO, which mismatches the running VO line buffer. */
+        for (int e = 0; e < 2; e++) {
+            uint32_t *l64 = (uint32_t *)(base + 0x318a0 + e * 0x270 + 0x1bc);
+            printf("eye%d lines64 %u -> 1\n", e, *l64);
+            *l64 = 1;
+        }
+    }
+    { pthread_t th; pthread_create(&th, NULL, warp_thread, NULL); pthread_detach(th); }
+    g_3dof = getenv("NO3DOF") == NULL; g_conv = getenv("CONV") ? atoi(getenv("CONV")) : 28; if (getenv("TAU")) g_tau = atof(getenv("TAU"));
+    { pthread_t th; pthread_create(&th, NULL, pose_thread, NULL); pthread_detach(th); }
+    if (getenv("CFGTEST")) {
+        int (*cfg)(void *) = dlsym(lib, "AR_MPI_GDC_ADV_Config");
+        int (*start)(void *) = dlsym(lib, "AR_MPI_GDC_ADV_Start");
+        int (*stop)(int) = dlsym(lib, "AR_MPI_GDC_ADV_Stop");
+        for (int e = 0; e < 2; e++) {
+            uint8_t *blk = base + 0x318a0 + e * 0x270;
+            int id = *(int *)blk;
+            uint32_t *b32 = (uint32_t *)blk;
+            if (!b32[0x14 / 4]) { b32[0x14 / 4] = 1920; b32[0x18 / 4] = 1080; }
+            printf("eye%d in %ux%u out %ux%u\n", e, b32[0x14 / 4], b32[0x18 / 4], b32[0x74 / 4], b32[0x78 / 4]);
+            errno = 0; int crc = cfg(blk); printf("eye%d gdc%d: Config rc=%x errno=%d (%s)\n", e, id, crc, errno, strerror(errno));
+            if (getenv("CFGSTOP")) {
+                printf("  Stop rc=%x\n", stop(id));
+                printf("  Config rc=%x\n", cfg(blk));
+                printf("  Start rc=%x\n", start(blk));
+            }
+        }
+    }
+    if (!owner) printf("NRDpSetDataInterruptEnable(1) rc=%d\n", irq(1));
+    int (*scr)(int) = dlsym(lib, "NRDisplaySetScreenEnableBsp");
+    int (*lum)(int) = dlsym(lib, "NRDisplaySetLuminanceValue");
+    int screen_done = 0;
+
+    int secs = getenv("SECS") ? atoi(getenv("SECS")) : 30;
+    int hold = getenv("HOLD") ? atoi(getenv("HOLD")) : 2;
+    int tmo = getenv("TMO") ? atoi(getenv("TMO")) : 100;
+    if (hold < 0) hold = 0;
+    if (hold > 6) hold = 6;
+    int reset_first = getenv("RESET1") != NULL;
+
+    static uint8_t fr[8][1024] __attribute__((aligned(16)));
+    int ring = hold + 1, head = 0, held = 0;
+    double t0 = now_ms(), last = t0;
+    int frames = 0, fails = 0, perr = 0, window = 0;
+    while (now_ms() - t0 < secs * 1000.0) {
+        uint8_t *f = fr[head];
+        memset(f, 0, 1024);
+        if (get(f, tmo) != 0) { fails++; continue; }
+        if (g_cb_mode) {
+            g_dims[0] = r32(f, 4); g_dims[1] = r32(f, 8); g_dims[2] = r32(f, 0x70); g_dims[3] = r32(f, 0x74); g_dims[4] = r32(f, 0x78);
+            g_cur[0] = (uint32_t)r64(f, 0x28); g_cur[1] = (uint32_t)r64(f, 0x30); g_cur[2] = (uint32_t)r64(f, 0x38);
+            __sync_synchronize();
+            g_have_frame = 1;
+        }
+        for (int e = 0; e < 2 && !g_cb_mode; e++) {
+            uint8_t *p = proc[e];
+            w32(p, 0x0c, r32(f, 4));      /* w */
+            w32(p, 0x10, r32(f, 8));      /* h */
+            w32(p, 0x14, r32(f, 0x70));   /* stride Y */
+            w32(p, 0x18, r32(f, 0x74));   /* stride U */
+            w32(p, 0x1c, r32(f, 0x78));   /* stride V */
+            w32(p, 0x44, (uint32_t)r64(f, 0x28));
+            w32(p, 0x48, (uint32_t)r64(f, 0x30));
+            w32(p, 0x4c, (uint32_t)r64(f, 0x38));
+            int rc = gdc_proc(p, (reset_first && frames == 0) ? 1 : 0);
+            if (rc && perr++ < 5) printf("NRGdcProcess(eye %d) rc=%d frame %d\n", e, rc, frames);
+        }
+        if (frames == 5 && getenv("PDUMP")) {
+            FILE *o = fopen(getenv("PDUMP"), "wb");
+            if (o) { fwrite(base + 0x31690, 1, 0x800, o); fclose(o); printf("param blocks dumped\n"); }
+        }
+        frames++;
+        window++;
+        if (!screen_done && frames == 3 && !getenv("NOSCREEN")) {
+            screen_done = 1;
+            if (scr) printf("NRDisplaySetScreenEnableBsp(1) rc=%d\n", scr(1));
+            { int (*duty)(int) = dlsym(lib, "NRDisplaySetDutyValue"); if (duty) printf("duty rc=%d\n", duty(26)); }
+            if (lum) printf("NRDisplaySetLuminanceValue(%d) rc=%d\n", getenv("LUM") ? atoi(getenv("LUM")) : 500,
+                            lum(getenv("LUM") ? atoi(getenv("LUM")) : 500));
+        }
+        head = (head + 1) % ring;
+        if (held < hold) held++;
+        else rel(fr[head]); /* oldest one: GDC no longer scans it */
+        double t = now_ms();
+        if (t - last >= 5000) {
+            printf("t=%.0fs %.1f fps, fails %d, proc errors %d, cb vo0 e1/2/4 %d/%d/%d vo1 %d/%d/%d cberr %d\n", (t - t0) / 1000, window * 1000.0 / (t - last), fails, perr,
+                   cb_count[0][1], cb_count[0][2], cb_count[0][4], cb_count[1][1], cb_count[1][2], cb_count[1][4], cb_proc_err);
+            last = t;
+            window = 0;
+        }
+    }
+    printf("done: %d frames, %d get fails, %d proc errors\n", frames, fails, perr);
+    /* leave the last frames held: GDC keeps showing the last picture */
+    _exit(0);
+}
