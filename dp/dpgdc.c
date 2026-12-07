@@ -361,16 +361,16 @@ static void vsync_pose_update(int eye) {
             double c = (D[0] + D[4] + D[8] - 1.0) * 0.5; if (c > 1) c = 1; if (c < -1) c = -1;
             double ang_ref = acos(c);
             /* Decompose gaze offset in display frame (Mt = P*D*P^T for conv&4, else D):
-             * 16:9 screen half-FOV is ~21 deg H x 12.25 deg V -> trigger at >28 deg H or >15 deg V. */
+             * 16:9 screen half-FOV is ~21 deg H x 12.25 deg V -> trigger at >25 deg H or >12 deg V. */
             double gx = (g_conv & 4) ? -D[1] : D[2];
             double gy = (g_conv & 4) ? -D[7] : D[5];
             double gz = (g_conv & 4) ?  D[4] : D[8];
             double ang_h = (gz > 0.001) ? atan2(fabs(gx), gz) : 1.57;
             double ang_v = (gz > 0.001) ? atan2(fabs(gy), gz) : 1.57;
-            int out_of_view = (gz <= 0.15) || (ang_ref > 0.49) || (ang_h > 0.49) || (ang_v > 0.26);
+            int out_of_view = (gz <= 0.15) || (ang_ref > 0.44) || (ang_h > 0.44) || (ang_v > 0.21);
 
             if (!anchor_recentering) {
-                if (out_of_view) { /* > ~28 deg H or > ~15 deg V away from screen center */
+                if (out_of_view) { /* > ~25 deg H or > ~12 deg V away from screen center */
                     if (anchor_still_s == 0.0 || !anchor_have_prev) {
                         memcpy(anchor_prev_R, R, sizeof R);
                         anchor_have_prev = 1;
@@ -384,9 +384,10 @@ static void vsync_pose_update(int eye) {
                         double drift = acos(cp);
                         if (drift < 0.12) { /* head stays within +/- 7 deg cone */
                             anchor_still_s += dt;
-                            if (anchor_still_s >= 1.0) {
+                            if (anchor_still_s >= 0.9) {
                                 anchor_recentering = 1;
                                 anchor_still_s = 0.0;
+                                anchor_have_prev = 0;
                                 printf("3dof: anchor auto-recenter (H=%.0f V=%.0f deg)\n",
                                        ang_h * 57.2958, ang_v * 57.2958);
                             }
@@ -402,9 +403,11 @@ static void vsync_pose_update(int eye) {
                 }
             }
             if (anchor_recentering) {
-                if (ang_ref < 0.005) {
+                if (ang_ref < 0.01) {
                     memcpy(Rref, R, sizeof R);
                     anchor_recentering = 0;
+                    anchor_still_s = 0.0;
+                    anchor_have_prev = 0;
                 } else {
                     double a = 1.0 - exp(-dt / 0.16); /* smooth ~0.5 s glide */
                     double ax = D[7] - D[5], ay = D[2] - D[6], az = D[3] - D[1], n2 = sqrt(ax * ax + ay * ay + az * az);
@@ -415,6 +418,9 @@ static void vsync_pose_update(int eye) {
                                        ay * ax * vt + az * st, ct + ay * ay * vt, ay * az * vt - ax * st,
                                        az * ax * vt - ay * st, az * ay * vt + ax * st, ct + az * az * vt};
                         double nr[9]; mul3(Rref, S, nr); memcpy(Rref, nr, sizeof nr);
+                    } else {
+                        memcpy(Rref, R, sizeof R);
+                        anchor_recentering = 0;
                     }
                 }
             }
