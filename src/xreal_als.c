@@ -88,12 +88,12 @@ static int    g_cam_ready = 0;
 
 /* Visual anti-drift state (160x90 grayscale in RAM) */
 #define VW 160
-#define VH 90
-/* IMX681 factory fx=956.2 @ 2016px -> ~607px @ 1280px -> ~75.9px @ 160px */
+#define VH 120 /* 2016x1512 (4:3) scaled by 12.6 */
+/* IMX681 factory fx=956.2 @ 2016px (= res 9 width) -> 75.9 px @ 160 px */
 #define VIS_FX_160 76.0
 #define VIS_SEARCH_X 24
 #define VIS_SEARCH_Y 12
-#define VIS_MIN_LUMA 10.0
+#define VIS_MIN_LUMA 6.0   /* mean Y above black level */
 #define VIS_MIN_GRAD 1.8
 #define VIS_MIN_ZNCC 0.72
 #define VIS_MAX_RATE  0.004  /* 0.23 deg/s (14 deg/min): above that it is not gyro bias */
@@ -130,7 +130,6 @@ static int     g_cur_has_img = 0;
 static struct imu_att g_cur_att, g_prev_att;
 static int     g_cur_imu_ok = 0;
 static int     g_cur_still = 0;
-static int     g_frames_seen = 0;
 static uint64_t g_last_packets = 0;
 
 static struct xreal_pose_shm      *g_pose_shm = NULL;
@@ -338,7 +337,7 @@ static void process_visual_drift(void) {
     double d_pitch_imu = g_cur_att.pitch - g_prev_att.pitch;
     double d_roll_imu = wrap_pi(g_cur_att.roll - g_prev_att.roll);
 
-    if (dt < 4.0 || dt > 60.0 || fabs(d_yaw_imu) >= 0.28) {
+    if (dt < 4.0 || dt > 240.0 || fabs(d_yaw_imu) >= 0.28) {
         publish_drift_shm(0.0f, grad, 0.0f, 0.0f, VIS_R_DT);
         keep_as_prev();
         return;
@@ -442,76 +441,106 @@ static int camera_is_plugged(void) {
     return 1;
 }
 
-static void on_frame(const als_rgb_frame_t *info, uint32_t arg1, uint64_t phy,
-                     int flag, const void *ext, void *handle) {
-    (void)arg1; (void)phy; (void)flag; (void)ext;
-    if (!g_done && info && info->vir_addr) {
-        /* Capture IMU attitude as close as possible to the camera frame */
-        g_cur_imu_ok = read_imu_att(&g_cur_att);
-        g_frames_seen++;
+/* ------------------------------------------------------------------ capture
+ *
+ * What the camera service really delivers (measured on One Pro, 2026-12-07):
+ *   res 2  1280x720 30 fps: CF50-COMPRESSED tiles (flag ext[6]=1) whatever
+ *          NRRgbCameraInitSetCompression says -> the pixels are NOT an image. Only the
+ *          metadata (exp_ns, gain/256) is valid.
+ *   res 9  2016x1512 ~12 fps: uncompressed planar YUV 4:2:2 (Y stride ext[15]); a real
+ *          image, but exp_ns/gain are 0 in this mode.
+ * So light is measured in two stages:
+ *   A) res 2, pixels ignored: wait until auto-exposure settles, lux = K / (exp*gain).
+ *   B) res 9, only when A is pinned at its limit (dark room) or the gyro anti-drift
+ *      needs a picture: Y above the black level gives the scale below "dark room",
+ *      down to complete darkness, and the frame feeds the anti-drift.
+ * LUX_K keeps the old curve (old lux = garbage Y ~90 / (exp*gain)). */
+#define LUX_K          90.0
+#define AE_PIN_EXP_MS  30.0   /* AE limit seen in a dark room: 33.3 ms ... */
+#define AE_PIN_GAIN    2.9    /* ... at 3.0x */
+#define Y_BLACK        24.0   /* ISP black level of res 9 (dark frames sit at 24..26) */
+#define Y_DARK_REF     32.0   /* Y above black at which the dark scale joins the AE scale
+                                * (a dark room lit only by a laptop screen measured 11.5) */
+#define DARK_REUSE_NS  (75ull * 1000000000ull) /* stage B at most every 75 s when pinned */
+#define DRIFT_MIN_NS   (70ull * 1000000000ull) /* anti-drift picture at most every 70 s */
 
-        const uint8_t *y = (const uint8_t *)info->vir_addr;
-        uint32_t w = (info->width >= 320 && info->width <= 4096) ? info->width : 1280;
-        uint32_t h = (info->height >= 240 && info->height <= 3072) ? info->height : 720;
-        uint32_t stride = (info->stride >= w && info->stride <= 8192) ? info->stride : w;
+enum { ST_META = 0, ST_IMAGE = 1 };
+static volatile int g_stage = ST_META;
+static int    g_st_frames = 0;
+static uint32_t g_last_exp_ns = 0, g_last_gain = 0;
+static int    g_stable = 0;
+static double g_img_mean = 0.0, g_img_p2 = 0.0;
+static double g_dark_factor = 1.0;     /* last stage-B dark factor (0.03..1) */
+static uint64_t g_dark_at_ns = 0;      /* when it was measured */
 
-        /* Single pass: build 160x90 grayscale in RAM AND compute Y_mean */
-        uint64_t total_sum = 0;
-        uint32_t sx = w / VW;
-        uint32_t sy = h / VH;
-        if (sx < 1) sx = 1;
-        if (sy < 1) sy = 1;
-        for (int gy = 0; gy < VH; gy++) {
-            uint32_t by = (uint32_t)gy * sy;
-            uint8_t *dst = g_cur_img + gy * VW;
-            for (int gx = 0; gx < VW; gx++) {
-                uint32_t bx = (uint32_t)gx * sx;
-                /* 2x2 sub-sample inside each 8x8 cell (even X safe for NV12/YUYV) */
-                uint32_t x0 = bx & ~1u;
-                uint32_t x1 = (bx + sx / 2) & ~1u;
-                uint32_t y0 = by;
-                uint32_t y1 = by + sy / 2;
-                uint32_t v = (uint32_t)y[y0 * stride + x0] + (uint32_t)y[y0 * stride + x1] +
-                             (uint32_t)y[y1 * stride + x0] + (uint32_t)y[y1 * stride + x1];
-                uint8_t px = (uint8_t)(v >> 2);
-                dst[gx] = px;
-                total_sum += px;
-            }
-        }
-        g_cur_has_img = 1;
-
-        double ym = (double)total_sum / (double)(VW * VH);
-        /* Only 2 start-up frames are dropped (patched camera service), so auto-exposure may
-         * not have settled: a clipped (Y>235) or black (Y<4) frame does not carry a usable
-         * exposure ratio. Wait for a later frame, but never more than 6. */
-        if ((ym > 235.0 || ym < 4.0) && g_frames_seen < 6) {
-            if (g_rel_frame) g_rel_frame(handle);
-            return;
-        }
-        double exp_ms = info->exp_ns > 0 ? (double)info->exp_ns / 1000000.0 : 33.3;
+static void meta_frame(const als_rgb_frame_t *info) {
+    /* AE needs ~8 frames from a cold start; settled = same exp & gain 3 frames running */
+    if (info->exp_ns == g_last_exp_ns && info->gain == g_last_gain) g_stable++;
+    else g_stable = 0;
+    g_last_exp_ns = info->exp_ns;
+    g_last_gain = info->gain;
+    g_st_frames++;
+    if ((g_st_frames >= 4 && g_stable >= 2) || g_st_frames >= 24) {
+        double exp_ms = info->exp_ns > 0 ? (double)info->exp_ns / 1e6 : 33.3;
         double gain_x = info->gain > 0 ? (double)info->gain / 256.0 : 1.0;
-        if (exp_ms < 0.05) exp_ms = 0.05;
+        if (exp_ms < 0.02) exp_ms = 0.02;
         if (gain_x < 0.25) gain_x = 0.25;
-        double lux = (ym < 1.0 ? 1.0 : ym) / (exp_ms * gain_x);
-
-        /* Map log2(lux) from [-1.0 (dark room, ~0.5 lux), +5.3 (daylight, ~40 lux)] -> OLED [160..500] (32%..100%) */
-        double ev = log(lux) / 0.6931471805599453;
-        double t = (ev - (-1.0)) / (5.3 - (-1.0));
-        if (t < 0.0) t = 0.0;
-        if (t > 1.0) t = 1.0;
-        int target = 160 + (int)(t * 340.0 + 0.5);
-        g_target = clamp_int(((target + 5) / 10) * 10, 160, 500);
-        g_lux = lux;
-        g_ym = ym;
         g_exp_ms = exp_ms;
         g_gain_x = gain_x;
-        __sync_synchronize(); /* publish results before the flag (ARM64 is weakly ordered) */
+        __sync_synchronize();
         g_done = 1;
+    }
+}
+
+static void image_frame(const als_rgb_frame_t *info, const uint32_t *ext) {
+    /* res 9 AE needs a few frames too; take the 6th */
+    if (++g_st_frames < 6) return;
+    if (ext && ext[6] != 0) return; /* compressed: not an image */
+    g_cur_imu_ok = read_imu_att(&g_cur_att);
+    const uint8_t *y = (const uint8_t *)info->vir_addr;
+    uint32_t w = info->width, h = info->height;
+    uint32_t st = (ext && ext[15] >= w && ext[15] <= 8192) ? ext[15] : w;
+    if (w < VW || h < VH) return;
+    /* Uniform scale (keeps the 4:3 aspect and fx): 2016x1512 -> 160x120, 2x2 taps/cell */
+    double sx = (double)w / VW, sy = (double)h / VH;
+    uint32_t hist[256];
+    memset(hist, 0, sizeof(hist));
+    uint64_t sum = 0;
+    for (int gy = 0; gy < VH; gy++) {
+        uint32_t y0 = (uint32_t)(gy * sy), y1 = (uint32_t)(gy * sy + sy * 0.5);
+        if (y1 >= h) y1 = h - 1;
+        uint8_t *dst = g_cur_img + gy * VW;
+        for (int gx = 0; gx < VW; gx++) {
+            uint32_t x0 = (uint32_t)(gx * sx), x1 = (uint32_t)(gx * sx + sx * 0.5);
+            if (x1 >= w) x1 = w - 1;
+            uint32_t v = (uint32_t)y[y0 * st + x0] + y[y0 * st + x1] + y[y1 * st + x0] + y[y1 * st + x1];
+            uint8_t px = (uint8_t)(v >> 2);
+            dst[gx] = px;
+            hist[px]++;
+            sum += px;
+        }
+    }
+    uint32_t n = VW * VH, acc = 0;
+    int p2 = 0;
+    for (int i = 0; i < 256; i++) { acc += hist[i]; if (acc >= n / 50) { p2 = i; break; } }
+    g_img_mean = (double)sum / n;
+    g_img_p2 = p2;
+    g_cur_has_img = 1;
+    __sync_synchronize();
+    g_done = 1;
+}
+
+static void on_frame(const als_rgb_frame_t *info, uint32_t arg1, uint64_t phy,
+                     int flag, const void *ext, void *handle) {
+    (void)arg1; (void)phy; (void)flag;
+    if (!g_done && info && info->vir_addr) {
+        if (g_stage == ST_META) meta_frame(info);
+        else image_frame(info, (const uint32_t *)ext);
     }
     if (g_rel_frame) g_rel_frame(handle);
 }
 
-static int cam_init(void) {
+static int cam_init(int res) {
     if (g_cam_ready) return 0;
     if (!camera_is_plugged()) return -2;
     if (!pCreate) {
@@ -530,8 +559,8 @@ static int cam_init(void) {
     }
     if (pCreate() != 0) return -1;
     pSetCb((void *)on_frame);
-    pSetRes(2);  /* 1280x720 30fps */
-    pSetComp(0); /* uncompressed NV12/YUV in RAM */
+    pSetRes(res);
+    pSetComp(0);
     g_cam_ready = 1;
     return 0;
 }
@@ -541,43 +570,92 @@ static void cam_deinit(void) {
     g_cam_ready = 0;
 }
 
-static int do_probe(char *out, size_t out_sz, int do_vis) {
-    if (!camera_is_plugged()) {
-        cam_deinit();
-        return -2;
-    }
-    if (cam_init() != 0) return -1;
-
+/* One camera session: 0 ok, -1 failed/timeout, -2 no camera */
+static int run_stage(int stage, int res, int timeout_ms) {
+    if (!camera_is_plugged()) { cam_deinit(); return -2; }
+    g_stage = stage;
     g_done = 0;
-    g_cur_has_img = 0;
-    g_cur_imu_ok = 0;
-    g_cur_still = 0;
-    g_frames_seen = 0;
-    g_target = -1;
-    if (pStart() != 0) {
-        cam_deinit();
-        return -1;
-    }
-    for (int i = 0; i < 60 && !g_done; i++) usleep(20000);
+    g_st_frames = 0;
+    g_stable = 0;
+    g_last_exp_ns = g_last_gain = 0;
+    if (stage == ST_IMAGE) { g_cur_has_img = 0; g_cur_imu_ok = 0; g_cur_still = 0; }
+    __sync_synchronize();
+    int rc = cam_init(res);
+    if (rc != 0) return rc;
+    if (pStart() != 0) { cam_deinit(); return -1; }
+    for (int i = 0; i < timeout_ms / 20 && !g_done; i++) usleep(20000);
     pStop();
     cam_deinit(); /* always release rgbClientServer so other apps / restarts never hit ret:5 */
-
-    if (!g_done) return -1;
     __sync_synchronize();
-    if (do_vis) {
-        /* Head still around the frame? Compare the frame-time attitude with a fresh one
-         * taken now (after stop/release, typically 50-300 ms later). */
-        struct imu_att now_att;
-        if (g_cur_imu_ok && read_imu_att(&now_att) && now_att.mono_ns > g_cur_att.mono_ns) {
-            double dt = (double)(now_att.mono_ns - g_cur_att.mono_ns) * 1e-9;
-            double dang = fabs(wrap_pi(now_att.yaw - g_cur_att.yaw)) +
-                          fabs(now_att.pitch - g_cur_att.pitch) +
-                          fabs(wrap_pi(now_att.roll - g_cur_att.roll));
-            if (dt >= 0.02 && dt <= 1.0 && dang / dt < VIS_STILL_RATE) g_cur_still = 1;
-        }
-        process_visual_drift();
-    }
+    return g_done ? 0 : -1;
+}
 
+static int target_for_lux(double lux) {
+    /* AE scale (as calibrated by the user): log2 lux -1.0 .. 5.3 -> 160..500 (32..100%).
+     * Below it, only reachable through stage B: log2 lux -3 .. -1 -> 100..160 (20..32%). */
+    double ev = log(lux > 1e-6 ? lux : 1e-6) / 0.6931471805599453;
+    double target;
+    if (ev >= -1.0) {
+        double t = (ev + 1.0) / 6.3;
+        if (t > 1.0) t = 1.0;
+        target = 160.0 + t * 340.0;
+    } else {
+        double t = (ev + 3.0) / 2.0;
+        if (t < 0.0) t = 0.0;
+        target = 100.0 + t * 60.0;
+    }
+    return clamp_int((((int)(target + 0.5) + 5) / 10) * 10, 100, 500);
+}
+
+static uint64_t g_drift_at_ns = 0;
+
+static int do_probe(char *out, size_t out_sz, int daemon) {
+    g_target = -1;
+    g_ym = -1.0;
+    int rc = run_stage(ST_META, 2, 1400);
+    if (rc != 0) return rc;
+    double e = g_exp_ms * g_gain_x;
+    double lux = LUX_K / e;
+    int pinned = g_exp_ms >= AE_PIN_EXP_MS && g_gain_x >= AE_PIN_GAIN;
+
+    uint64_t now = mono_now_ns();
+    struct imu_att probe_att;
+    /* only while phost runs (3DoF on): otherwise the picture would cost power for nothing */
+    int want_drift = daemon && (g_drift_at_ns == 0 || now - g_drift_at_ns >= DRIFT_MIN_NS) &&
+                     read_imu_att(&probe_att);
+    int want_dark = pinned && (g_dark_at_ns == 0 || now - g_dark_at_ns >= DARK_REUSE_NS);
+    if (want_dark || want_drift) {
+        if (run_stage(ST_IMAGE, 9, 1800) == 0 && g_cur_has_img) {
+            double black = g_img_p2 < Y_BLACK ? g_img_p2 : Y_BLACK;
+            double yex = g_img_mean - black;
+            if (yex < 0.0) yex = 0.0;
+            g_ym = yex;
+            if (pinned) {
+                double f = yex / Y_DARK_REF;
+                if (f < 0.03) f = 0.03;
+                if (f > 1.0) f = 1.0;
+                g_dark_factor = f;
+                g_dark_at_ns = mono_now_ns();
+            }
+            if (want_drift) {
+                g_drift_at_ns = mono_now_ns();
+                struct imu_att now_att;
+                if (g_cur_imu_ok && read_imu_att(&now_att) && now_att.mono_ns > g_cur_att.mono_ns) {
+                    double dt = (double)(now_att.mono_ns - g_cur_att.mono_ns) * 1e-9;
+                    double dang = fabs(wrap_pi(now_att.yaw - g_cur_att.yaw)) +
+                                  fabs(now_att.pitch - g_cur_att.pitch) +
+                                  fabs(wrap_pi(now_att.roll - g_cur_att.roll));
+                    if (dt >= 0.02 && dt <= 1.0 && dang / dt < VIS_STILL_RATE) g_cur_still = 1;
+                }
+                process_visual_drift();
+            }
+        }
+    }
+    if (pinned) lux *= g_dark_factor; /* reused for up to 75 s while it stays dark */
+    else g_dark_at_ns = 0;            /* left the dark: re-measure next time it is pinned */
+
+    g_lux = lux;
+    g_target = target_for_lux(lux);
     return snprintf(out, out_sz, "ALS %d %.3f %.1f %.2f %.2f\n",
                     g_target, g_lux, g_ym, g_exp_ms, g_gain_x);
 }
@@ -644,7 +722,6 @@ int main(int argc, char **argv) {
 
     char resp[128];
     int len = do_probe(resp, sizeof(resp), 0);
-    cam_deinit();
     if (len > 0 && out_fd >= 0) {
         ssize_t wr = write(out_fd, resp, (size_t)len);
         (void)wr;

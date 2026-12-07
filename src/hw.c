@@ -192,8 +192,13 @@ static void hw_set_powersave(int save) {
 
 #define ALS_HELPER_BIN         "/usrdata/opt/bin/xreal_als"
 #define ALS_SOCK_PATH          "/tmp/xreal_als.sock"
+/* Adaptive polling: 25 s after any change; every stable result doubles the interval up
+ * to 3 min in the dark (a switched-on light is rare) or 2 min elsewhere. */
 #define ALS_POLL_INTERVAL_MS   25000
-#define ALS_PROBE_TIMEOUT_MS   2500
+#define ALS_POLL_MAX_DARK_MS   180000
+#define ALS_POLL_MAX_MS        120000
+#define ALS_DARK_LUX           0.6
+#define ALS_PROBE_TIMEOUT_MS   5000   /* stage A (~1 s) + dark/anti-drift stage B (~2 s) */
 #define ALS_MANUAL_PAUSE_MS    (15 * 60 * 1000)
 #define ALS_HYST_STEP          30
 #define ALS_SMOOTH_STEP        20
@@ -207,9 +212,12 @@ static int64_t g_als_manual_until = 0;
 static int     g_als_target = -1;
 static int     g_als_ec_target = -1;
 static int     g_als_have_sample = 0;
+static int     g_als_interval_ms = ALS_POLL_INTERVAL_MS;
 
 static int als_ec_for_lux(double lux) {
-    /* Dark room -> 20% (45) floor; bright indoor/sunlight -> MAX (253) */
+    /* Dark -> lenses clear (nothing to block, no EC drive); dim room -> 20% (45);
+     * bright indoor/sunlight -> MAX (253) */
+    if (lux < ALS_DARK_LUX) return k_ec_levels[0]; /* OFF (1) */
     if (lux < 3.5)  return k_ec_levels[1]; /* 20%    (45)  */
     if (lux < 7.0)  return k_ec_levels[2]; /* MEDIUM (88)  */
     if (lux < 15.0) return k_ec_levels[3]; /* 60%    (145) */
@@ -278,6 +286,15 @@ static void als_handle_line(const char *buf) {
         int ec_target = als_ec_for_lux(lux);
         int diff = target - g_hw.brightness;
         if (diff < 0) diff = -diff;
+        int changed = !g_als_have_sample || diff >= ALS_HYST_STEP || ec_target != g_als_ec_target;
+        if (changed) {
+            g_als_interval_ms = ALS_POLL_INTERVAL_MS;
+        } else {
+            int cap = lux < ALS_DARK_LUX ? ALS_POLL_MAX_DARK_MS : ALS_POLL_MAX_MS;
+            g_als_interval_ms = g_als_interval_ms * 2 > cap ? cap : g_als_interval_ms * 2;
+        }
+        /* schedule from the result (the probe itself may take a few seconds) */
+        if (g_prox_state == 1 && g_als_next_probe > 0) g_als_next_probe = hw_now_ms() + g_als_interval_ms;
         if (!g_als_have_sample || diff >= ALS_HYST_STEP) {
             g_als_target = target;
             if (g_prox_state == 0) g_hw.brightness = g_als_target;
@@ -294,9 +311,9 @@ static void als_handle_line(const char *buf) {
         g_als_have_sample = 1;
         FILE *lf = fopen("/tmp/als.log", "w");
         if (lf) {
-            fprintf(lf, "Y=%.1f exp=%.2fms gain=%.2fx lux=%.3f target=%d cur=%d ec=%d/%d worn=%d\n",
+            fprintf(lf, "Y=%.1f exp=%.2fms gain=%.2fx lux=%.3f target=%d cur=%d ec=%d/%d worn=%d next=%ds\n",
                     ym, exp_ms, gain_x, lux, target, g_hw.brightness,
-                    g_hw.dimming, ec_target, g_prox_state);
+                    g_hw.dimming, ec_target, g_prox_state, g_als_interval_ms / 1000);
             fclose(lf);
         }
     }
@@ -366,13 +383,13 @@ static void als_tick(int64_t now_ms) {
         static int boot_retries = 0;
         if (!g_als_have_sample && (g_als_next_probe == 0 || (g_als_next_probe > 0 && now_ms >= g_als_next_probe))) {
             als_start_probe(now_ms);
-            if (g_prox_state == 1) g_als_next_probe = now_ms + ALS_POLL_INTERVAL_MS;
+            if (g_prox_state == 1) g_als_next_probe = now_ms + g_als_interval_ms;
             else if (++boot_retries < 3) g_als_next_probe = now_ms + 5000;
             else g_als_next_probe = -1;
         } else if (g_als_next_probe > 0 && now_ms >= g_als_next_probe) {
             if (g_prox_state == 1) {
                 als_start_probe(now_ms);
-                g_als_next_probe = now_ms + ALS_POLL_INTERVAL_MS;
+                g_als_next_probe = now_ms + g_als_interval_ms;
             } else {
                 g_als_next_probe = -1; /* stay idle while unworn */
             }
@@ -449,6 +466,7 @@ void hw_proximity_tick(int64_t now_ms, int pilot_unloaded) {
             g_recenter_at = now_ms + 800;
             /* Clear manual override and trigger a fresh ALS probe 500 ms after putting on */
             g_als_manual_until = 0;
+            g_als_interval_ms = ALS_POLL_INTERVAL_MS;
             if (g_hw.auto_brightness) g_als_next_probe = now_ms + 500;
         }
     } else {
