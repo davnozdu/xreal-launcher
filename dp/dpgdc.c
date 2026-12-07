@@ -622,6 +622,97 @@ static void vsync_pose_update(int eye) {
 #define DP_FACTORY_DUTY 26
 #define DP_BOOST_DUTY 46
 #define DP_BOOST_MIN_LUM 200
+
+/* Dynamic HDR (films and DP games): a scene thread samples ~1300 luma points of the frame
+ * on screen 4x a second (uncached reads, well under 1 ms) and asks for more OLED emission
+ * duty only when the scene has highlights AND a low average light level. OLED power scales
+ * with emitted light (APL x duty), so the extra duty is capped at the power of an
+ * APL_REF frame at factory duty: bright scenes stay at the factory 26, dark scenes with
+ * specular highlights / lamps / explosions get up to 46 -> highlights pop like HDR. */
+#define HDR_APL_REF 0.10
+#define HDR_ABL_START 0.20f
+#define HDR_ABL_FULL 0.50f
+#define HDR_ABL_MIN (20.0f / 26.0f)
+static int64_t now_ms_dp(void);
+static int64_t now_us_dp(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000; }
+static volatile int g_hdr_want = 0;          /* main loop: HDR on + content that may use it */
+static volatile int g_hdr_scene_duty = 0;    /* scene thread result, 0 = none yet */
+static void *(*g_sys_mmap)(uint64_t, uint32_t);
+static int (*g_sys_munmap)(void *, uint32_t);
+
+static void *hdr_map_y(uint32_t pa, uint32_t size) {
+    static struct { uint32_t pa, size; void *va; } map[16];
+    static int next;
+    for (int i = 0; i < 16; i++) if (map[i].va && map[i].pa == pa && map[i].size >= size) return map[i].va;
+    if (!g_sys_mmap) return NULL;
+    int i = next++ & 15;
+    if (map[i].va && g_sys_munmap) g_sys_munmap(map[i].va, map[i].size);
+    map[i].va = g_sys_mmap(pa, size);
+    if (map[i].va == MAP_FAILED) map[i].va = NULL;
+    map[i].pa = pa; map[i].size = size;
+    return map[i].va;
+}
+
+static void *hdr_scene_thread(void *arg) {
+    (void)arg;
+    float lin[256];
+    for (int i = 0; i < 256; i++) { float v = (i - 16) / 219.0f; if (v < 0) v = 0; if (v > 1) v = 1; lin[i] = powf(v, 2.2f); }
+    float gain = 1.0f, last_apl = 0;
+    int64_t log_ms = 0;
+    for (;;) {
+        if (!g_hdr_want || !g_have_frame) { gain = 1.0f; g_hdr_scene_duty = 0; usleep(500000); continue; }
+        usleep(250000);
+        uint32_t pa = g_cur[0], w = g_dims[0], h = g_dims[1], sy = g_dims[2];
+        if (!pa || w < 64 || h < 36 || sy < w || sy > 8192 || h > 4096) continue;
+        int64_t t0 = now_us_dp();
+        const volatile uint8_t *y = hdr_map_y(pa, sy * h);
+        if (!y) { g_hdr_scene_duty = DP_FACTORY_DUTY; continue; }
+        enum { GX = 48, GY = 27 };
+        int hist[64] = {0};
+        double sum = 0;
+        for (int gy = 0; gy < GY; gy++) {
+            const volatile uint8_t *row = y + (size_t)((h * (2 * gy + 1)) / (2 * GY)) * sy;
+            for (int gx = 0; gx < GX; gx++) {
+                uint8_t v = row[(w * (2 * gx + 1)) / (2 * GX)];
+                sum += lin[v];
+                hist[v >> 2]++;
+            }
+        }
+        float apl = (float)(sum / (GX * GY));
+        int top = GX * GY / 100, acc = 0, b = 63;   /* 99th percentile */
+        for (; b > 0; b--) { acc += hist[b]; if (acc > top) break; }
+        float p99 = ((b * 4 + 2) - 16) / 219.0f;
+        float hl = (p99 - 0.72f) / (0.92f - 0.72f);
+        if (hl < 0) hl = 0; if (hl > 1) hl = 1;
+        hl = hl * hl * (3 - 2 * hl);
+        float gmax = (float)DP_BOOST_DUTY / DP_FACTORY_DUTY;
+        float budget = (float)(HDR_APL_REF / (apl > 0.005f ? apl : 0.005f));
+        if (budget < 1) budget = 1; if (budget > gmax) budget = gmax;
+        float target = 1 + (budget - 1) * hl;
+        /* Battery first: bright scenes are where an OLED burns its power. Above APL 0.20 lower
+         * the duty like a TV's ABL (eyes adapt to a bright scene): 26 -> 20 at APL >= 0.50. */
+        if (apl > HDR_ABL_START) {
+            float k = (apl - HDR_ABL_START) / (HDR_ABL_FULL - HDR_ABL_START);
+            if (k > 1) k = 1;
+            float abl = 1 - (1 - HDR_ABL_MIN) * k;
+            if (abl < target) target = abl;
+        }
+        if (apl > 2 * last_apl + 0.02f && target < gain) gain = target;   /* cut to a bright scene: drop now */
+        else gain += (target - gain) * (target > gain ? 0.25f : 0.5f);
+        last_apl = apl;
+        int duty = (int)(DP_FACTORY_DUTY * gain + 0.5f);
+        if (duty > DP_BOOST_DUTY) duty = DP_BOOST_DUTY;
+        if (duty < 20) duty = 20;
+        g_hdr_scene_duty = duty;
+        int64_t ms = now_ms_dp();
+        if (ms - log_ms >= 10000) {
+            log_ms = ms;
+            printf("hdr: apl %.3f p99 %.2f hl %.2f -> duty %d (%lld us)\n", apl, p99, hl, duty,
+                   (long long)(now_us_dp() - t0));
+        }
+    }
+    return NULL;
+}
 static int64_t now_ms_dp(void) {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
@@ -1009,6 +1100,11 @@ int main(void) {
     void *msys = dlopen("/usr/lib/libmpi_sys.so", RTLD_NOW | RTLD_GLOBAL);
     mmz_alloc_t alloc_cached = msys ? (mmz_alloc_t)dlsym(msys, "AR_MPI_SYS_MmzAlloc_Cached") : NULL;
     g_mmz_flush = msys ? dlsym(msys, "AR_MPI_SYS_MmzFlushCache") : NULL;
+    if (msys) {
+        g_sys_mmap = (void *(*)(uint64_t, uint32_t))dlsym(msys, "AR_MPI_SYS_Mmap");
+        g_sys_munmap = (int (*)(void *, uint32_t))dlsym(msys, "AR_MPI_SYS_Munmap");
+    }
+    if (!getenv("NOHDR")) { pthread_t th; if (pthread_create(&th, NULL, hdr_scene_thread, NULL) == 0) pthread_detach(th); }
     if (!alloc_cached || !g_mmz_flush) { alloc_cached = alloc; g_mmz_flush = NULL; }
     if (!get || !rel || !irq || !gdc_init || !gdc_proc || !alloc) { printf("missing symbols\n"); return 2; }
 
@@ -1276,10 +1372,8 @@ int main(void) {
                     FILE *cf = fopen(cp, "r");
                     if (cf) { if (fgets(cm, sizeof cm, cf)) is_player = !strncmp(cm, "xreal_miniplay", 14); fclose(cf); }
                 }
-                if (g_dp_hdr && is_player && get_lum) {
-                    int lv = 0;
-                    if (get_lum(&lv) == 0 && lv >= DP_BOOST_MIN_LUM) want = 1;
-                }
+                /* dynamic HDR: films in our player and DP sources (games); not the launcher menu */
+                if (g_dp_hdr && active_disp && (is_player || (!g_app && !paused))) want = 1;
                 if (want != boost_on) { boost_on = want; g_dp_profile_dirty = 1; }
                 /* the factory white point depends on luminance: re-apply when ALS moved it */
                 int lv = 0;
@@ -1299,6 +1393,17 @@ int main(void) {
                 if (uf) { if (fscanf(uf, "%lf", &up) != 1) up = 0; fclose(uf); }
                 if (up >= 60.0) { settled = 1; g_dp_profile_dirty = 1; printf("dp: boot settled, applying profile\n"); }
             }
+            g_hdr_want = settled && boost_on;
+            {   /* follow the scene: duty only, ~4 Hz at most, the rest of the profile stays */
+                static int64_t hdr_set_ms;
+                static int hdr_applied = -1;
+                int d = g_hdr_scene_duty;
+                if (settled && boost_on && d > 0 && d != hdr_applied && tnow - hdr_set_ms >= 250 && set_duty) {
+                    hdr_set_ms = tnow;
+                    hdr_applied = d;
+                    (void)set_duty(d);
+                } else if (!boost_on) hdr_applied = -1;
+            }
             if (settled && (active_disp != last_dp_live || g_dp_profile_dirty)) {
                 last_dp_live = active_disp;
                 g_dp_profile_dirty = 0;
@@ -1317,7 +1422,7 @@ int main(void) {
                     int p = g_dp_profile; if (p < 0 || p > 5) p = 0;
                     ct1 = p_ct1[p];
                     ct2 = p_ct2[p];
-                    if (boost_on) duty_v = DP_BOOST_DUTY;
+                    if (boost_on && g_hdr_scene_duty > 0) duty_v = g_hdr_scene_duty;
                 }
                 /* Color Tone (user preference, all non-warm profiles and the neutral state):
                  * factory look ~7000K (-7,-7) -> COOL 8000K (-18,-19) -> COLD 10000K (-33,-35) */
