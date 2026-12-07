@@ -1,2 +1,4 @@
 #!/bin/sh
+# lazy start: after the USB handshake + 20 s (phones are slower than laptops)
+/usrdata/opt/bin/boot-ready.sh 20
 exec /usrdata/opt/timesync.sh

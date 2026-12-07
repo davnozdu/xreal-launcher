@@ -1,4 +1,6 @@
 #!/bin/sh
+# lazy start: after the USB handshake + 5 s (phones are slower than laptops)
+/usrdata/opt/bin/boot-ready.sh 5
 # S60-audio-on — звук для режима «обычная USB-гарнитура».
 # Хост не отдаёт DP-видео, поэтому штатный усилитель очков не включается;
 # демон /usrdata/opt/audiod.sh держит его включённым и лечит залипший XRUN.

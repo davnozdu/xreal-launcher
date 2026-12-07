@@ -1,0 +1,16 @@
+#!/bin/sh
+# lazy start: after the USB handshake + 10 s (phones are slower than laptops)
+[ "$1" = stop ] || /usrdata/opt/bin/boot-ready.sh 10
+case "$1" in
+  stop)
+    killall xreal_rc_glass 2>/dev/null || true
+    ;;
+  *)
+    [ -n "$(pidof xreal_rc_glass)" ] && exit 0
+    if [ "$1" = "start" ]; then
+      (/usrdata/opt/bin/xreal_rc_glass </dev/null >/dev/null 2>&1 &)
+    else
+      exec /usrdata/opt/bin/xreal_rc_glass
+    fi
+    ;;
+esac
