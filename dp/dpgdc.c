@@ -470,13 +470,33 @@ static void vsync_pose_update(int eye) {
                 double iz = 1.0 / eff_zoom;
                 double tx = p0[0] - iz * (c * cx - sn * cy);
                 double ty = p0[1] - iz * (sn * cx + c * cy);
-                /* Text/edge-sharpness lock (applies in DP and apps/Portal):
-                 * WORK (1), READING (2), E-INK (3): 1.2 px snap cone;
-                 * CINEMA (4): subtle 0.7 px snap for crisp subtitles and thin edges when head is still. */
+                /* 1-Euro adaptive filter on (tx, ty): eliminates micro-jitter / display shimmer
+                 * when head is still (low cutoff ~1.5 Hz), while tracking fast head turns with ~0 lag. */
+                static double fx = 0, fy = 0, vfx = 0, vfy = 0;
+                static int have_f = 0;
+                if (!have_f || fabs(tx - fx) > 400.0 || fabs(ty - fy) > 400.0) {
+                    fx = tx; fy = ty; vfx = 0; vfy = 0; have_f = 1;
+                } else {
+                    const double dt_f = 1.0 / 120.0;
+                    const double two_pi = 6.283185307179586;
+                    /* Smooth derivative (cutoff = 10 Hz) */
+                    double a_d = (two_pi * 10.0 * dt_f) / (1.0 + two_pi * 10.0 * dt_f);
+                    vfx += a_d * ((tx - fx) / dt_f - vfx);
+                    vfy += a_d * ((ty - fy) / dt_f - vfy);
+                    double speed = sqrt(vfx * vfx + vfy * vfy); /* px/s */
+                    double min_fc = (g_dp_profile == 5) ? 3.5 : 1.4; /* GAMING snappier, ANCHOR/WORK rock-solid */
+                    double fc = min_fc + 0.04 * speed;
+                    double a_x = (two_pi * fc * dt_f) / (1.0 + two_pi * fc * dt_f);
+                    fx += a_x * (tx - fx);
+                    fy += a_x * (ty - fy);
+                }
+                tx = fx;
+                ty = fy;
+                /* Subtle whole-pixel snap when practically motionless in WORK/READING/E-INK/CINEMA */
                 static double snap_x = 0, snap_y = 0;
                 static int have_snap = 0;
                 if (g_dp_active_display && g_dp_profile >= 1 && g_dp_profile <= 4) {
-                    double cone = (g_dp_profile == 4) ? 0.7 : 1.2;
+                    double cone = (g_dp_profile == 4) ? 0.5 : 0.85;
                     if (!have_snap || fabs(tx - snap_x) > cone || fabs(ty - snap_y) > cone) {
                         snap_x = floor(tx + 0.5);
                         snap_y = floor(ty + 0.5);
@@ -1087,18 +1107,20 @@ int main(void) {
                 g_dp_profile_dirty = 0;
                 int duty_v = 26, ct1 = 0, ct2 = 0, gam = 1;
                 if (active_disp) {
-                    /* 0=OFF, 1=WORK, 2=READING, 3=E-INK, 4=CINEMA, 5=GAMING */
+                    /* Factory calibrated color_temperature_offset_list from pilot_default_config.json:
+                     *   6500K=(0,0), 6000K=(9,8), 5500K=(19,17), 5000K=(32,28), 7000K=(-7,-7)
+                     * Always keep factory calibrated OLED gamma enabled (gam=1).
+                     * 0=OFF(6500K), 1=WORK(6500K), 2=READING(5500K), 3=E-INK(5000K), 4=CINEMA(6000K), 5=GAMING(7000K) */
                     static const int p_duty[6] = {26, 45, 65, 70, 50, 26};
-                    static const int p_ct1[6]  = { 0,  0, 12, 10,  4, -4};
-                    static const int p_ct2[6]  = { 0,  0,-12,-10, -4,  4};
+                    static const int p_ct1[6]  = { 0,  0, 19, 32,  9, -7};
+                    static const int p_ct2[6]  = { 0,  0, 17, 28,  8, -7};
                     int p = g_dp_profile; if (p < 0 || p > 5) p = 0;
                     duty_v = p_duty[p];
                     ct1 = p_ct1[p];
                     ct2 = p_ct2[p];
                     if (g_dp_hdr) {
-                        duty_v += 15;
+                        duty_v += 20;
                         if (duty_v > 85) duty_v = 85;
-                        gam = 0; /* punchier native OLED contrast curve */
                     }
                 }
                 if (set_duty) (void)set_duty(duty_v);
