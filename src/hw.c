@@ -347,7 +347,7 @@ static void row_toggle(int row) {
         snprintf(v, sizeof(v), "%d", m);
         conf_set("follow_mode", v);
     } else if (row == 8) {
-        int p = ((int)conf_get("dp_profile", 0) + 1) % 5;
+        int p = ((int)conf_get("dp_profile", 0) + 1) % 6;
         char v[8];
         snprintf(v, sizeof(v), "%d", p);
         conf_set("dp_profile", v);
@@ -377,7 +377,7 @@ static void draw_settings(struct osd *d, int row, int editing) {
 
     const char *labels[SET_ROWS] = {"Brightness", "Lens Dimming", "Global Volume", "Pilot Autostart",
                                     "DP at Boot", "3DoF Mode", "Follow Smooth", "Screen Distance",
-                                    "DP Profile", "DP HDR Boost"};
+                                    "Display Profile", "HDR Boost"};
     char val_str[SET_ROWS][24];
     int pct[SET_ROWS] = {0};
 
@@ -403,9 +403,9 @@ static void draw_settings(struct osd *d, int row, int editing) {
     pct[7] = (int)((dist - DIST_MIN) * 100 / (DIST_MAX - DIST_MIN) + 0.5);
     snprintf(val_str[7], sizeof(val_str[7]), "%.1f m", dist);
 
-    static const char *const k_prof_names[5] = {"WORK", "READING", "E-INK", "CINEMA", "GAMING"};
+    static const char *const k_prof_names[6] = {"OFF", "WORK", "READING", "E-INK", "CINEMA", "GAMING"};
     int prof = (int)conf_get("dp_profile", 0);
-    if (prof < 0 || prof > 4) prof = 0;
+    if (prof < 0 || prof > 5) prof = 0;
     snprintf(val_str[8], sizeof(val_str[8]), "%s", k_prof_names[prof]);
     snprintf(val_str[9], sizeof(val_str[9]), "%s", conf_get("dp_hdr", 0) != 0 ? "ON" : "OFF");
 
@@ -555,15 +555,15 @@ static void draw_dp_menu(struct osd *d, int row, int editing) {
     osd_fill(d, px, py, pw, title_h, 20);
     osd_text(d, px + 30, py + 14, "DP MENU", 3, 20);
 
-    const char *labels[DP_ROWS] = {"DP Profile", "DP HDR Boost", "3DoF Mode",
+    const char *labels[DP_ROWS] = {"Display Profile", "HDR Boost", "3DoF Mode",
                                    "Follow Smooth", "Screen Distance", "+/- Keys",
                                    "Brightness", "Lens Dimming", "Exit to Launcher"};
     char val_str[DP_ROWS][24];
     int pct[DP_ROWS] = {0};
 
-    static const char *const k_prof_names[5] = {"WORK", "READING", "E-INK", "CINEMA", "GAMING"};
+    static const char *const k_prof_names[6] = {"OFF", "WORK", "READING", "E-INK", "CINEMA", "GAMING"};
     int prof = (int)conf_get("dp_profile", 0);
-    if (prof < 0 || prof > 4) prof = 0;
+    if (prof < 0 || prof > 5) prof = 0;
     snprintf(val_str[0], sizeof(val_str[0]), "%s", k_prof_names[prof]);
     snprintf(val_str[1], sizeof(val_str[1]), "%s", conf_get("dp_hdr", 0) != 0 ? "ON" : "OFF");
     int fm = (int)conf_get("follow_mode", 1);

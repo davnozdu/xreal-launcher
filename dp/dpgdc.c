@@ -470,13 +470,13 @@ static void vsync_pose_update(int eye) {
                 double iz = 1.0 / eff_zoom;
                 double tx = p0[0] - iz * (c * cx - sn * cy);
                 double ty = p0[1] - iz * (sn * cx + c * cy);
-                /* Text/edge-sharpness lock in DP mode:
-                 * WORK (0), READING (1), E-INK (2): 1.2 px snap cone;
-                 * CINEMA (3): subtle 0.7 px snap for crisp subtitles and thin edges when head is still. */
+                /* Text/edge-sharpness lock (applies in DP and apps/Portal):
+                 * WORK (1), READING (2), E-INK (3): 1.2 px snap cone;
+                 * CINEMA (4): subtle 0.7 px snap for crisp subtitles and thin edges when head is still. */
                 static double snap_x = 0, snap_y = 0;
                 static int have_snap = 0;
-                if (g_dp_active_display && g_dp_profile <= 3) {
-                    double cone = (g_dp_profile == 3) ? 0.7 : 1.2;
+                if (g_dp_active_display && g_dp_profile >= 1 && g_dp_profile <= 4) {
+                    double cone = (g_dp_profile == 4) ? 0.7 : 1.2;
                     if (!have_snap || fabs(tx - snap_x) > cone || fabs(ty - snap_y) > cone) {
                         snap_x = floor(tx + 0.5);
                         snap_y = floor(ty + 0.5);
@@ -524,7 +524,7 @@ static void *pose_thread(void *arg) {
                             else if (!strncmp(l, "dp_profile=", 11)) prof = atoi(l + 11);
                             else if (!strncmp(l, "dp_hdr=", 7)) hdr = atoi(l + 7);
                         }
-                        if (prof < 0 || prof > 4) prof = 0;
+                        if (prof < 0 || prof > 5) prof = 0;
                         hdr = hdr ? 1 : 0;
                         if (prof != g_dp_profile || hdr != g_dp_hdr) {
                             g_dp_profile = prof;
@@ -688,8 +688,8 @@ static int vo_cb(int is_vo0, int event, void *info, int size) {
     w32(p, 0x0c, g_dims[0]); w32(p, 0x10, g_dims[1]);
     w32(p, 0x14, g_dims[2]); w32(p, 0x18, g_dims[3]); w32(p, 0x1c, g_dims[4]);
     uint32_t pa_u = g_cur[1], pa_v = g_cur[2];
-    if (g_dp_active_display && g_dp_profile == 2 && g_gray_uv_pa) {
-        /* E-INK mode (profile 2): feed neutral 0x80 U/V plane -> pure 1920x1080 luma, 0% CPU, 0 text rainbow */
+    if (g_dp_active_display && g_dp_profile == 3 && g_gray_uv_pa) {
+        /* E-INK mode (profile 3): feed neutral 0x80 U/V plane -> pure 1920x1080 luma, 0% CPU, 0 text rainbow */
         pa_u = g_gray_uv_pa;
         pa_v = g_gray_uv_pa;
     }
@@ -1079,20 +1079,19 @@ int main(void) {
             }
         }
         if (g_app_gone) { g_app_gone = 0; if (paused) set_dummy(); }
-        {   /* Apply DP-only profile (duty, color temp, gamma/HDR) when DP is live;
-             * reset to neutral when paused or showing an app/menu. */
-            int dp_live = (!paused && !g_app);
-            g_dp_active_display = dp_live;
-            if (dp_live != last_dp_live || (dp_live && g_dp_profile_dirty)) {
-                last_dp_live = dp_live;
+        {   /* Apply hardware display profile (duty, color temp, gamma/HDR) for both DP and Portal/movies */
+            int active_disp = (!paused || g_app);
+            g_dp_active_display = active_disp;
+            if (active_disp != last_dp_live || (active_disp && g_dp_profile_dirty)) {
+                last_dp_live = active_disp;
                 g_dp_profile_dirty = 0;
                 int duty_v = 26, ct1 = 0, ct2 = 0, gam = 1;
-                if (dp_live) {
-                    /* 0=WORK, 1=READING, 2=E-INK, 3=CINEMA, 4=GAMING */
-                    static const int p_duty[5] = {45, 65, 70, 50, 26};
-                    static const int p_ct1[5]  = { 0, 12, 10,  4, -4};
-                    static const int p_ct2[5]  = { 0,-12,-10, -4,  4};
-                    int p = g_dp_profile; if (p < 0 || p > 4) p = 0;
+                if (active_disp) {
+                    /* 0=OFF, 1=WORK, 2=READING, 3=E-INK, 4=CINEMA, 5=GAMING */
+                    static const int p_duty[6] = {26, 45, 65, 70, 50, 26};
+                    static const int p_ct1[6]  = { 0,  0, 12, 10,  4, -4};
+                    static const int p_ct2[6]  = { 0,  0,-12,-10, -4,  4};
+                    int p = g_dp_profile; if (p < 0 || p > 5) p = 0;
                     duty_v = p_duty[p];
                     ct1 = p_ct1[p];
                     ct2 = p_ct2[p];
@@ -1106,7 +1105,7 @@ int main(void) {
                 if (set_ct) { (void)set_ct(0, ct1, ct2); (void)set_ct(1, ct1, ct2); }
                 if (set_gamma) (void)set_gamma(gam);
                 printf("dp: applied %s (prof=%d hdr=%d duty=%d ct=%d,%d gamma=%d)\n",
-                       dp_live ? "DP-profile" : "neutral", g_dp_profile, g_dp_hdr, duty_v, ct1, ct2, gam);
+                       active_disp ? "profile" : "neutral", g_dp_profile, g_dp_hdr, duty_v, ct1, ct2, gam);
             }
         }
         if (paused) { usleep(100000); continue; }
