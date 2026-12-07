@@ -14,7 +14,17 @@
  *      to measure exact horizontal scene shift dx -> visual yaw delta d_yaw_vis.
  *   4. Compares d_yaw_vis with /dev/shm/xreal_pose IMU yaw delta d_yaw_imu over dt,
  *      updates EMA gyro yaw bias rate (rad/s) & residual Anchor yaw error in
- *      /dev/shm/xreal_vis_drift for dpgdc (works in both ANCHOR and FOLLOW modes). */
+ *      /dev/shm/xreal_vis_drift for dpgdc (works in both ANCHOR and FOLLOW modes).
+ *
+ * A probe only teaches the filter when everything below holds (otherwise it is dropped
+ * and the reason is published in last_reject):
+ *   - the pose in /dev/shm/xreal_pose is FRESH (phost alive), not a stale quaternion;
+ *   - the head was still around both frames (camera->pose latency is then harmless);
+ *   - roll barely changed and the vertical image shift matches the IMU pitch change
+ *     (pitch/roll do not drift, so a mismatch means parallax / a moving scene);
+ *   - the yaw disagreement is at most VIS_MAX_STEP and its rate at most VIS_MAX_RATE.
+ * One accepted probe moves the residual by at most VIS_MAX_RESID, so a bad match can not
+ * swing the Anchor screen by degrees. A phost restart (new EKF) resets the estimate. */
 
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -86,17 +96,42 @@ static int    g_cam_ready = 0;
 #define VIS_MIN_LUMA 10.0
 #define VIS_MIN_GRAD 1.8
 #define VIS_MIN_ZNCC 0.72
-#define VIS_MAX_RATE 0.015 /* 0.86 deg/s max plausible MEMS gyro bias */
+#define VIS_MAX_RATE  0.004  /* 0.23 deg/s (14 deg/min): above that it is not gyro bias */
+#define VIS_MAX_STEP  0.035  /* 2 deg: max IMU-vs-camera yaw disagreement per probe */
+#define VIS_MAX_RESID 0.0087 /* 0.5 deg: max residual correction per accepted probe */
+#define VIS_MAX_PITCH_MISMATCH 0.026 /* 1.5 deg */
+#define VIS_MAX_DROLL 0.035  /* 2 deg */
+#define VIS_STILL_RATE 0.06  /* rad/s (3.4 deg/s): head counts as still below this */
+#define POSE_MAX_AGE_NS 100000000ull /* pose older than 100 ms = phost not running */
+
+/* last_reject codes */
+#define VIS_R_OK        0
+#define VIS_R_NO_POSE   1  /* stale / missing IMU pose */
+#define VIS_R_MOVING    2  /* head moving around the frame */
+#define VIS_R_DARK      3  /* too dark / featureless */
+#define VIS_R_NO_PREV   4  /* first usable frame, nothing to compare with yet */
+#define VIS_R_DT        5  /* frames too close / too far apart, or big head turn */
+#define VIS_R_ZNCC      6  /* no confident match */
+#define VIS_R_ROLL      7  /* roll changed */
+#define VIS_R_PITCH     8  /* vertical shift does not match pitch (parallax / moving scene) */
+#define VIS_R_STEP      9  /* yaw disagreement too large for gyro drift */
+#define VIS_R_RESET    10  /* phost restarted: estimate reset */
+
+struct imu_att {
+    double yaw, pitch, roll;
+    uint64_t mono_ns;  /* when we sampled it */
+    uint64_t packets;  /* phost IMU packet counter (drops on phost restart) */
+};
 
 static uint8_t g_cur_img[VW * VH];
 static uint8_t g_prev_img[VW * VH];
 static int     g_have_prev_img = 0;
 static int     g_cur_has_img = 0;
-static double  g_cur_imu_yaw = 0.0;
-static uint64_t g_cur_mono_ns = 0;
+static struct imu_att g_cur_att, g_prev_att;
 static int     g_cur_imu_ok = 0;
-static double  g_prev_imu_yaw = 0.0;
-static uint64_t g_prev_mono_ns = 0;
+static int     g_cur_still = 0;
+static int     g_frames_seen = 0;
+static uint64_t g_last_packets = 0;
 
 static struct xreal_pose_shm      *g_pose_shm = NULL;
 static struct xreal_vis_drift_shm *g_drift_shm = NULL;
@@ -122,7 +157,9 @@ static double wrap_pi(double a) {
     return a;
 }
 
-static int read_imu_yaw(double *out_yaw) {
+/* Reads a FRESH attitude from phost. Returns 0 when the shm is missing, torn, not yet
+ * converged or stale (phost stopped: the last quaternion stays in shm with valid=1). */
+static int read_imu_att(struct imu_att *out) {
     if (!g_pose_shm) {
         int fd = open(POSE_SHM_PATH, O_RDONLY);
         if (fd < 0) return 0;
@@ -133,18 +170,32 @@ static int read_imu_yaw(double *out_yaw) {
     }
     struct xreal_pose_shm *sh = g_pose_shm;
     double q[4];
-    uint32_t s1, s2;
+    uint64_t pose_mono = 0, packets = 0;
+    uint32_t valid = 0, s1, s2;
     int tries = 0;
     do {
         s1 = sh->seq;
         __sync_synchronize();
         for (int i = 0; i < 4; i++) q[i] = sh->q[i];
+        pose_mono = sh->mono_ns;
+        packets = sh->packets;
+        valid = sh->valid;
         __sync_synchronize();
         s2 = sh->seq;
     } while ((s1 != s2 || (s1 & 1)) && ++tries < 8);
-    if (tries >= 8 || !sh->valid || sh->packets < 1000) return 0;
+    if (tries >= 8 || !valid || packets < 1000) return 0;
+    uint64_t now = mono_now_ns();
+    if (pose_mono == 0 || now < pose_mono || now - pose_mono > POSE_MAX_AGE_NS) return 0;
     double x = q[0], y = q[1], z = q[2], w = q[3];
-    *out_yaw = atan2(2.0 * (w * y + x * z), 1.0 - 2.0 * (x * x + y * y));
+    /* Y-up frame, YXZ order (same as dpgdc / keyboard) */
+    out->yaw = atan2(2.0 * (w * y + x * z), 1.0 - 2.0 * (x * x + y * y));
+    double sp = 2.0 * (w * x - y * z);
+    if (sp > 1.0) sp = 1.0;
+    if (sp < -1.0) sp = -1.0;
+    out->pitch = asin(sp);
+    out->roll = atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (x * x + z * z));
+    out->mono_ns = now;
+    out->packets = packets;
     return 1;
 }
 
@@ -161,7 +212,9 @@ static void init_drift_shm(void) {
     g_drift_shm->magic = XREAL_VIS_DRIFT_MAGIC;
 }
 
-static void publish_drift_shm(float zncc, float grad, float dx, float dy) {
+static uint64_t g_accept_mono_ns = 0;
+
+static void publish_drift_shm(float zncc, float grad, float dx, float dy, uint32_t reason) {
     init_drift_shm();
     if (!g_drift_shm) return;
     uint32_t s = g_drift_shm->seq + 1;
@@ -177,6 +230,8 @@ static void publish_drift_shm(float zncc, float grad, float dx, float dy) {
     g_drift_shm->last_grad = grad;
     g_drift_shm->last_dx_px = dx;
     g_drift_shm->last_dy_px = dy;
+    g_drift_shm->accept_mono_ns = g_accept_mono_ns;
+    g_drift_shm->last_reject = reason;
     __sync_synchronize();
     g_drift_shm->seq = s + 1;
 }
@@ -212,8 +267,42 @@ static float zncc_at(const uint8_t *a, const uint8_t *b, int dx, int dy) {
     return (float)((sab - sa * mb) / den);
 }
 
+static void drift_reset(void) {
+    g_yaw_bias_rate = 0.0;
+    g_yaw_err_accum = 0.0;
+    g_vis_updates = 0;
+    g_accept_mono_ns = 0;
+    g_have_prev_img = 0;
+}
+
+/* Keep the current frame as the reference for the next probe. Only still frames with a
+ * fresh pose are kept; a moving frame leaves the older still reference in place. */
+static void keep_as_prev(void) {
+    memcpy(g_prev_img, g_cur_img, sizeof(g_prev_img));
+    g_prev_att = g_cur_att;
+    g_have_prev_img = 1;
+}
+
 static void process_visual_drift(void) {
-    if (!g_cur_has_img || !g_cur_imu_ok) return;
+    if (!g_cur_has_img) return;
+    if (!g_cur_imu_ok) {
+        publish_drift_shm(0.0f, 0.0f, 0.0f, 0.0f, VIS_R_NO_POSE);
+        return;
+    }
+    /* phost restarted -> new EKF, new gyro bias: the learned estimate is meaningless now */
+    if (g_last_packets && g_cur_att.packets < g_last_packets) {
+        drift_reset();
+        g_last_packets = g_cur_att.packets;
+        publish_drift_shm(0.0f, 0.0f, 0.0f, 0.0f, VIS_R_RESET);
+        if (g_cur_still) keep_as_prev();
+        return;
+    }
+    g_last_packets = g_cur_att.packets;
+
+    if (!g_cur_still) {
+        publish_drift_shm(0.0f, 0.0f, 0.0f, 0.0f, VIS_R_MOVING);
+        return;
+    }
 
     /* Check spatial gradient (reject pitch-black or blank wall frames) */
     double grad_sum = 0.0;
@@ -233,87 +322,115 @@ static void process_visual_drift(void) {
 
     if (g_ym < VIS_MIN_LUMA || grad < VIS_MIN_GRAD) {
         /* Dark / low-contrast scene: keep existing learned bias, do not corrupt */
-        publish_drift_shm(0.0f, grad, 0.0f, 0.0f);
+        publish_drift_shm(0.0f, grad, 0.0f, 0.0f, VIS_R_DARK);
         g_have_prev_img = 0;
         return;
     }
 
-    if (g_have_prev_img && g_cur_mono_ns > g_prev_mono_ns) {
-        double dt = (double)(g_cur_mono_ns - g_prev_mono_ns) * 1e-9;
-        double d_yaw_imu = wrap_pi(g_cur_imu_yaw - g_prev_imu_yaw);
-
-        if (dt >= 4.0 && dt <= 60.0 && fabs(d_yaw_imu) < 0.28) {
-            /* Coarse search (step 3 px) */
-            int best_dx = 0, best_dy = 0;
-            float best_c = -2.0f;
-            for (int dy = -VIS_SEARCH_Y; dy <= VIS_SEARCH_Y; dy += 3) {
-                for (int dx = -VIS_SEARCH_X; dx <= VIS_SEARCH_X; dx += 3) {
-                    float c = zncc_at(g_prev_img, g_cur_img, dx, dy);
-                    if (c > best_c) { best_c = c; best_dx = dx; best_dy = dy; }
-                }
-            }
-            /* Fine search (+/- 2 px around coarse peak) */
-            int cx = best_dx, cy = best_dy;
-            for (int dy = cy - 2; dy <= cy + 2; dy++) {
-                if (dy < -VIS_SEARCH_Y || dy > VIS_SEARCH_Y) continue;
-                for (int dx = cx - 2; dx <= cx + 2; dx++) {
-                    if (dx < -VIS_SEARCH_X || dx > VIS_SEARCH_X) continue;
-                    float c = zncc_at(g_prev_img, g_cur_img, dx, dy);
-                    if (c > best_c) { best_c = c; best_dx = dx; best_dy = dy; }
-                }
-            }
-            /* Parabolic sub-pixel refinement in X & Y */
-            float sub_dx = (float)best_dx;
-            float sub_dy = (float)best_dy;
-            if (best_dx > -VIS_SEARCH_X && best_dx < VIS_SEARCH_X) {
-                float cl = zncc_at(g_prev_img, g_cur_img, best_dx - 1, best_dy);
-                float cr = zncc_at(g_prev_img, g_cur_img, best_dx + 1, best_dy);
-                float denom = 2.0f * (cl - 2.0f * best_c + cr);
-                if (fabsf(denom) > 1e-5f) {
-                    float off = (cl - cr) / denom;
-                    if (off > -0.6f && off < 0.6f) sub_dx += off;
-                }
-            }
-            if (best_dy > -VIS_SEARCH_Y && best_dy < VIS_SEARCH_Y) {
-                float cu = zncc_at(g_prev_img, g_cur_img, best_dx, best_dy - 1);
-                float cd = zncc_at(g_prev_img, g_cur_img, best_dx, best_dy + 1);
-                float denom = 2.0f * (cu - 2.0f * best_c + cd);
-                if (fabsf(denom) > 1e-5f) {
-                    float off = (cu - cd) / denom;
-                    if (off > -0.6f && off < 0.6f) sub_dy += off;
-                }
-            }
-
-            if (best_c >= VIS_MIN_ZNCC) {
-                /* When head turns left (+yaw in Pilot Y-up frame), scene shifts RIGHT (+dx in image). */
-                double d_yaw_vis = atan2((double)sub_dx, VIS_FX_160);
-                double yaw_drift = wrap_pi(d_yaw_imu - d_yaw_vis);
-                double inst_rate = yaw_drift / dt;
-
-                if (fabs(inst_rate) <= VIS_MAX_RATE) {
-                    /* Smooth EMA bias estimate + residual drift accumulator */
-                    double alpha = (g_vis_updates < 3) ? 0.40 : 0.20;
-                    double residual = yaw_drift - g_yaw_bias_rate * dt;
-                    g_yaw_bias_rate += (inst_rate - g_yaw_bias_rate) * alpha;
-                    if (g_yaw_bias_rate > VIS_MAX_RATE) g_yaw_bias_rate = VIS_MAX_RATE;
-                    if (g_yaw_bias_rate < -VIS_MAX_RATE) g_yaw_bias_rate = -VIS_MAX_RATE;
-                    g_yaw_err_accum += residual * 0.5;
-                    /* Clamp residual to +/- 15 deg for safety */
-                    if (g_yaw_err_accum > 0.26) g_yaw_err_accum = 0.26;
-                    if (g_yaw_err_accum < -0.26) g_yaw_err_accum = -0.26;
-                    g_vis_updates++;
-                }
-            }
-            publish_drift_shm(best_c, grad, sub_dx, sub_dy);
-        }
-    } else {
-        publish_drift_shm(0.0f, grad, 0.0f, 0.0f);
+    if (!g_have_prev_img || g_cur_att.mono_ns <= g_prev_att.mono_ns) {
+        publish_drift_shm(0.0f, grad, 0.0f, 0.0f, VIS_R_NO_PREV);
+        keep_as_prev();
+        return;
     }
 
-    memcpy(g_prev_img, g_cur_img, sizeof(g_prev_img));
-    g_prev_imu_yaw = g_cur_imu_yaw;
-    g_prev_mono_ns = g_cur_mono_ns;
-    g_have_prev_img = 1;
+    double dt = (double)(g_cur_att.mono_ns - g_prev_att.mono_ns) * 1e-9;
+    double d_yaw_imu = wrap_pi(g_cur_att.yaw - g_prev_att.yaw);
+    double d_pitch_imu = g_cur_att.pitch - g_prev_att.pitch;
+    double d_roll_imu = wrap_pi(g_cur_att.roll - g_prev_att.roll);
+
+    if (dt < 4.0 || dt > 60.0 || fabs(d_yaw_imu) >= 0.28) {
+        publish_drift_shm(0.0f, grad, 0.0f, 0.0f, VIS_R_DT);
+        keep_as_prev();
+        return;
+    }
+    if (fabs(d_roll_imu) > VIS_MAX_DROLL) {
+        publish_drift_shm(0.0f, grad, 0.0f, 0.0f, VIS_R_ROLL);
+        keep_as_prev();
+        return;
+    }
+
+    /* Coarse search (step 3 px) */
+    int best_dx = 0, best_dy = 0;
+    float best_c = -2.0f;
+    for (int dy = -VIS_SEARCH_Y; dy <= VIS_SEARCH_Y; dy += 3) {
+        for (int dx = -VIS_SEARCH_X; dx <= VIS_SEARCH_X; dx += 3) {
+            float c = zncc_at(g_prev_img, g_cur_img, dx, dy);
+            if (c > best_c) { best_c = c; best_dx = dx; best_dy = dy; }
+        }
+    }
+    /* Fine search (+/- 2 px around coarse peak) */
+    int cx = best_dx, cy = best_dy;
+    for (int dy = cy - 2; dy <= cy + 2; dy++) {
+        if (dy < -VIS_SEARCH_Y || dy > VIS_SEARCH_Y) continue;
+        for (int dx = cx - 2; dx <= cx + 2; dx++) {
+            if (dx < -VIS_SEARCH_X || dx > VIS_SEARCH_X) continue;
+            float c = zncc_at(g_prev_img, g_cur_img, dx, dy);
+            if (c > best_c) { best_c = c; best_dx = dx; best_dy = dy; }
+        }
+    }
+    /* Parabolic sub-pixel refinement in X & Y */
+    float sub_dx = (float)best_dx;
+    float sub_dy = (float)best_dy;
+    if (best_dx > -VIS_SEARCH_X && best_dx < VIS_SEARCH_X) {
+        float cl = zncc_at(g_prev_img, g_cur_img, best_dx - 1, best_dy);
+        float cr = zncc_at(g_prev_img, g_cur_img, best_dx + 1, best_dy);
+        float denom = 2.0f * (cl - 2.0f * best_c + cr);
+        if (fabsf(denom) > 1e-5f) {
+            float off = (cl - cr) / denom;
+            if (off > -0.6f && off < 0.6f) sub_dx += off;
+        }
+    }
+    if (best_dy > -VIS_SEARCH_Y && best_dy < VIS_SEARCH_Y) {
+        float cu = zncc_at(g_prev_img, g_cur_img, best_dx, best_dy - 1);
+        float cd = zncc_at(g_prev_img, g_cur_img, best_dx, best_dy + 1);
+        float denom = 2.0f * (cu - 2.0f * best_c + cd);
+        if (fabsf(denom) > 1e-5f) {
+            float off = (cu - cd) / denom;
+            if (off > -0.6f && off < 0.6f) sub_dy += off;
+        }
+    }
+
+    uint32_t reason = VIS_R_OK;
+    /* A peak on the edge of the search window is not a real peak (true shift outside
+     * the window, or a repetitive texture): never learn from it. */
+    int on_edge = best_dx <= -VIS_SEARCH_X || best_dx >= VIS_SEARCH_X ||
+                  best_dy <= -VIS_SEARCH_Y || best_dy >= VIS_SEARCH_Y;
+    if (best_c < VIS_MIN_ZNCC || on_edge) {
+        reason = VIS_R_ZNCC;
+    } else {
+        /* Pitch does not drift (gravity-referenced), so the vertical image shift must be
+         * explained by the IMU pitch change. Sign-agnostic on purpose: the camera's
+         * vertical orientation is not verified, the magnitude check is enough to catch
+         * parallax and moving scenes. */
+        double d_pitch_vis = atan2((double)sub_dy, VIS_FX_160);
+        if (fabs(fabs(d_pitch_vis) - fabs(d_pitch_imu)) > VIS_MAX_PITCH_MISMATCH) {
+            reason = VIS_R_PITCH;
+        } else {
+            /* When head turns left (+yaw in Pilot Y-up frame), scene shifts RIGHT (+dx in image). */
+            double d_yaw_vis = atan2((double)sub_dx, VIS_FX_160);
+            double yaw_drift = wrap_pi(d_yaw_imu - d_yaw_vis);
+            double inst_rate = yaw_drift / dt;
+            if (fabs(yaw_drift) > VIS_MAX_STEP || fabs(inst_rate) > VIS_MAX_RATE) {
+                reason = VIS_R_STEP;
+            } else {
+                /* Residual = drift the display did NOT already remove with the old bias */
+                double residual = yaw_drift - g_yaw_bias_rate * dt;
+                double alpha = (g_vis_updates < 3) ? 0.30 : 0.15;
+                g_yaw_bias_rate += (inst_rate - g_yaw_bias_rate) * alpha;
+                if (g_yaw_bias_rate > VIS_MAX_RATE) g_yaw_bias_rate = VIS_MAX_RATE;
+                if (g_yaw_bias_rate < -VIS_MAX_RATE) g_yaw_bias_rate = -VIS_MAX_RATE;
+                double step = residual * 0.5;
+                if (step > VIS_MAX_RESID) step = VIS_MAX_RESID;
+                if (step < -VIS_MAX_RESID) step = -VIS_MAX_RESID;
+                /* No absolute clamp: dpgdc uses the change since its last recenter */
+                g_yaw_err_accum = wrap_pi(g_yaw_err_accum + step);
+                g_vis_updates++;
+                g_accept_mono_ns = mono_now_ns();
+            }
+        }
+    }
+    publish_drift_shm(best_c, grad, sub_dx, sub_dy, reason);
+    keep_as_prev();
 }
 
 static int camera_is_plugged(void) {
@@ -329,9 +446,9 @@ static void on_frame(const als_rgb_frame_t *info, uint32_t arg1, uint64_t phy,
                      int flag, const void *ext, void *handle) {
     (void)arg1; (void)phy; (void)flag; (void)ext;
     if (!g_done && info && info->vir_addr) {
-        /* Capture IMU yaw as close as possible to the camera frame */
-        g_cur_mono_ns = mono_now_ns();
-        g_cur_imu_ok = read_imu_yaw(&g_cur_imu_yaw);
+        /* Capture IMU attitude as close as possible to the camera frame */
+        g_cur_imu_ok = read_imu_att(&g_cur_att);
+        g_frames_seen++;
 
         const uint8_t *y = (const uint8_t *)info->vir_addr;
         uint32_t w = (info->width >= 320 && info->width <= 4096) ? info->width : 1280;
@@ -364,6 +481,13 @@ static void on_frame(const als_rgb_frame_t *info, uint32_t arg1, uint64_t phy,
         g_cur_has_img = 1;
 
         double ym = (double)total_sum / (double)(VW * VH);
+        /* Only 2 start-up frames are dropped (patched camera service), so auto-exposure may
+         * not have settled: a clipped (Y>235) or black (Y<4) frame does not carry a usable
+         * exposure ratio. Wait for a later frame, but never more than 6. */
+        if ((ym > 235.0 || ym < 4.0) && g_frames_seen < 6) {
+            if (g_rel_frame) g_rel_frame(handle);
+            return;
+        }
         double exp_ms = info->exp_ns > 0 ? (double)info->exp_ns / 1000000.0 : 33.3;
         double gain_x = info->gain > 0 ? (double)info->gain / 256.0 : 1.0;
         if (exp_ms < 0.05) exp_ms = 0.05;
@@ -381,6 +505,7 @@ static void on_frame(const als_rgb_frame_t *info, uint32_t arg1, uint64_t phy,
         g_ym = ym;
         g_exp_ms = exp_ms;
         g_gain_x = gain_x;
+        __sync_synchronize(); /* publish results before the flag (ARM64 is weakly ordered) */
         g_done = 1;
     }
     if (g_rel_frame) g_rel_frame(handle);
@@ -425,6 +550,9 @@ static int do_probe(char *out, size_t out_sz, int do_vis) {
 
     g_done = 0;
     g_cur_has_img = 0;
+    g_cur_imu_ok = 0;
+    g_cur_still = 0;
+    g_frames_seen = 0;
     g_target = -1;
     if (pStart() != 0) {
         cam_deinit();
@@ -435,7 +563,20 @@ static int do_probe(char *out, size_t out_sz, int do_vis) {
     cam_deinit(); /* always release rgbClientServer so other apps / restarts never hit ret:5 */
 
     if (!g_done) return -1;
-    if (do_vis) process_visual_drift();
+    __sync_synchronize();
+    if (do_vis) {
+        /* Head still around the frame? Compare the frame-time attitude with a fresh one
+         * taken now (after stop/release, typically 50-300 ms later). */
+        struct imu_att now_att;
+        if (g_cur_imu_ok && read_imu_att(&now_att) && now_att.mono_ns > g_cur_att.mono_ns) {
+            double dt = (double)(now_att.mono_ns - g_cur_att.mono_ns) * 1e-9;
+            double dang = fabs(wrap_pi(now_att.yaw - g_cur_att.yaw)) +
+                          fabs(now_att.pitch - g_cur_att.pitch) +
+                          fabs(wrap_pi(now_att.roll - g_cur_att.roll));
+            if (dt >= 0.02 && dt <= 1.0 && dang / dt < VIS_STILL_RATE) g_cur_still = 1;
+        }
+        process_visual_drift();
+    }
 
     return snprintf(out, out_sz, "ALS %d %.3f %.1f %.2f %.2f\n",
                     g_target, g_lux, g_ym, g_exp_ms, g_gain_x);

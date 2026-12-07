@@ -9,4 +9,10 @@ struct xreal_pose_shm {
     volatile float q[4];        /* x y z w, Pilot head frame (X right, Y up, Z back) */
     volatile float pos[3];
     volatile uint64_t packets;
+    /* 1 kHz accelerometer temple-tap gestures (appended, backwards-compatible) */
+    volatile uint32_t tap_seq;   /* increments on each 2x/3x gesture */
+    volatile uint32_t tap_count; /* 2 or 3 */
+    volatile uint32_t tap_side;  /* 'R' (right temple) or 'L' (left temple) */
+    volatile float    tap_peak;  /* peak high-pass accel (m/s^2) */
+    volatile float    tap_hx;    /* signed leading-edge hp_x (m/s^2) */
 };

@@ -133,6 +133,101 @@ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_feed = -1;           /* index of the subscriber fed with IMU */
 static volatile uint64_t g_live, g_last_t;
 static volatile float g_dbg[7];
+
+/* Accelerometer temple-tap detector (0% extra I/O, 0 mW), fed with every IMU sample
+ * (ICM-45686, 800 Hz). There is ONE IMU in the glasses: the side comes from the sign of
+ * the first X push (a tap on the right temple shoves the frame to -X).
+ * All timing uses the IMU sample timestamp, not the callback arrival time: samples can
+ * arrive in batches that share one arrival time. */
+static volatile uint32_t g_tap_seq = 0, g_tap_count = 0, g_tap_side = 0;
+static volatile float    g_tap_peak = 0.0f, g_tap_hx = 0.0f;
+
+static void tap_publish(int count, float peak_max, float hx_sum) {
+    g_tap_count = (uint32_t)count;
+    g_tap_side  = (hx_sum < 0.0f) ? (uint32_t)'R' : (uint32_t)'L';
+    g_tap_peak  = peak_max;
+    g_tap_hx    = hx_sum / (float)count;
+    __sync_synchronize();
+    g_tap_seq++; /* written last: readers retry if it changed while they copied */
+}
+
+static void tap_feed(float ax, float ay, float az, uint64_t mono_ns) {
+    static int init = 0;
+    static float lp[3];
+    static uint64_t prev_ns = 0;
+    static int count = 0;
+    static uint64_t last_tap_ns = 0, last_end_ns = 0;
+    static float peak_max = 0.0f, hx_sum = 0.0f;
+    static int in_shock = 0;
+    static uint64_t shock_start_ns = 0;
+    static float shock_first_hx = 0.0f, shock_first_hy = 0.0f, shock_first_hz = 0.0f, shock_peak = 0.0f;
+
+    if (!init || mono_ns <= prev_ns) {
+        if (!init) { lp[0] = ax; lp[1] = ay; lp[2] = az; init = 1; }
+        prev_ns = mono_ns;
+        return;
+    }
+    /* Low-pass with a fixed ~16.7 ms time constant whatever the sample rate is */
+    float dts = (float)(mono_ns - prev_ns) * 1e-9f;
+    prev_ns = mono_ns;
+    if (dts > 0.05f) dts = 0.05f;
+    float k = 1.0f - expf(-dts / 0.0167f);
+    lp[0] += (ax - lp[0]) * k;
+    lp[1] += (ay - lp[1]) * k;
+    lp[2] += (az - lp[2]) * k;
+
+    float hx = ax - lp[0], hy = ay - lp[1], hz = az - lp[2];
+    float mag = sqrtf(hx * hx + hy * hy + hz * hz);
+
+    /* Emit completed 2x/3x/4x series after 520 ms of quiet */
+    if (count > 0 && last_tap_ns > 0 && (mono_ns - last_tap_ns) > 520000000ull) {
+        if (count >= 2 && count <= 4) tap_publish(count, peak_max, hx_sum);
+        count = 0; peak_max = 0.0f; hx_sum = 0.0f;
+    }
+
+    const float TH_HI = 11.0f; /* ~1.12 g crisp temple tap (measured 12-29 m/s^2) */
+    const float TH_LO = 3.5f;
+    if (!in_shock) {
+        /* Rebound guard: a new tap must start >= 100 ms after the previous one started AND
+         * >= 25 ms after its shock died out, so the frame ringing after one hard tap does
+         * not count as a second tap. */
+        if (mag >= TH_HI && (last_tap_ns == 0 || ((mono_ns - last_tap_ns) >= 100000000ull &&
+                                                  (mono_ns - last_end_ns) >= 25000000ull))) {
+            in_shock = 1;
+            shock_start_ns = mono_ns;
+            shock_first_hx = hx; shock_first_hy = hy; shock_first_hz = hz;
+            shock_peak = mag;
+        }
+    } else {
+        if (mag > shock_peak) shock_peak = mag;
+        if ((mono_ns - shock_start_ns) <= 4000000ull && fabsf(hx) > fabsf(shock_first_hx)) {
+            shock_first_hx = hx; shock_first_hy = hy; shock_first_hz = hz;
+        }
+        uint64_t dur = mono_ns - shock_start_ns;
+        if (mag < TH_LO || dur > 65000000ull) {
+            in_shock = 0;
+            last_end_ns = mono_ns;
+            /* Reject long handling bumps (>55 ms) and non-horizontal shocks */
+            if (dur <= 55000000ull && fabsf(shock_first_hx) >= 0.50f * shock_peak) {
+                if (count == 0 || (mono_ns - last_tap_ns) <= 550000000ull) {
+                    count++;
+                    if (shock_peak > peak_max) peak_max = shock_peak;
+                    hx_sum += shock_first_hx;
+                } else {
+                    count = 1;
+                    peak_max = shock_peak;
+                    hx_sum = shock_first_hx;
+                }
+                last_tap_ns = shock_start_ns;
+                if (count == 4) {
+                    tap_publish(4, peak_max, hx_sum);
+                    count = 0; peak_max = 0.0f; hx_sum = 0.0f;
+                }
+            }
+        }
+    }
+}
+
 static void live_one(const uint8_t *p) {
     if (p[0] != 2) return;
     uint32_t mask; memcpy(&mask, p + 0x15, 4);
@@ -157,6 +252,7 @@ static void live_one(const uint8_t *p) {
     v[6] = v[7] = v[8] = -3200; v[9] = (float)((int16_t)r[6] / 128.0 + 25.0);
     memcpy(pkt + 0x1c, v, sizeof v);
     for (int i = 0; i < 6; i++) g_dbg[i] = v[i]; g_dbg[6] = v[9];
+    tap_feed(v[3], v[4], v[5], t); /* IMU sample time (ns), not batch arrival time */
     pthread_mutex_lock(&g_mu);
     imu_cb[g_feed](imu_ctx[g_feed], 2, (long)pkt, 0x80, 0, 0, 0, 0);
     pthread_mutex_unlock(&g_mu);
@@ -231,6 +327,18 @@ int main(int argc, char **argv) {
                 sh->seq++; __sync_synchronize();
                 memcpy((void *)sh->q, out + 3, 16); memcpy((void *)sh->pos, out, 12);
                 sh->t_ns = tq; sh->mono_ns = now_ns(); sh->packets = g_live; sh->valid = 1;
+                { /* consistent snapshot of the last gesture (IMU thread may publish meanwhile) */
+                    uint32_t ts1, ts2, tc, tsd; float tp, th; int tt = 0;
+                    do {
+                        ts1 = g_tap_seq; __sync_synchronize();
+                        tc = g_tap_count; tsd = g_tap_side; tp = g_tap_peak; th = g_tap_hx;
+                        __sync_synchronize(); ts2 = g_tap_seq;
+                    } while (ts1 != ts2 && ++tt < 4);
+                    if (ts1 == ts2) {
+                        sh->tap_count = tc; sh->tap_side = tsd;
+                        sh->tap_peak = tp; sh->tap_hx = th; sh->tap_seq = ts2; /* inside sh->seq odd window */
+                    }
+                }
                 __sync_synchronize(); sh->seq++;
             }
             _exit(0);

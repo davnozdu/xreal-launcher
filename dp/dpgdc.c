@@ -177,6 +177,7 @@ static void warp_apply(const double T[2][9]) {
 #include <sys/wait.h>
 #include <signal.h>
 #include "xreal_pose.h"
+#include "xreal_vis_drift.h"
 #include "xreal_frame.h"
 static double g_ctl_dx, g_ctl_dy, g_zoom = 1.0, g_f = 2486.0, g_sgn[3] = {1, 1, 1};
 static int g_3dof, g_conv;
@@ -233,7 +234,9 @@ static void phost_stop(void) {
  * reads the freshest quaternion from /dev/shm/xreal_pose right on the 120 Hz VO IRQ
  * and updates each eye's warp table right before NRGdcProcess (0 phase beat, 0 tearing). */
 static struct xreal_pose_shm *volatile g_pose_shm = NULL;
+static struct xreal_vis_drift_shm *volatile g_vis_drift_shm = NULL;
 static volatile int g_pose_recenter_req = 1;
+static volatile int g_anchor_lock = 0; /* 1 when /tmp/anchor_lock exists (e.g. keyboard open) */
 static volatile int g_static_dirty = 1;
 static double g_vsync_TT[2][9];
 static int g_vsync_TT_valid = 0;
@@ -337,6 +340,83 @@ static void vsync_pose_update(int eye) {
             }
         }
 
+        /* Visual-inertial yaw anti-drift (from xreal_als --daemon via /dev/shm/xreal_vis_drift):
+         * continuously cancels gyro yaw bias in BOTH Anchor and Follow modes, and gently
+         * pulls residual yaw error back to visual lock in Anchor mode.
+         *  - the bias is integrated without a cap (a cap made the correction stop after a
+         *    few minutes of a long film and the drift came back);
+         *  - a bias not confirmed by the camera for VIS_STALE_S stops being integrated
+         *    (bias changes with temperature; auto-brightness off = no more probes);
+         *  - the residual glides in with a ~1.5 s time constant (xreal_als already limits
+         *    one probe to 0.5 deg), so the screen never jumps. */
+        {
+#define VIS_STALE_S 600.0
+#define VIS_ERR_TAU_S 1.5
+            static double vis_yaw_int = 0.0;
+            static double vis_yaw_err = 0.0;
+            static double vis_yaw_err_base = 0.0;
+            static uint64_t vis_prev_mono = 0;
+            static int vis_have_err = 0;
+            struct xreal_vis_drift_shm *vd = g_vis_drift_shm;
+            double rate = 0.0, err_acc = 0.0;
+            uint64_t acc_mono = 0;
+            int vd_ok = 0;
+            if (vd && vd->magic == XREAL_VIS_DRIFT_MAGIC) {
+                uint32_t vs1, vs2, valid = 0;
+                int vt = 0;
+                do {
+                    vs1 = vd->seq; __sync_synchronize();
+                    valid = vd->valid;
+                    rate = vd->yaw_bias_rate;
+                    err_acc = vd->yaw_err_accum;
+                    acc_mono = vd->accept_mono_ns;
+                    __sync_synchronize(); vs2 = vd->seq;
+                } while ((vs1 != vs2 || (vs1 & 1)) && ++vt < 4);
+                if (vt < 4 && valid && fabs(rate) <= 0.005 && fabs(err_acc) <= M_PI) vd_ok = 1;
+                if (vd_ok) {
+                    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+                    uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+                    if (acc_mono == 0 || now_ns < acc_mono || (double)(now_ns - acc_mono) * 1e-9 > VIS_STALE_S)
+                        rate = 0.0; /* stale: keep what is integrated, stop adding */
+                }
+            }
+            if (!have_ref || g_pose_recenter_req) {
+                vis_yaw_int = 0.0;
+                vis_yaw_err = err_acc;
+                vis_yaw_err_base = err_acc;
+                vis_have_err = vd_ok;
+                vis_prev_mono = mono_ns;
+            } else if (vd_ok && !vis_have_err) {
+                /* daemon (re)appeared: re-base so the correction already applied stays put */
+                vis_yaw_err_base = err_acc - (vis_yaw_err - vis_yaw_err_base);
+                vis_yaw_err = err_acc;
+                vis_have_err = 1;
+                vis_prev_mono = mono_ns;
+            } else if (vd_ok && vis_prev_mono > 0 && mono_ns > vis_prev_mono) {
+                double vdt = (double)(mono_ns - vis_prev_mono) * 1e-9;
+                if (vdt > 0.0 && vdt < 0.05) {
+                    vis_yaw_int = remainder(vis_yaw_int + rate * vdt, 2.0 * M_PI);
+                    if (g_follow == 2) {
+                        double target = vis_yaw_err + remainder(err_acc - vis_yaw_err, 2.0 * M_PI);
+                        vis_yaw_err += (target - vis_yaw_err) * (1.0 - exp(-vdt / VIS_ERR_TAU_S));
+                    }
+                }
+                vis_prev_mono = mono_ns;
+            } else {
+                if (!vd_ok) vis_have_err = 0; /* daemon gone / reset: freeze, re-base on return */
+                vis_prev_mono = mono_ns;
+            }
+            double total_corr = vis_yaw_int + ((g_follow == 2) ? (vis_yaw_err - vis_yaw_err_base) : 0.0);
+            if (fabs(total_corr) > 1e-6) {
+                double sy = sin(-0.5 * total_corr), cy = cos(-0.5 * total_corr);
+                double nx = cy * q[0] + sy * q[2];
+                double ny = cy * q[1] + sy * q[3];
+                double nz = cy * q[2] - sy * q[0];
+                double nw = cy * q[3] - sy * q[1];
+                q[0] = nx; q[1] = ny; q[2] = nz; q[3] = nw;
+            }
+        }
+
         q[0] *= g_sgn[0]; q[1] *= g_sgn[1]; q[2] *= g_sgn[2];
         double R[9]; qmat(q, R);
         if (!have_ref || g_pose_recenter_req) {
@@ -347,8 +427,9 @@ static void vsync_pose_update(int eye) {
             anchor_recentering = 0;
             g_pose_recenter_req = 0;
         }
-        /* In Anchor mode: auto-recenter smoothly if user looks outside 16:9 screen (>28 deg H or >15 deg V) and holds ~1.0 s */
-        if (g_follow == 2) {
+        /* In Anchor mode: auto-recenter smoothly if user looks outside 16:9 screen (>28 deg H or >15 deg V) and holds ~1.0 s.
+         * Disabled while g_anchor_lock is active (e.g. on-screen keyboard). */
+        if (g_follow == 2 && !g_anchor_lock) {
             struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
             double now = ts.tv_sec + ts.tv_nsec * 1e-9;
             double dt = last_slerp_t > 0 ? now - last_slerp_t : 0.008333;
@@ -425,7 +506,7 @@ static void vsync_pose_update(int eye) {
                 }
             }
         }
-        if (g_follow == 1 && g_tau > 0) {
+        if (g_follow == 1 && !g_anchor_lock && g_tau > 0) {
             struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
             double now = ts.tv_sec + ts.tv_nsec * 1e-9;
             double dt = last_slerp_t > 0 ? now - last_slerp_t : 0;
@@ -608,6 +689,15 @@ static void *pose_thread(void *arg) {
             g_pose_shm = sh;
             printf("3dof: pose shm attached (vsync-locked 120 Hz)\n");
         }
+        if (!g_vis_drift_shm) {
+            int vfd = open(XREAL_VIS_DRIFT_SHM, O_RDONLY);
+            if (vfd >= 0) {
+                void *vm = mmap(0, 4096, PROT_READ, MAP_SHARED, vfd, 0);
+                close(vfd);
+                if (vm != MAP_FAILED) g_vis_drift_shm = (struct xreal_vis_drift_shm *)vm;
+            }
+        }
+        g_anchor_lock = (access("/tmp/anchor_lock", F_OK) == 0) ? 1 : 0;
         if (access("/tmp/pose_recenter", F_OK) == 0) {
             unlink("/tmp/pose_recenter");
             g_pose_recenter_req = 1;
@@ -1143,6 +1233,25 @@ int main(void) {
                 if (set_gamma) (void)set_gamma(gam);
                 printf("dp: applied %s (prof=%d hdr=%d duty=%d ct=%d,%d gamma=%d)\n",
                        active_disp ? "profile" : "neutral", g_dp_profile, g_dp_hdr, duty_v, ct1, ct2, gam);
+            }
+        }
+        if (!screen_done && g_app && !getenv("NOSCREEN")) {
+            screen_done = 1;
+            if (scr) printf("NRDisplaySetScreenEnableBsp(1) [app] rc=%d\n", scr(1));
+            if (lum) {
+                int init_lum = 200;
+                FILE *gf = fopen("/usrdata/opt/var/glasses.conf", "r");
+                if (gf) {
+                    char gl[64];
+                    while (fgets(gl, sizeof gl, gf)) {
+                        if (!strncmp(gl, "brightness=", 11)) {
+                            int v = atoi(gl + 11);
+                            if (v >= 50 && v <= 500) init_lum = v;
+                        }
+                    }
+                    fclose(gf);
+                }
+                printf("NRDisplaySetLuminanceValue(%d) [app] rc=%d\n", init_lum, lum(init_lum));
             }
         }
         if (paused) { usleep(100000); continue; }

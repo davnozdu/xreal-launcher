@@ -497,15 +497,23 @@ int hw_poll_temple_tap(int *out_count, char *out_side) {
         sh = (struct tap_pose_shm *)m;
     }
 
-    uint32_t tseq = sh->tap_seq;
+    /* phost rewrites the tap fields inside its pose seqlock: copy them consistently */
+    uint32_t s1, s2, tseq, cnt, side;
+    float peak, hx;
+    int tries = 0;
+    do {
+        s1 = sh->seq; __sync_synchronize();
+        tseq = sh->tap_seq;
+        cnt = sh->tap_count;
+        side = sh->tap_side;
+        peak = sh->tap_peak;
+        hx = sh->tap_hx;
+        __sync_synchronize(); s2 = sh->seq;
+    } while ((s1 != s2 || (s1 & 1)) && ++tries < 8);
+    if (tries >= 8) return 0;
     if (!inited) { last_seq = tseq; inited = 1; return 0; }
     if (tseq == last_seq) return 0;
     last_seq = tseq;
-
-    uint32_t cnt = sh->tap_count;
-    uint32_t side = sh->tap_side;
-    float peak = sh->tap_peak;
-    float hx = sh->tap_hx;
 
     FILE *lf = fopen("/tmp/tap.log", "a");
     if (lf) {

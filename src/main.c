@@ -1397,7 +1397,7 @@ int main(int argc, char **argv) {
         /* Temple-tap gestures (2x/3x left or right temple, worn-only):
          *   2x Right -> quick on-screen keyboard (+ USB HID xrealkbd in DP mode)
          *   3x Right -> DP Menu / Launcher Menu
-         *   2x Left  -> 3DoF recenter (or zoom reset)
+         *   2x Left  -> 3DoF recenter (or zoom reset); during MiniPlay video -> peek (in the player)
          *   3x Left  -> toggle AirMouse */
         {
             int tcnt = 0;
@@ -1415,6 +1415,8 @@ int main(int argc, char **argv) {
                     } else {
                         open_menu(fd, apps, &selected);
                     }
+                } else if (tside == 'L' && tcnt == 2 && stream.player) {
+                    /* MiniPlay handles 2x left itself (see-through peek) */
                 } else if (tside == 'L' && tcnt == 2) {
                     if (g_dp_on && dp_zoom > 1.01) {
                         dp_zoom = 1.0;
