@@ -193,6 +193,11 @@ void hw_apply_active(void) {
         hw_set_brightness(g_hw.brightness);
         hw_set_ec(g_hw.dimming);
         hw_set_volume(g_hw.volume);
+        /* Auto-recenter 3DoF (Anchor) when glasses are put back on */
+        {
+            int rfd = open("/tmp/pose_recenter", O_WRONLY | O_CREAT, 0644);
+            if (rfd >= 0) close(rfd);
+        }
     }
 }
 
@@ -216,6 +221,11 @@ void hw_proximity_tick(int64_t now_ms, int pilot_unloaded) {
             hw_set_screen(1);
             hw_set_brightness(g_hw.brightness);
             hw_set_ec(g_hw.dimming);
+            /* Auto-recenter 3DoF (Anchor) immediately when glasses are placed back on */
+            {
+                int rfd = open("/tmp/pose_recenter", O_WRONLY | O_CREAT, 0644);
+                if (rfd >= 0) close(rfd);
+            }
         }
     } else {
         if (g_prox_off_since == 0) g_prox_off_since = now_ms;
@@ -320,7 +330,12 @@ static void toggle_key(const char *key, int def) {
 static void row_toggle(int row) {
     if (row == 3) autostart_set(!autostart_get());
     else if (row == 4) toggle_key("dp_at_boot", 0);
-    else if (row == 5) toggle_key("follow_mode", 1);
+    else if (row == 5) {
+        int m = ((int)conf_get("follow_mode", 1) + 1) % 3;
+        char v[8];
+        snprintf(v, sizeof(v), "%d", m);
+        conf_set("follow_mode", v);
+    }
 }
 
 static void draw_settings(struct osd *d, int row, int editing) {
@@ -341,7 +356,7 @@ static void draw_settings(struct osd *d, int row, int editing) {
     osd_text(d, px + 36, py + 20, "SETTINGS", 3, 20);
 
     const char *labels[SET_ROWS] = {"Brightness", "Lens Dimming", "Global Volume", "Pilot Autostart",
-                                    "DP at Boot", "Head Follow", "Follow Smooth", "Screen Distance"};
+                                    "DP at Boot", "3DoF Mode", "Follow Smooth", "Screen Distance"};
     char val_str[SET_ROWS][24];
     int pct[SET_ROWS] = {0};
 
@@ -357,7 +372,8 @@ static void draw_settings(struct osd *d, int row, int editing) {
 
     snprintf(val_str[3], sizeof(val_str[3]), "%s", autostart_get() ? "ON" : "OFF");
     snprintf(val_str[4], sizeof(val_str[4]), "%s", conf_get("dp_at_boot", 0) != 0 ? "ON" : "OFF");
-    snprintf(val_str[5], sizeof(val_str[5]), "%s", conf_get("follow_mode", 1) != 0 ? "ON" : "OFF");
+    int fm = (int)conf_get("follow_mode", 1);
+    snprintf(val_str[5], sizeof(val_str[5]), "%s", fm == 2 ? "ANCHOR" : fm == 1 ? "FOLLOW" : "OFF");
 
     double tau = conf_get("follow_tau", 1.2);
     pct[6] = (int)((tau - TAU_MIN) * 100 / (TAU_MAX - TAU_MIN) + 0.5);
@@ -404,7 +420,7 @@ static void adjust_row(int row, int delta) {
         snprintf(v, sizeof(v), "%.1f", tau);
         conf_set("follow_tau", v);
     } else if (row == 7) {
-        int cm = (int)conf_get("dp_distance_cm", 400) + delta * 50;
+        int cm = (int)conf_get("dp_distance_cm", 400) + delta * 10;
         if (cm < DIST_MIN * 100) cm = (int)(DIST_MIN * 100);
         if (cm > DIST_MAX * 100) cm = (int)(DIST_MAX * 100);
         char v[16];

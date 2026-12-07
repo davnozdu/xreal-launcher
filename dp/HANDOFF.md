@@ -21,27 +21,30 @@
 - **`sensors-follow.sh`** не трогает датчики, пока работает `phost` (раньше выключал их при открытом меню).
 - **Комбинации кнопок** (X X ALT и «+» вместе с «−») пользователь отверг: X в AirMouse работает как клик, «+−» неудобно.
 
-## В процессе (на этом остановились)
-**Цель:** следование за головой и дистанция должны работать **для всех приложений сразу** (плеер, Files, IPTV, браузер, YouTube): один общий механизм, без переделки каждого приложения. Пользователь подтвердил, что в плеере и файловом менеджере следования пока нет.
-
-**Идея:** все приложения выводят кадры через `send_frame_to_osd` (OSD-слои 1/17, RGB565/ARGB VB-кадры с `phys_addr`) или через VO SendFrame (плеер, zero-copy YUV из VDEC). Нужен общий LD_PRELOAD-шим, который лаунчер выставляет при запуске приложений. Шим перехватывает отправку кадра и публикует его `pa` в `/dev/shm/xreal_frame` вместо VO. Если GDC умеет читать RGB565/ARGB напрямую, копирования нет и нагрузка не растёт.
-
-**Шаг сейчас:** зонд `frameprobe/fmtprobe.c` (на очках `/usrdata/opt/var/fmtprobe`):
-- кадр RGB565 с полосами (красная, зелёная, синяя, белая внизу) публикуется с кодами формата GDC (`+0x08` блока process; 2 = YUV420P) 0,1,3..15;
-- шаг k отмечен k белыми квадратиками;
-- лог в `/tmp/fmtprobe.log` на очках, `dpgdc` пишет `app frame: …` в `/usrdata/opt/var/dpgdc.log`;
-- **нужно узнать у пользователя, на каком шаге полосы были правильные**. Шаг → код: 1→0, 2→1, 3→3, 4→4 … 15→15;
-- если ни один не подошёл, попробовать ARGB8888 (stride W*4, 32 бита) или перейти на путь YUV.
-
-**Дальше:**
-1. Найден RGB-формат → шим `libxrealcomp.so`:
-   - перехватить `send_frame_to_osd(eye, frame)`: публиковать `frame->phys_addr`, `stride` и fmt, VO не трогать;
-   - перехватить `enable_osd_vo_layer` / `AR_MPI_VO_EnableVideoLayer` для слоёв 1/17, чтобы OSD не перекрывал GDC;
-   - лаунчер в режиме DP-хоста запускает приложения с `LD_PRELOAD`.
-2. Плеер: zero-copy YUV-кадры VDEC (AR_MPI_VO_SendFrame) публиковать как fmt 2 со страйдами кадра. Иначе путь `native_yuv`: `d->planar` в MMZ, вместо `NRDisplayDraw` публикация.
-3. **Память (жёстко):** фильмы не должны лагать. В режиме без Pilot при работающем `dpgdc` раньше был `AR_ERR_VDEC_NOMEM` и переход на программное декодирование. Свободно около 45 МБ MMZ, пока открыто меню, и около 53 МБ, когда оно закрыто. Проверить аппаратное декодирование 1080p в этом режиме и при необходимости освобождать pool 6 (`pilot-off.sh`/`vbtool`) на время фильма, пока DP на паузе.
-4. Звук: в режиме DP звук источника идёт в динамики через `audio_service` (UVC_AUDIO_Ai_DP). Проверить, не конфликтует ли он со звуком фильма (`xreal_audiod`, микшер другой LLM, не закоммичен).
-5. AirMouse: при выходе вызывает `NRImuStop`. Сторож поднимает `phost`, но схождение фильтра начинается заново. В режиме DP-хоста лучше брать позу из `/dev/shm/xreal_pose`. Меню после запуска AirMouse не возвращается, потому что AirMouse держит кнопки.
+## Завершено (2026-12-07, продолжение)
+1. **Причина с `fmtprobe` и форматы GDC:** дизассемблер `do_gdc_process` в `libdisplayservice.so` показал, что `pixel_format` читается из `+0x04` (а не `+0x08`), а GDC аппаратно принимает только planar-форматы (`YUV420P` / `RGB888 planar`), а не packed `RGB565`/`ARGB8888`.
+2. **Общий LD_PRELOAD-шим `libxrealcomp.so`** (`xreal-launcher/dp/libxrealcomp.c`, на очках `/usrdata/opt/lib/libxrealcomp.so`):
+   - перехватывает `dlsym` (`dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.17")`) — необходимо, т.к. все приложения грузят `libdisplayservice.so` через `dlopen`/`dlsym`;
+   - перехватывает `AR_MPI_VB_CreatePool` / `DestroyPool` и `get_osd_vb_frame` / `put_osd_vb_frame` — приложения рисуют в обычную RAM (`0 МБ MMZ` на OSD-буферы);
+   - глушит OSD-слои `1`/`17` (`enable_osd_vo_layer`, `AR_MPI_VO_*`), чтобы OSD не перекрывал GDC;
+   - в `send_frame_to_osd(0, frame)` (игнорируя `eye != 0`) делает NEON-конвертацию `RGB565`/`BGRA8888` → `YUV420P` (BT.601 full range) в 3 MMZ-буфера (`3 × 3.04 МБ = 9.1 МБ`) и публикует в `/dev/shm/xreal_frame`;
+   - также перехватывает `NRDisplayConfigService` и `NRDisplayDraw` для быстрого `--yuv` пути в `xreal_miniplay`;
+   - перехватывает `setenv("LD_PRELOAD", ...)`, чтобы дочерние запуски плеера из `xreal_filemanager` / `xreal_plex` (которые выставляют `LD_PRELOAD` для ffmpeg60) не теряли `libxrealcomp.so`.
+3. **Лаунчер (`xreal-launcher/src/main.c`):**
+   - `launch_app` теперь корректно разбирает несколько `KEY=VAL` в `a->env` и в режиме компоновщика добавляет `/usrdata/opt/lib/libxrealcomp.so` в `LD_PRELOAD` для всех приложений (кроме `airmouse`) и `run_portal_action`.
+4. **Память MMZ и 1080p аппаратный декодер (`frameprobe/dpgdc.c`, `xreal-launcher/dp/dpgdc.c`):**
+   - при уходе DP в паузу (`/tmp/dp.mode = off`) `dpgdc` после `irq(0)` сам освобождает VB pool 6 (`+25 МБ MMZ`, свободно `69.5 МБ` с меню и `78.5 МБ` без меню); при возврате DP (`on`) восстанавливает pool 6 (`recreated as 6`) перед `irq(1)`. Проверено после чистой перезагрузки и цикла `off → on → off` (`DP get 24, 0 failed`, CPU idle 81%, ошибок в `dmesg` нет).
+   - проверено аппаратное декодирование `/usrdata/t1080.mp4` на `xreal_miniplay`:
+     - `--hwdecode` (RGB565 → NEON YUV): `Hardware H.264 decoder ready: 1920x1080 at 30 fps`, `121 frames, dropped 0`, `decode 0.02 ms, prepare 12.13 ms, submit 20.89 ms`;
+     - `--yuv --hwdecode` (native YUV → `NRDisplayDraw`): `120 frames, dropped 0`, `decode 0.04 ms, prepare 6.24 ms, submit 4.19 ms` (итого ~10.5 мс даже на 504 МГц).
+5. **Звук:** `xreal_audiod` и `audio_service` работают вместе, `xreal_miniplay` подключается к `xreal_audiod` без ошибок (проверить ушами при просмотре фильма с подключённым DP).
+6. **AirMouse (`xreal-launcher/src/xrealmouse.c`):**
+   - если `/dev/shm/xreal_pose` активен (`phost` работает), `xrealmouse` берёт вращение прямо из `xreal_pose` и не вызывает `NRImuStart`/`NRImuStop`/`iio_sensors`, не сбивая 3DoF-фильтр `phost`; при отсутствии `phost` сохраняется прежний путь через `libimu.so`;
+   - при запуске AirMouse из меню лаунчер сразу закрывает меню и включает DP (`g_dp_on=1`), без чёрного экрана.
+7. **Режим якоря (`ANCHOR`) и оптимизация 3DoF (единый конвейер для `FOLLOW` и `ANCHOR`):**
+   - **Settings → 3DoF Mode** (`xreal-launcher/src/hw.c`): 3 режима `OFF` (0) → `FOLLOW` (1) → `ANCHOR` (2); шаг **Screen Distance** уменьшен до **10 см**;
+   - **центровка (Recenter):** короткое нажатие **ALT** вне меню (кроме AirMouse) или удержание **X** 1–3 с; **автоцентровка** при надевании очков (`hw_proximity_tick`), при переключении в `ANCHOR`, и плавный переезд (~0.6 с), если в `ANCHOR` отвернуться >45° и держать голову спокойно ~2.2 с; защита от переворота экрана за спиной (`w0 < 0.15`);
+   - **Vsync-locked 120 Гц + NEON + 4-буферное кольцо `warp` в кэшированной MMZ** (`frameprobe/dpgdc.c`): поза читается прямо в `vo_cb` на 120 Гц Vsync, `warp[e][0..3]` выделены через `AR_MPI_SYS_MmzAlloc_Cached` + `MmzFlushCache` и атомарно переключаются через `g_stGdcParam[eye] + 0xf4` (подтверждено по регистру GDC `+0x64` через `regdump`: волны/tearing исчезли на 60 и 120 Гц DP), точное оптическое фокусное расстояние `g_f = 2486`, заводское упреждение `PRED_MS=12` в `phost` (убрало троение при резких поворотах), убран спам в `/usrdata/opt/var/dpgdc.log`. Итог по замерам на очках: **`120.0 fps` DP, `gdc0:120, gdc1:120, cberr 0`, 69/78 МБ свободной MMZ**.
 
 ## Состояние очков / бэкапы
 - На очках:

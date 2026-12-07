@@ -407,6 +407,21 @@ static int reopen_menu(struct osd *display, int kfd, const char *id) {
     return -1;
 }
 
+static void set_compositor_preload(void) {
+    if (!osd_use_compositor) return;
+    const char *shim = "/usrdata/opt/lib/libxrealcomp.so";
+    if (access(shim, R_OK) != 0) return;
+    const char *cur = getenv("LD_PRELOAD");
+    if (cur && *cur) {
+        if (strstr(cur, "libxrealcomp.so")) return;
+        char buf[1024];
+        snprintf(buf, sizeof(buf), "%s:%s", shim, cur);
+        setenv("LD_PRELOAD", buf, 1);
+    } else {
+        setenv("LD_PRELOAD", shim, 1);
+    }
+}
+
 static int launch_app(const struct app_entry *a) {
     close_leftover_apps();
     char args[sizeof(a->args)];
@@ -428,12 +443,16 @@ static int launch_app(const struct app_entry *a) {
         if (a->env[0]) {
             char env[sizeof(a->env)];
             snprintf(env, sizeof(env), "%s", a->env);
-            char *eq = strchr(env, '=');
-            if (eq) {
-                *eq = '\0';
-                setenv(env, eq + 1, 1);
+            char *esave = NULL;
+            for (char *tok = strtok_r(env, " ", &esave); tok; tok = strtok_r(NULL, " ", &esave)) {
+                char *eq = strchr(tok, '=');
+                if (eq) {
+                    *eq = '\0';
+                    setenv(tok, eq + 1, 1);
+                }
             }
         }
+        if (strcmp(a->id, "airmouse") != 0) set_compositor_preload();
         execv(a->exec, argv);
         _exit(127);
     }
@@ -500,6 +519,7 @@ static void run_portal_action(const char *action) {
     close_leftover_apps();
     pid_t pid = fork();
     if (pid == 0) {
+        set_compositor_preload();
         if (mode == 0) {
             setenv("LD_LIBRARY_PATH", "/lib:/usr/lib:/usrdata/pilot/bin", 1);
             execl(PLAYER_BIN, "xreal_miniplay", target, (char *)NULL);
@@ -892,6 +912,18 @@ static int open_menu(int kfd, struct app_entry *apps, int *selected) {
             /* the menu does not hold event0 while an app runs: say so (airmouse.sh reads it) */
             unlink(MENU_MARK);
             launch_app(&chosen);
+            if (strcmp(chosen.id, "airmouse") == 0) {
+                /* AirMouse controls the host over DP: if it started, close the menu and
+                 * show DP right away instead of spinning in reopen_menu while it grabs event0. */
+                FILE *pf = fopen("/usrdata/opt/var/xrealmouse.pid", "r");
+                int apid = 0;
+                if (pf) { (void)fscanf(pf, "%d", &apid); fclose(pf); }
+                if (apid > 0 && kill((pid_t)apid, 0) == 0) {
+                    g_dp_on = 1;
+                    log_msg("airmouse active (pid %d): switching to DP", apid);
+                    break;
+                }
+            }
             if (reopen_menu(&display, kfd, chosen.id) != 0) break;
         }
         count = load_menu_entries(apps);
@@ -1161,7 +1193,7 @@ int main(int argc, char **argv) {
     int64_t auto_menu_at = g_cfg.pilot_autostart ? 0 : now_ms() + 2000;
     if (g_dp_host && g_dp_on) auto_menu_at = 0;   /* DP at boot: straight to the picture */
     if (g_dp_host) dp_show(g_dp_on);
-    int up_was = 0, dn_was = 0;
+    int up_was = 0, dn_was = 0, alt_was = 0;
 
     log_msg("build: %s", BUILD_TAG);
     if (g_dp_host) log_msg("pilot-free DP host: dp_at_boot=%d, menu=%d X clicks, DP switch = first menu item", g_cfg.dp_at_boot, g_cfg.clicks_menu_dp);
@@ -1213,6 +1245,15 @@ int main(int argc, char **argv) {
                 reboot_now();
             }
         } else {
+            if (g_dp_host && alt_held_at > 0) {
+                int64_t held = now - alt_held_at;
+                if (held >= 1000 && held < HOLD_REBOOT_MS) {
+                    int rfd = open("/tmp/pose_recenter", O_WRONLY | O_CREAT, 0644);
+                    if (rfd >= 0) close(rfd);
+                    taps = 0; was_down = 0; /* long press is recenter, not a tap */
+                    log_msg("X held %lld ms -> 3DoF recenter", (long long)held);
+                }
+            }
             alt_held_at = 0;
         }
         stream_tick(&stream, now);
@@ -1234,6 +1275,24 @@ int main(int argc, char **argv) {
             }
             up_was = up;
             dn_was = dn;
+
+            /* Short ALT tap outside menu (when AirMouse is not active): recenter 3DoF (Anchor) */
+            int alt = keys_is_down(fd, g_cfg.menu_key) == 1;
+            if (alt_was && !alt) {
+                int am_active = 0;
+                FILE *pf = fopen("/usrdata/opt/var/xrealmouse.pid", "r");
+                if (pf) {
+                    int apid = 0;
+                    if (fscanf(pf, "%d", &apid) == 1 && apid > 0 && kill((pid_t)apid, 0) == 0) am_active = 1;
+                    fclose(pf);
+                }
+                if (!am_active) {
+                    int rfd = open("/tmp/pose_recenter", O_WRONLY | O_CREAT, 0644);
+                    if (rfd >= 0) close(rfd);
+                    log_msg("ALT tap -> 3DoF recenter");
+                }
+            }
+            alt_was = alt;
         }
         if (down == 1 && !was_down) {
             was_down = 1;

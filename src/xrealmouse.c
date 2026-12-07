@@ -13,6 +13,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -308,6 +309,77 @@ static void on_hup(int sig) {
     g_reload = 1;
 }
 
+/* /dev/shm/xreal_pose from phost (Pilot-free DP host): read pose without touching libimu */
+struct xreal_pose_shm {
+    volatile uint32_t seq;
+    volatile uint32_t valid;
+    volatile uint64_t t_ns;
+    volatile uint64_t mono_ns;
+    volatile float q[4];
+    volatile float pos[3];
+    volatile uint64_t packets;
+};
+
+static void pose_shm_step(const struct xreal_pose_shm *sh, double prev_q[4], int *have_prev, uint64_t *prev_t) {
+    double q[4];
+    uint32_t s1, s2;
+    uint64_t t_ns;
+    int valid;
+    int tries = 0;
+    do {
+        s1 = sh->seq;
+        __sync_synchronize();
+        valid = (int)sh->valid;
+        t_ns = sh->t_ns;
+        for (int i = 0; i < 4; i++) q[i] = sh->q[i];
+        __sync_synchronize();
+        s2 = sh->seq;
+    } while ((s1 != s2 || (s1 & 1)) && ++tries < 16);
+    if (!valid || tries >= 16) return;
+    if (!*have_prev) {
+        memcpy(prev_q, q, sizeof(q));
+        *prev_t = t_ns;
+        *have_prev = 1;
+        return;
+    }
+    double dt = (*prev_t > 0 && t_ns > *prev_t) ? (double)(t_ns - *prev_t) * 1e-9 : 0.008;
+    if (dt <= 0.0005 || dt > 0.1) {
+        memcpy(prev_q, q, sizeof(q));
+        *prev_t = t_ns;
+        return;
+    }
+    /* dq = q_prev^-1 * q; head frame: X right (pitch), Y forward, Z up (yaw) */
+    double px = prev_q[0], py = prev_q[1], pz = prev_q[2], pw = prev_q[3];
+    double dqx =  pw * q[0] - px * q[3] - py * q[2] + pz * q[1];
+    double dqz =  pw * q[2] - px * q[1] + py * q[0] - pz * q[3];
+    double dqw =  pw * q[3] + px * q[0] + py * q[1] + pz * q[2];
+    if (dqw < 0.0) { dqx = -dqx; dqz = -dqz; }
+    memcpy(prev_q, q, sizeof(q));
+    *prev_t = t_ns;
+
+    const double rad2deg = 57.29577951308232;
+    double cy = (-2.0 * dqx * rad2deg) / dt;   /* pitch: + = down */
+    double cz = ( 2.0 * dqz * rad2deg) / dt;   /* yaw:   + = left */
+    if (dabs(cy) < DEADZONE) cy = 0.0;
+    if (dabs(cz) < DEADZONE) cz = 0.0;
+
+    g_rate_y += (cy - g_rate_y) * SMOOTH;
+    g_rate_p += (cz - g_rate_p) * SMOOTH;
+
+    double gx = g_speed, gy = g_speed;
+    if (g_accel > 0.0) {
+        double ax = dabs(g_rate_p) / 15.0;
+        double ay = dabs(g_rate_y) / 15.0;
+        if (ax > 1.0) ax = 1.0;
+        if (ay > 1.0) ay = 1.0;
+        gx = g_speed * (1.0 + g_accel * ax);
+        gy = g_speed * (1.0 + g_accel * ay);
+    }
+    if (dabs(g_rate_p) > 1.0 || dabs(g_rate_y) > 1.0) g_last_activity = now_us();
+    g_py += g_rate_y * dt * gy * g_invert_y;
+    g_px += -g_rate_p * dt * gx * g_invert_x;
+}
+
 static void on_term(int sig) {
     (void)sig;
     g_quit = 1;
@@ -415,32 +487,62 @@ int main(int argc, char **argv) {
         }
     }
 
-    void *lib = dlopen("/lib/libimu.so", RTLD_LAZY);
-    if (!lib) {
-        printf("[xrealmouse] dlopen libimu failed: %s\n", dlerror());
-        fflush(stdout);
-        return 2;
+    /* Prefer /dev/shm/xreal_pose when phost is running (Pilot-free DP host) so we never
+     * call NRImuStart/NRImuStop and disturb phost's 3DoF filter. */
+    struct xreal_pose_shm *pose_shm = NULL;
+    double pose_prev_q[4] = {0, 0, 0, 1};
+    int pose_have_prev = 0;
+    uint64_t pose_prev_t = 0;
+    {
+        int pfd_shm = open("/dev/shm/xreal_pose", O_RDONLY);
+        if (pfd_shm >= 0) {
+            void *m = mmap(NULL, 4096, PROT_READ, MAP_SHARED, pfd_shm, 0);
+            close(pfd_shm);
+            if (m != MAP_FAILED) {
+                struct xreal_pose_shm *sh = (struct xreal_pose_shm *)m;
+                uint64_t p0 = sh->packets;
+                usleep(40000);
+                if (sh->valid && sh->packets != p0) {
+                    pose_shm = sh;
+                    printf("[xrealmouse] using /dev/shm/xreal_pose (phost active)\n");
+                    fflush(stdout);
+                } else {
+                    munmap(m, 4096);
+                }
+            }
+        }
     }
-    int (*set_cb_eis)(void (*)(const void *, int)) = dlsym(lib, "NRImuSetCallback_EIS");
-    int (*set_cb)(void (*)(const void *, int)) = dlsym(lib, "NRImuSetCallback");
-    int (*imu_start)(void) = dlsym(lib, "NRImuStart");
-    int (*imu_stop)(void) = dlsym(lib, "NRImuStop");
-    if ((!set_cb_eis && !set_cb) || !imu_start || !imu_stop) {
-        printf("[xrealmouse] libimu symbols missing\n");
-        fflush(stdout);
-        return 3;
+
+    int (*imu_stop)(void) = NULL;
+    if (!pose_shm) {
+        void *lib = dlopen("/lib/libimu.so", RTLD_LAZY);
+        if (!lib) {
+            printf("[xrealmouse] dlopen libimu failed: %s\n", dlerror());
+            fflush(stdout);
+            return 2;
+        }
+        int (*set_cb_eis)(void (*)(const void *, int)) = dlsym(lib, "NRImuSetCallback_EIS");
+        int (*set_cb)(void (*)(const void *, int)) = dlsym(lib, "NRImuSetCallback");
+        int (*imu_start)(void) = dlsym(lib, "NRImuStart");
+        imu_stop = dlsym(lib, "NRImuStop");
+        if ((!set_cb_eis && !set_cb) || !imu_start || !imu_stop) {
+            printf("[xrealmouse] libimu symbols missing\n");
+            fflush(stdout);
+            return 3;
+        }
+        iio_sensors(1);
+        if (imu_start() != 0) {
+            printf("[xrealmouse] NRImuStart failed\n");
+            fflush(stdout);
+            return 4;
+        }
+        if (set_cb_eis) set_cb_eis(on_batch);
+        if (set_cb) set_cb(on_batch);
     }
-    iio_sensors(1);
-    if (imu_start() != 0) {
-        printf("[xrealmouse] NRImuStart failed\n");
-        fflush(stdout);
-        return 4;
-    }
-    if (set_cb_eis) set_cb_eis(on_batch);
-    if (set_cb) set_cb(on_batch);
 
     if (g_verbose) {
-        printf("[xrealmouse] IMU running, hidg %d, input fd %d\n", g_hid, kfd);
+        printf("[xrealmouse] IMU running (%s), hidg %d, input fd %d\n",
+               pose_shm ? "xreal_pose" : "libimu", g_hid, kfd);
         fflush(stdout);
     }
 
@@ -487,6 +589,7 @@ int main(int argc, char **argv) {
             }
         }
 
+        if (pose_shm) pose_shm_step(pose_shm, pose_prev_q, &pose_have_prev, &pose_prev_t);
         flush_motion(0);
 
         /* выход: центр + ALT вместе, дважды (каждое нажатие пары — один клик).
@@ -535,8 +638,12 @@ int main(int argc, char **argv) {
         pilot_signal(SIGCONT);
         printf("[xrealmouse] pilot resumed\n");
     }
-    if (imu_stop) imu_stop();
-    iio_sensors(0);
+    if (pose_shm) {
+        munmap(pose_shm, 4096);
+    } else {
+        if (imu_stop) imu_stop();
+        iio_sensors(0);
+    }
     unlink(PID_PATH);
     printf("[xrealmouse] stop\n");
     fflush(stdout);

@@ -17,6 +17,7 @@
  *      HOLD (frames held before release, default 2), TMO (GetFrame ms, 100)
  */
 #define _GNU_SOURCE
+#include <arm_neon.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <stdint.h>
@@ -98,19 +99,70 @@ static void *ctl_thread(void *arg) {
 /* Live warp-table edit (3DoF test): /tmp/gdc_w = "dx dy" pixels -> every matrix of the
  * 35x61 block table gets H' = T(dx,dy) * H (row0 += dx*row2, row1 += dy*row2). */
 #define WARP_MATS (35 * 61)
-static float *g_warp_va[2], *g_warp_base[2];
+#define WARP_RING 4
+static float *g_warp_va[2][WARP_RING], *g_warp_base[2];
+static uint64_t g_warp_pa[2][WARP_RING];
+static uint32_t *g_warp_reg[2]; /* g_stGdcParam[eye] + 0xf4 (warp phys) */
+static int g_warp_buf[2];
 static int g_warp_n;
-static void warp_apply(const double T[2][9]) {
-    for (int e = 0; e < 2; e++) {
-        if (!g_warp_va[e] || !g_warp_base[e] || g_warp_n < WARP_MATS * 9) continue;
-        for (int m = 0; m < WARP_MATS; m++) {
-            const float *b = g_warp_base[e] + m * 9; float o[9];
-            for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++)
-                o[i * 3 + j] = (float)(T[e][i * 3 + 0] * b[0 * 3 + j] + T[e][i * 3 + 1] * b[1 * 3 + j] + T[e][i * 3 + 2] * b[2 * 3 + j]);
-            memcpy(g_warp_va[e] + m * 9, o, sizeof o);
+static int (*g_mmz_flush)(uint64_t, void *, uint32_t);
+static void warp_apply_eye(int e, const double T[9]) {
+    if (!g_warp_base[e] || g_warp_n < WARP_MATS * 9) return;
+    int nb = g_warp_reg[e] ? ((g_warp_buf[e] + 1) % WARP_RING) : 0;
+    float *dst = g_warp_va[e][nb];
+    if (!dst) return;
+    float t0 = (float)T[0], t1 = (float)T[1], t2 = (float)T[2];
+    float t3 = (float)T[3], t4 = (float)T[4], t5 = (float)T[5];
+    float t6 = (float)T[6], t7 = (float)T[7], t8 = (float)T[8];
+    int affine = (t6 == 0.0f && t7 == 0.0f && t8 == 1.0f);
+    const float *b = g_warp_base[e];
+    if (affine && t1 == 0.0f && t3 == 0.0f) {
+        /* Fastest path (CONV=28): T = [t0 0 t2; 0 t4 t5; 0 0 1], NEON in cached MMZ (~0.1 ms) */
+        float32x4_t vt0 = vdupq_n_f32(t0), vt2 = vdupq_n_f32(t2);
+        float32x4_t vt4 = vdupq_n_f32(t4), vt5 = vdupq_n_f32(t5);
+        for (int m = 0; m < WARP_MATS; m++, b += 9, dst += 9) {
+            float32x4_t r0 = vld1q_f32(b + 0);
+            float32x4_t r1 = vld1q_f32(b + 3);
+            float32x4_t r2 = {b[6], b[7], b[8], 0.0f};
+            float32x4_t o0 = vmlaq_f32(vmulq_f32(r0, vt0), r2, vt2);
+            float32x4_t o1 = vmlaq_f32(vmulq_f32(r1, vt4), r2, vt5);
+            dst[0] = vgetq_lane_f32(o0, 0); dst[1] = vgetq_lane_f32(o0, 1); dst[2] = vgetq_lane_f32(o0, 2);
+            dst[3] = vgetq_lane_f32(o1, 0); dst[4] = vgetq_lane_f32(o1, 1); dst[5] = vgetq_lane_f32(o1, 2);
+            dst[6] = b[6]; dst[7] = b[7]; dst[8] = b[8];
+        }
+    } else if (affine) {
+        for (int m = 0; m < WARP_MATS; m++, b += 9, dst += 9) {
+            dst[0] = t0 * b[0] + t1 * b[3] + t2 * b[6];
+            dst[1] = t0 * b[1] + t1 * b[4] + t2 * b[7];
+            dst[2] = t0 * b[2] + t1 * b[5] + t2 * b[8];
+            dst[3] = t3 * b[0] + t4 * b[3] + t5 * b[6];
+            dst[4] = t3 * b[1] + t4 * b[4] + t5 * b[7];
+            dst[5] = t3 * b[2] + t4 * b[5] + t5 * b[8];
+            dst[6] = b[6]; dst[7] = b[7]; dst[8] = b[8];
+        }
+    } else {
+        for (int m = 0; m < WARP_MATS; m++, b += 9, dst += 9) {
+            dst[0] = t0 * b[0] + t1 * b[3] + t2 * b[6];
+            dst[1] = t0 * b[1] + t1 * b[4] + t2 * b[7];
+            dst[2] = t0 * b[2] + t1 * b[5] + t2 * b[8];
+            dst[3] = t3 * b[0] + t4 * b[3] + t5 * b[6];
+            dst[4] = t3 * b[1] + t4 * b[4] + t5 * b[7];
+            dst[5] = t3 * b[2] + t4 * b[5] + t5 * b[8];
+            dst[6] = t6 * b[0] + t7 * b[3] + t8 * b[6];
+            dst[7] = t6 * b[1] + t7 * b[4] + t8 * b[7];
+            dst[8] = t6 * b[2] + t7 * b[5] + t8 * b[8];
         }
     }
+    if (g_mmz_flush) g_mmz_flush(g_warp_pa[e][nb], g_warp_va[e][nb], (uint32_t)(WARP_MATS * 9 * sizeof(float)));
     __sync_synchronize();
+    if (g_warp_reg[e]) {
+        *g_warp_reg[e] = (uint32_t)g_warp_pa[e][nb];
+        g_warp_buf[e] = nb;
+    }
+}
+static void warp_apply(const double T[2][9]) {
+    warp_apply_eye(0, T[0]);
+    warp_apply_eye(1, T[1]);
 }
 /* 3DoF: pose from /dev/shm/xreal_pose (phost POSED).  Display pixel p shows the
  * world-locked virtual-screen pixel s = A * M^T * A^-1 * p, M = R_now^T * R_ref,
@@ -125,7 +177,7 @@ static void warp_apply(const double T[2][9]) {
 #include <signal.h>
 #include "xreal_pose.h"
 #include "xreal_frame.h"
-static double g_ctl_dx, g_ctl_dy, g_zoom = 1.0, g_f = 1101.5, g_sgn[3] = {1, 1, 1};
+static double g_ctl_dx, g_ctl_dy, g_zoom = 1.0, g_f = 2486.0, g_sgn[3] = {1, 1, 1};
 static int g_3dof, g_conv;
 static double g_tau = 1.2;
 static double g_dist_m = 4.0;   /* virtual screen distance (Pilot default 4 m = the captured tables) */
@@ -162,6 +214,7 @@ static void phost_start(void) {
         int fd = open("/tmp/posed.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); close(fd); }
         setenv("LIVE", "1", 1); setenv("POSED", "1", 1);
+        setenv("PRED_MS", getenv("PRED_MS") ? getenv("PRED_MS") : "12", 1);
         execl("/usrdata/opt/phost/phost", "phost", "0", "1", (char *)NULL);
         _exit(127);
     }
@@ -175,105 +228,179 @@ static void phost_stop(void) {
     printf("3dof: phost stopped (IMU off)\n");
     g_phost = 0;
 }
-static void apply_T(const double T[9]) {
-    /* stereo disparity relative to the 4 m the tables were made for:
-     * per eye (IPD/2)*fx/D = 80.06/D px (player's numbers), eye0 = left */
-    double TT[2][9];
+/* Vsync-locked 3DoF state: pose_thread manages phost/config/recenter, while vo_cb
+ * reads the freshest quaternion from /dev/shm/xreal_pose right on the 120 Hz VO IRQ
+ * and updates each eye's warp table right before NRGdcProcess (0 phase beat, 0 tearing). */
+static struct xreal_pose_shm *volatile g_pose_shm = NULL;
+static volatile int g_pose_recenter_req = 1;
+static volatile int g_static_dirty = 1;
+static double g_vsync_TT[2][9];
+static int g_vsync_TT_valid = 0;
+static double g_pred_ms = 0.0; /* disabled by default: phost uses native libnr_perception PRED_MS */
+static volatile int g_warp_phase = 0; /* 0 = right before NRGdcProcess with 4-buffer ring, 1..8 = on vo1 event 2 #phase */
+static int g_vo1_ev2 = 0;
+
+static void compute_stereo_T(const double T[9], double TT[2][9]) {
     double d = g_disp_sign * (80.06 / g_dist_m - 80.06 / 4.0);
     for (int e = 0; e < 2; e++) {
         double sh = e == 0 ? -d : d;   /* content right for the left eye: source x - d */
         for (int j = 0; j < 9; j++) TT[e][j] = T[j];
         for (int j = 0; j < 3; j++) TT[e][j] += sh * T[6 + j];
     }
-    warp_apply(TT);
 }
-static void *pose_thread(void *arg) {
-    (void)arg;
-    struct xreal_pose_shm *sh = NULL;
-    double Rref[9]; int have_ref = 0; unsigned n = 0;
-    int static_dirty = 1;
-    for (;;) {
-        usleep(4000);
-        if (!g_3dof) continue;
-        if (g_phost > 0 && waitpid(g_phost, NULL, WNOHANG) == g_phost) { printf("3dof: phost died\n"); g_phost = 0; }
-        { /* follow speed from the launcher config, re-read every second:
-           * follow_mode=0 world-locked / 1 follow (default); follow_tau=seconds (default 1.2) */
-            static unsigned tick; static time_t mt;
-            if ((tick++ % 250) == 0) {
-                struct stat st;
-                if (!stat("/usrdata/xreal_launcher.conf", &st) && st.st_mtime != mt) {
-                    mt = st.st_mtime;
-                    FILE *cf = fopen("/usrdata/xreal_launcher.conf", "r");
-                    if (cf) {
-                        char l[128]; int mode = 1; double tau = 1.2, dist = 400;
-                        while (fgets(l, sizeof l, cf)) {
-                            if (!strncmp(l, "follow_mode=", 12)) mode = atoi(l + 12);
-                            else if (!strncmp(l, "follow_tau=", 11)) tau = atof(l + 11);
-                            else if (!strncmp(l, "dp_distance_cm=", 15)) dist = atof(l + 15);
-                        }
-                        if (dist < 100) dist = 100; if (dist > 1000) dist = 1000;
-                        g_dist_m = dist / 100.0;
-                        /* farther = same physical screen, smaller picture (as Pilot); 4 m = tables as captured */
-                        g_zoom = 4.0 / g_dist_m; if (g_zoom > 2.0) g_zoom = 2.0;
-                        printf("3dof: distance %.2f m -> zoom %.2f\n", g_dist_m, g_zoom);
-                        fclose(cf);
-                        if (tau < 0.05) tau = 0.05; if (tau > 10) tau = 10;
-                        g_tau = tau;
-                        g_follow = mode ? 1 : 0;
-                        static_dirty = 1;
-                        printf("3dof: follow_mode %d tau %.2f s\n", mode, tau);
+
+static void vsync_pose_update(int eye) {
+    if (!g_3dof) return;
+    if (!g_follow) {
+        if (g_static_dirty) {
+            double T[9];
+            build_T(NULL, T);
+            compute_stereo_T(T, g_vsync_TT);
+            g_vsync_TT_valid = 1;
+            g_static_dirty = 0;
+            warp_apply(g_vsync_TT);
+        }
+        return;
+    }
+    if (eye == 0) {
+        struct xreal_pose_shm *sh = g_pose_shm;
+        if (!sh) return;
+        double q[4]; uint64_t mono_ns = 0; uint32_t s1, s2; int tries = 0;
+        do {
+            s1 = sh->seq; __sync_synchronize();
+            for (int i = 0; i < 4; i++) q[i] = sh->q[i];
+            mono_ns = sh->mono_ns;
+            __sync_synchronize(); s2 = sh->seq;
+        } while ((s1 != s2 || (s1 & 1)) && ++tries < 8);
+        if (tries >= 8 || !sh->valid || sh->packets < 3000) return;
+
+        static double Rref[9];
+        static int have_ref = 0;
+        static double last_slerp_t = 0;
+        static double prev_q[4] = {0, 0, 0, 1};
+        static uint64_t prev_mono = 0;
+        static double omega[3] = {0, 0, 0};
+        static double anchor_prev_R[9];
+        static int anchor_have_prev = 0;
+        static double anchor_still_s = 0.0;
+        static int anchor_recentering = 0;
+
+        /* Estimate smoothed angular velocity (rad/s) for latency prediction */
+        if (prev_mono > 0 && mono_ns > prev_mono) {
+            double dt = (double)(mono_ns - prev_mono) * 1e-9;
+            if (dt > 0.001 && dt < 0.05) {
+                /* dq = prev_q^-1 * q */
+                double px = prev_q[0], py = prev_q[1], pz = prev_q[2], pw = prev_q[3];
+                double dqx = pw * q[0] - px * q[3] - py * q[2] + pz * q[1];
+                double dqy = pw * q[1] + px * q[2] - py * q[0] - pz * q[3];
+                double dqz = pw * q[2] - px * q[1] + py * q[0] - pz * q[3];
+                double dqw = pw * q[3] + px * q[0] + py * q[1] + pz * q[2];
+                if (dqw < 0) { dqx = -dqx; dqy = -dqy; dqz = -dqz; }
+                double wx = 2.0 * dqx / dt, wy = 2.0 * dqy / dt, wz = 2.0 * dqz / dt;
+                /* EMA smoothing avoids amplifying tiny IMU noise while tracking fast turns */
+                omega[0] += (wx - omega[0]) * 0.45;
+                omega[1] += (wy - omega[1]) * 0.45;
+                omega[2] += (wz - omega[2]) * 0.45;
+            } else {
+                omega[0] = omega[1] = omega[2] = 0;
+            }
+        }
+        memcpy(prev_q, q, sizeof q);
+        prev_mono = mono_ns;
+
+        if (g_pred_ms > 0.0) {
+            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+            uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+            double age = (mono_ns > 0 && now_ns > mono_ns) ? (double)(now_ns - mono_ns) * 1e-9 : 0.0;
+            if (age > 0.02) age = 0.02;
+            double tp = age + g_pred_ms * 1e-3;
+            double dx = 0.5 * omega[0] * tp, dy = 0.5 * omega[1] * tp, dz = 0.5 * omega[2] * tp;
+            double ang = sqrt(dx * dx + dy * dy + dz * dz);
+            if (ang > 1e-6 && ang < 0.35) {
+                double s = sin(ang) / ang, c = cos(ang);
+                double px = dx * s, py = dy * s, pz = dz * s, pw = c;
+                /* q_pred = q * dq_pred */
+                double nx = q[3] * px + q[0] * pw + q[1] * pz - q[2] * py;
+                double ny = q[3] * py - q[0] * pz + q[1] * pw + q[2] * px;
+                double nz = q[3] * pz + q[0] * py - q[1] * px + q[2] * pw;
+                double nw = q[3] * pw - q[0] * px - q[1] * py - q[2] * pz;
+                double inv = 1.0 / sqrt(nx * nx + ny * ny + nz * nz + nw * nw);
+                q[0] = nx * inv; q[1] = ny * inv; q[2] = nz * inv; q[3] = nw * inv;
+            }
+        }
+
+        q[0] *= g_sgn[0]; q[1] *= g_sgn[1]; q[2] *= g_sgn[2];
+        double R[9]; qmat(q, R);
+        if (!have_ref || g_pose_recenter_req) {
+            memcpy(Rref, R, sizeof R);
+            have_ref = 1;
+            last_slerp_t = 0;
+            anchor_still_s = 0.0;
+            anchor_recentering = 0;
+            g_pose_recenter_req = 0;
+        }
+        /* In Anchor mode: auto-recenter smoothly if user looks >45 deg away and stays still for ~2.2 s */
+        if (g_follow == 2) {
+            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+            double now = ts.tv_sec + ts.tv_nsec * 1e-9;
+            double dt = last_slerp_t > 0 ? now - last_slerp_t : 0.008333;
+            last_slerp_t = now;
+            if (dt <= 0 || dt > 0.1) dt = 0.008333;
+
+            double Rrt[9], D[9];
+            for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) Rrt[i * 3 + j] = Rref[j * 3 + i];
+            mul3(Rrt, R, D);
+            double c = (D[0] + D[4] + D[8] - 1.0) * 0.5; if (c > 1) c = 1; if (c < -1) c = -1;
+            double ang_ref = acos(c);
+
+            double ang_step = 0.0;
+            if (anchor_have_prev) {
+                double Rpt[9], Dp[9];
+                for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) Rpt[i * 3 + j] = anchor_prev_R[j * 3 + i];
+                mul3(Rpt, R, Dp);
+                double cp = (Dp[0] + Dp[4] + Dp[8] - 1.0) * 0.5; if (cp > 1) cp = 1; if (cp < -1) cp = -1;
+                ang_step = acos(cp);
+            }
+            memcpy(anchor_prev_R, R, sizeof R);
+            anchor_have_prev = 1;
+
+            if (!anchor_recentering) {
+                if (ang_ref > 0.785 && ang_step < 0.0018) { /* >45 deg away & head steady (< ~12 deg/s) */
+                    anchor_still_s += dt;
+                    if (anchor_still_s >= 2.2) {
+                        anchor_recentering = 1;
+                        anchor_still_s = 0.0;
+                        printf("3dof: anchor auto-recenter\n");
+                    }
+                } else if (ang_ref < 0.65 || ang_step > 0.004) {
+                    anchor_still_s = 0.0;
+                }
+            }
+            if (anchor_recentering) {
+                if (ang_ref < 0.005) {
+                    memcpy(Rref, R, sizeof R);
+                    anchor_recentering = 0;
+                } else {
+                    double a = 1.0 - exp(-dt / 0.18); /* smooth ~0.6 s glide */
+                    double ax = D[7] - D[5], ay = D[2] - D[6], az = D[3] - D[1], n2 = sqrt(ax * ax + ay * ay + az * az);
+                    if (n2 > 1e-9) {
+                        ax /= n2; ay /= n2; az /= n2;
+                        double t = ang_ref * a, ct = cos(t), st = sin(t), vt = 1 - ct;
+                        double S[9] = {ct + ax * ax * vt, ax * ay * vt - az * st, ax * az * vt + ay * st,
+                                       ay * ax * vt + az * st, ct + ay * ay * vt, ay * az * vt - ax * st,
+                                       az * ax * vt - ay * st, az * ay * vt + ax * st, ct + az * az * vt};
+                        double nr[9]; mul3(Rref, S, nr); memcpy(Rref, nr, sizeof nr);
                     }
                 }
             }
         }
-        if (!g_follow) {   /* fixed screen: no IMU, just zoom/distance */
-            if (g_phost > 0 || sh) {
-                phost_stop();
-                if (sh) { munmap((void *)sh, 4096); sh = NULL; }
-                have_ref = 0;
-            }
-            if (static_dirty) { double T[9]; build_T(NULL, T); apply_T(T); static_dirty = 0; printf("3dof: follow off, fixed screen\n"); }
-            usleep(100000);
-            continue;
-        }
-        if (g_phost <= 0 && !getenv("NOPHOST")) {
-            if (sh) { munmap((void *)sh, 4096); sh = NULL; }
-            have_ref = 0;
-            phost_start();
-            usleep(300000);
-        }
-        static_dirty = 1;
-        if (!sh) {
-            int fd = open("/dev/shm/xreal_pose", O_RDONLY);
-            if (fd < 0) { usleep(200000); continue; }
-            sh = mmap(0, 4096, PROT_READ, MAP_SHARED, fd, 0); close(fd);
-            if (sh == MAP_FAILED) { sh = NULL; continue; }
-            printf("3dof: pose shm attached\n");
-        }
-        double q[4]; uint32_t s1, s2;
-        do { s1 = sh->seq; __sync_synchronize(); for (int i = 0; i < 4; i++) q[i] = sh->q[i]; __sync_synchronize(); s2 = sh->seq; } while (s1 != s2 || (s1 & 1));
-        {   /* IMU watchdog: another libimu user (AirMouse) calling NRImuStop() silences
-             * phost's stream; no new packets for 1.5 s -> restart phost */
-            static uint64_t lastp; static double lastp_t;
+        if (g_follow == 1 && g_tau > 0) {
             struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-            double tnow = ts.tv_sec + ts.tv_nsec * 1e-9;
-            if (sh->packets != lastp) { lastp = sh->packets; lastp_t = tnow; }
-            else if (lastp_t > 0 && tnow - lastp_t > 1.5 && g_phost > 0) {
-                printf("3dof: no IMU packets for %.1f s -> restarting phost\n", tnow - lastp_t);
-                phost_stop();
-                munmap((void *)sh, 4096); sh = NULL; have_ref = 0; lastp = 0; lastp_t = 0;
-                continue;
-            }
-        }
-        if (!sh->valid || sh->packets < 3000) continue;   /* let the filter settle on gravity first */
-        q[0] *= g_sgn[0]; q[1] *= g_sgn[1]; q[2] *= g_sgn[2];
-        double R[9]; qmat(q, R);
-        if (!have_ref || access("/tmp/pose_recenter", F_OK) == 0) { memcpy(Rref, R, sizeof R); have_ref = 1; unlink("/tmp/pose_recenter"); printf("3dof: recentered\n"); }
-        if (g_tau > 0) { /* smooth follow: reference slerps toward the current head pose */
-            static double last; struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-            double now = ts.tv_sec + ts.tv_nsec * 1e-9, dt = last > 0 ? now - last : 0; last = now;
+            double now = ts.tv_sec + ts.tv_nsec * 1e-9;
+            double dt = last_slerp_t > 0 ? now - last_slerp_t : 0;
+            last_slerp_t = now;
+            if (dt > 0.1) dt = 0.008333;
             double a = 1 - exp(-dt / g_tau);
-            /* relative rotation D = Rref^T R, scaled by a (axis-angle), Rref = Rref * D^a */
             double Rrt[9], D[9];
             for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) Rrt[i * 3 + j] = Rref[j * 3 + i];
             mul3(Rrt, R, D);
@@ -295,7 +422,7 @@ static void *pose_thread(void *arg) {
         for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) Rt[i * 3 + j] = R[j * 3 + i];
         if (g_conv & 1) { double Rrt[9]; for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) Rrt[i * 3 + j] = Rref[j * 3 + i]; mul3(R, Rrt, M); }
         else mul3(Rt, Rref, M);
-        if (g_conv & 4) { /* head frame X right, Y forward, Z up -> camera X right, Y up, Z back */
+        if (g_conv & 4) {
             static const double P[9] = {1, 0, 0, 0, 0, 1, 0, -1, 0};
             double t1[9], Pt[9]; for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) Pt[i * 3 + j] = P[j * 3 + i];
             mul3(P, M, t1); mul3(t1, Pt, M);
@@ -304,27 +431,145 @@ static void *pose_thread(void *arg) {
         for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) Mt[i * 3 + j] = M[j * 3 + i];
         double T[9];
         build_T(Mt, T);
-        if (g_conv & 8) { /* affine: shift of the centre + in-plane rotation, no perspective row */
+        if (g_conv & 8) {
             const double cx = 960, cy = 540, e = 1.0;
-            double p0[2], px[2], py[2];
-            #define MAP(x, y, o) do { double w_ = T[6] * (x) + T[7] * (y) + T[8]; o[0] = (T[0] * (x) + T[1] * (y) + T[2]) / w_; o[1] = (T[3] * (x) + T[4] * (y) + T[5]) / w_; } while (0)
-            MAP(cx, cy, p0); MAP(cx + e, cy, px); MAP(cx, cy + e, py);
-            double a = atan2(px[1] - p0[1], px[0] - p0[0]);
-            if (g_conv & 16) a = 0; else if (g_conv & 32) a = -a;
-            double c = cos(a), sn = sin(a);
-            double iz = 1.0 / g_zoom;
-            /* x_src = iz*Rot(a)*(x - c) + p0 */
-            T[0] = iz * c; T[1] = -iz * sn; T[2] = p0[0] - iz * (c * cx - sn * cy);
-            T[3] = iz * sn; T[4] = iz * c;  T[5] = p0[1] - iz * (sn * cx + c * cy);
-            T[6] = 0; T[7] = 0; T[8] = 1;
-            (void)py;
+            double w0 = T[6] * cx + T[7] * cy + T[8];
+            if (w0 < 0.15) {
+                T[0] = 1; T[1] = 0; T[2] = 1e5;
+                T[3] = 0; T[4] = 1; T[5] = 1e5;
+                T[6] = 0; T[7] = 0; T[8] = 1;
+            } else {
+                double p0[2], px[2], py[2];
+                #define MAP(x, y, o) do { double w_ = T[6] * (x) + T[7] * (y) + T[8]; o[0] = (T[0] * (x) + T[1] * (y) + T[2]) / w_; o[1] = (T[3] * (x) + T[4] * (y) + T[5]) / w_; } while (0)
+                MAP(cx, cy, p0); MAP(cx + e, cy, px); MAP(cx, cy + e, py);
+                double a = atan2(px[1] - p0[1], px[0] - p0[0]);
+                if (g_conv & 16) a = 0; else if (g_conv & 32) a = -a;
+                double c = cos(a), sn = sin(a);
+                double iz = 1.0 / g_zoom;
+                T[0] = iz * c; T[1] = -iz * sn; T[2] = p0[0] - iz * (c * cx - sn * cy);
+                T[3] = iz * sn; T[4] = iz * c;  T[5] = p0[1] - iz * (sn * cx + c * cy);
+                T[6] = 0; T[7] = 0; T[8] = 1;
+                (void)py;
+            }
         }
-        apply_T(T);
-        if ((++n % 125) == 0) {
-            printf("3dof: q %.3f %.3f %.3f %.3f conv %d M [%.3f %.3f %.3f; %.3f %.3f %.3f; %.3f %.3f %.3f] T/T22 [%.3f %.3f %.1f; %.3f %.3f %.1f; %.2e %.2e]\n",
-                   q[0], q[1], q[2], q[3], g_conv, M[0], M[1], M[2], M[3], M[4], M[5], M[6], M[7], M[8],
-                   T[0] / T[8], T[1] / T[8], T[2] / T[8], T[3] / T[8], T[4] / T[8], T[5] / T[8], T[6] / T[8], T[7] / T[8]);
-            FILE *rf = fopen("/tmp/pose_ref", "w"); if (rf) { fprintf(rf, "%f %f %f %f %f %f %f %f %f\n", Rref[0], Rref[1], Rref[2], Rref[3], Rref[4], Rref[5], Rref[6], Rref[7], Rref[8]); fclose(rf); }
+        compute_stereo_T(T, g_vsync_TT);
+        g_vsync_TT_valid = 1;
+    }
+    if (g_vsync_TT_valid) warp_apply_eye(eye, g_vsync_TT[eye]);
+}
+
+static void *pose_thread(void *arg) {
+    (void)arg;
+    struct xreal_pose_shm *sh = NULL;
+    for (;;) {
+        usleep(40000); /* 25 Hz housekeeping: config, phost lifecycle, recenter flag, watchdog */
+        if (!g_3dof) continue;
+        if (g_phost > 0 && waitpid(g_phost, NULL, WNOHANG) == g_phost) { printf("3dof: phost died\n"); g_phost = 0; }
+        { /* follow speed from the launcher config, re-read every ~0.5 s */
+            static unsigned tick; static time_t mt;
+            if ((tick++ % 12) == 0) {
+                struct stat st;
+                if (!stat("/usrdata/xreal_launcher.conf", &st) && st.st_mtime != mt) {
+                    mt = st.st_mtime;
+                    FILE *cf = fopen("/usrdata/xreal_launcher.conf", "r");
+                    if (cf) {
+                        char l[128]; int mode = 1; double tau = 1.2, dist = 400;
+                        while (fgets(l, sizeof l, cf)) {
+                            if (!strncmp(l, "follow_mode=", 12)) mode = atoi(l + 12);
+                            else if (!strncmp(l, "follow_tau=", 11)) tau = atof(l + 11);
+                            else if (!strncmp(l, "dp_distance_cm=", 15)) dist = atof(l + 15);
+                        }
+                        if (dist < 100) dist = 100; if (dist > 1000) dist = 1000;
+                        g_dist_m = dist / 100.0;
+                        g_zoom = 4.0 / g_dist_m; if (g_zoom > 2.0) g_zoom = 2.0;
+                        printf("3dof: distance %.2f m -> zoom %.2f\n", g_dist_m, g_zoom);
+                        fclose(cf);
+                        if (tau < 0.05) tau = 0.05; if (tau > 10) tau = 10;
+                        g_tau = tau;
+                        int new_follow = (mode == 2) ? 2 : (mode ? 1 : 0);
+                        if (new_follow == 2 && g_follow != 2) g_pose_recenter_req = 1;
+                        g_follow = new_follow;
+                        g_static_dirty = 1;
+                        printf("3dof: follow_mode %d (%s) tau %.2f s\n", g_follow,
+                               g_follow == 2 ? "anchor" : g_follow == 1 ? "follow" : "off", tau);
+                    }
+                }
+            }
+        }
+        if (!g_follow) {
+            if (g_phost > 0 || sh) {
+                g_pose_shm = NULL;
+                usleep(20000);
+                phost_stop();
+                if (sh) { munmap((void *)sh, 4096); sh = NULL; }
+                g_pose_recenter_req = 1;
+            }
+            continue;
+        }
+        if (g_phost <= 0 && !getenv("NOPHOST")) {
+            if (sh) { g_pose_shm = NULL; usleep(20000); munmap((void *)sh, 4096); sh = NULL; }
+            g_pose_recenter_req = 1;
+            phost_start();
+            usleep(300000);
+        }
+        if (!sh) {
+            int fd = open("/dev/shm/xreal_pose", O_RDONLY);
+            if (fd < 0) { usleep(150000); continue; }
+            sh = mmap(0, 4096, PROT_READ, MAP_SHARED, fd, 0); close(fd);
+            if (sh == MAP_FAILED) { sh = NULL; continue; }
+            g_pose_shm = sh;
+            printf("3dof: pose shm attached (vsync-locked 120 Hz)\n");
+        }
+        if (access("/tmp/pose_recenter", F_OK) == 0) {
+            unlink("/tmp/pose_recenter");
+            g_pose_recenter_req = 1;
+            printf("3dof: recentered\n");
+        }
+        {   /* Optional live tuning of pose prediction latency (ms) via /tmp/gdc_pred */
+            static time_t pmt;
+            struct stat pst;
+            if (!stat("/tmp/gdc_pred", &pst) && pst.st_mtime != pmt) {
+                pmt = pst.st_mtime;
+                FILE *pf = fopen("/tmp/gdc_pred", "r");
+                if (pf) {
+                    double v = g_pred_ms;
+                    if (fscanf(pf, "%lf", &v) == 1 && v >= 0.0 && v <= 40.0) {
+                        g_pred_ms = v;
+                        printf("3dof: prediction %.1f ms\n", g_pred_ms);
+                    }
+                    fclose(pf);
+                }
+            }
+        }
+        {   /* Optional live tuning of warp update phase (0=frame cb, 1..8=vo1 ev2 #k) via /tmp/gdc_phase */
+            static time_t phmt;
+            struct stat phst;
+            if (!stat("/tmp/gdc_phase", &phst) && phst.st_mtime != phmt) {
+                phmt = phst.st_mtime;
+                FILE *pf = fopen("/tmp/gdc_phase", "r");
+                if (pf) {
+                    int v = g_warp_phase;
+                    if (fscanf(pf, "%d", &v) == 1 && v >= 0 && v <= 8) {
+                        g_warp_phase = v;
+                        printf("3dof: warp phase %d\n", g_warp_phase);
+                    }
+                    fclose(pf);
+                }
+            }
+        }
+        {   /* IMU watchdog: another libimu user calling NRImuStop() silences phost */
+            static uint64_t lastp; static double lastp_t;
+            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+            double tnow = ts.tv_sec + ts.tv_nsec * 1e-9;
+            if (sh->packets != lastp) { lastp = sh->packets; lastp_t = tnow; }
+            else if (lastp_t > 0 && tnow - lastp_t > 1.5 && g_phost > 0) {
+                printf("3dof: no IMU packets for %.1f s -> restarting phost\n", tnow - lastp_t);
+                g_pose_shm = NULL;
+                usleep(20000);
+                phost_stop();
+                munmap((void *)sh, 4096); sh = NULL; g_pose_recenter_req = 1; lastp = 0; lastp_t = 0;
+                continue;
+            }
         }
     }
     return NULL;
@@ -354,8 +599,20 @@ static int vo_cb(int is_vo0, int event, void *info, int size) {
     int vo = is_vo0 ? 0 : 1;
     if (event >= 0 && event < 8) cb_count[vo][event]++;
     if (!g_cb_mode || !g_have_frame) return 0;
+    if (vo == 1) {
+        if (event == 1) g_vo1_ev2 = 0;
+        else if (event == 2) {
+            g_vo1_ev2++;
+            if (g_warp_phase > 0 && g_vo1_ev2 == g_warp_phase) {
+                vsync_pose_update(0);
+                vsync_pose_update(1);
+            }
+            return 0;
+        }
+    }
     if (g_cb_event[vo] >= 0 && event != g_cb_event[vo]) return 0;
     int eye = vo;  /* VO0 = eye0 (gdc1), VO1 = eye1 (gdc0) */
+    if (g_warp_phase == 0) vsync_pose_update(eye);
     uint8_t *p = g_proc_tpl[eye];
     w32(p, 0x0c, g_dims[0]); w32(p, 0x10, g_dims[1]);
     w32(p, 0x14, g_dims[2]); w32(p, 0x18, g_dims[3]); w32(p, 0x1c, g_dims[4]);
@@ -450,6 +707,43 @@ static void *app_thread(void *arg) {
     return NULL;
 }
 
+static int (*g_vb_destroy)(unsigned);
+static int (*g_vb_create)(const void *);
+static int g_pool6_released;
+static uint64_t g_pool6_bsz;
+static uint32_t g_pool6_bcnt;
+static void pool6_down(void) {
+    if (g_pool6_released || !g_vb_destroy) return;
+    int fd = open("/tmp/vb_config_file", O_RDONLY);
+    if (fd < 0) return;
+    struct { long long id, block_size, block_count, reserved[3]; } rec[16];
+    ssize_t n = read(fd, rec, sizeof rec);
+    close(fd);
+    int cnt = n > 0 ? (int)(n / (ssize_t)sizeof rec[0]) : 0;
+    for (int i = 0; i < cnt; i++) {
+        if (rec[i].id == 6 && rec[i].block_count > 0) {
+            if (g_vb_destroy(6) == 0) {
+                g_pool6_bsz = (uint64_t)rec[i].block_size;
+                g_pool6_bcnt = (uint32_t)rec[i].block_count;
+                g_pool6_released = 1;
+                printf("DP paused: pool 6 released (+%llu KB MMZ)\n",
+                       (unsigned long long)(g_pool6_bsz * g_pool6_bcnt / 1024));
+            }
+            break;
+        }
+    }
+}
+static void pool6_up(void) {
+    if (!g_pool6_released || !g_vb_create) return;
+    struct { uint64_t block_size; uint32_t block_count, remap_mode; char zone[24]; } cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.block_size = g_pool6_bsz;
+    cfg.block_count = g_pool6_bcnt;
+    int id = g_vb_create(&cfg);
+    g_pool6_released = 0;
+    printf("DP resumed: pool 6 recreated as %d\n", id);
+}
+
 int main(void) {
     { pthread_t th; pthread_create(&th, NULL, ctl_thread, NULL); pthread_detach(th); }
     { int lv = ec_level(); printf("EC both lenses %d rc=%d\n", lv, set_ec(lv)); }
@@ -462,7 +756,13 @@ int main(void) {
     int (*gdc_init)(const void *) = dlsym(lib, "NRGdcInit");
     int (*gdc_proc)(const void *, int) = dlsym(lib, getenv("DOB") ? "NRGdcProcessDiscardOnBusy" : "NRGdcProcess");
     int (*sys_init)(void) = dlsym(lib, "AR_MPI_SYS_Init");
+    g_vb_destroy = dlsym(lib, "AR_MPI_VB_DestroyPool");
+    g_vb_create = dlsym(lib, "AR_MPI_VB_CreatePool");
     mmz_alloc_t alloc = (mmz_alloc_t)dlsym(lib, "AR_MPI_SYS_MmzAlloc");
+    void *msys = dlopen("/usr/lib/libmpi_sys.so", RTLD_NOW | RTLD_GLOBAL);
+    mmz_alloc_t alloc_cached = msys ? (mmz_alloc_t)dlsym(msys, "AR_MPI_SYS_MmzAlloc_Cached") : NULL;
+    g_mmz_flush = msys ? dlsym(msys, "AR_MPI_SYS_MmzFlushCache") : NULL;
+    if (!alloc_cached || !g_mmz_flush) { alloc_cached = alloc; g_mmz_flush = NULL; }
     if (!get || !rel || !irq || !gdc_init || !gdc_proc || !alloc) { printf("missing symbols\n"); return 2; }
 
     uint8_t *base = (uint8_t *)get - OFF_GETFRAME;
@@ -482,9 +782,20 @@ int main(void) {
     for (int e = 0; e < 2; e++) {
         char n[16];
         snprintf(n, sizeof(n), "warp%d", e);
-        uint64_t warp = load_mmz(alloc, n);
-        g_warp_va[e] = (float *)g_last_va; g_warp_n = (int)(g_last_sz / 4);
+        uint64_t warp = load_mmz(alloc_cached, n);
+        g_warp_va[e][0] = (float *)g_last_va; g_warp_pa[e][0] = warp; g_warp_n = (int)(g_last_sz / 4);
         g_warp_base[e] = malloc(g_last_sz); if (g_warp_base[e] && g_last_va) memcpy(g_warp_base[e], g_last_va, g_last_sz);
+        if (g_mmz_flush && g_last_va) g_mmz_flush(warp, g_last_va, (uint32_t)g_last_sz);
+        for (int r = 1; r < WARP_RING; r++) {
+            uint64_t wb = 0; void *vb = NULL;
+            snprintf(n, sizeof(n), "warp%d_%d", e, r);
+            if (alloc_cached(&wb, &vb, n, NULL, (uint32_t)g_last_sz) == 0 && vb && g_warp_base[e]) {
+                memcpy(vb, g_warp_base[e], g_last_sz);
+                if (g_mmz_flush) g_mmz_flush(wb, vb, (uint32_t)g_last_sz);
+                g_warp_va[e][r] = (float *)vb;
+                g_warp_pa[e][r] = wb;
+            }
+        }
         snprintf(n, sizeof(n), "mesh%d", e);
         uint64_t mesh = load_mmz(alloc, n);
         snprintf(n, sizeof(n), "weight%d", e);
@@ -533,7 +844,18 @@ int main(void) {
             }
         } else printf("g_vo_wrapper not found\n");
     }
-    for (int e = 0; e < 2; e++) printf("NRGdcInit(%d) rc=%d\n", e, gdc_init(init[e]));
+    for (int e = 0; e < 2; e++) {
+        printf("NRGdcInit(%d) rc=%d\n", e, gdc_init(init[e]));
+        uint32_t *wreg = (uint32_t *)(base + 0x318a0 + e * 0x270 + 0xf4);
+        int all_ok = (*wreg == (uint32_t)g_warp_pa[e][0]);
+        for (int r = 1; r < WARP_RING; r++) if (!g_warp_va[e][r]) all_ok = 0;
+        if (all_ok) {
+            g_warp_reg[e] = wreg;
+            printf("eye%d: 4-buffer warp ring active (%x %x %x %x)\n", e,
+                   (uint32_t)g_warp_pa[e][0], (uint32_t)g_warp_pa[e][1],
+                   (uint32_t)g_warp_pa[e][2], (uint32_t)g_warp_pa[e][3]);
+        }
+    }
     int owner = getenv("OWNER") != NULL;
     if (owner) {
         /* Pilot-free boot: do exactly what Pilot does (captured by gdchook):
@@ -657,8 +979,11 @@ int main(void) {
                 for (int k = 0; k < held; k++) rel(fr[(head + ring - 1 - k) % ring]);
                 held = 0;
                 printf("DP paused: frames released, dpisp off rc=%d\n", irq(0));
+                usleep(50000);
+                pool6_down();
             } else if (!want_pause && paused) {
                 paused = 0; consec = 0;
+                pool6_up();
                 printf("DP resumed: dpisp on rc=%d\n", irq(1));
             }
         }
