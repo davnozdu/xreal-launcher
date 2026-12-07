@@ -347,7 +347,7 @@ static void row_toggle(int row) {
         snprintf(v, sizeof(v), "%d", m);
         conf_set("follow_mode", v);
     } else if (row == 8) {
-        int p = ((int)conf_get("dp_profile", 0) + 1) % 4;
+        int p = ((int)conf_get("dp_profile", 0) + 1) % 5;
         char v[8];
         snprintf(v, sizeof(v), "%d", p);
         conf_set("dp_profile", v);
@@ -401,9 +401,9 @@ static void draw_settings(struct osd *d, int row, int editing) {
     pct[7] = (int)((dist - DIST_MIN) * 100 / (DIST_MAX - DIST_MIN) + 0.5);
     snprintf(val_str[7], sizeof(val_str[7]), "%.1f m", dist);
 
-    static const char *const k_prof_names[4] = {"WORK", "READING", "CINEMA", "GAMING"};
+    static const char *const k_prof_names[5] = {"WORK", "READING", "E-INK", "CINEMA", "GAMING"};
     int prof = (int)conf_get("dp_profile", 0);
-    if (prof < 0 || prof > 3) prof = 0;
+    if (prof < 0 || prof > 4) prof = 0;
     snprintf(val_str[8], sizeof(val_str[8]), "%s", k_prof_names[prof]);
     snprintf(val_str[9], sizeof(val_str[9]), "%s", conf_get("dp_hdr", 0) != 0 ? "ON" : "OFF");
 
@@ -540,17 +540,17 @@ void settings_screen(struct osd *d, int kfd, int menu_key) {
 static const int k_dp_map[DP_ROWS] = {8, 9, 5, 6, 7, 0, 1, -1};
 
 static void draw_dp_menu(struct osd *d, int row, int editing) {
-    osd_clear_alpha(d);
+    osd_dim_alpha(d, 0x98); /* smooth dark veil over live DP so the menu blends cleanly */
     int w = d->width, h = d->height;
     int row_h = 48, title_h = 52, footer_h = 44;
     int pw = 960;
     int ph = title_h + 16 + DP_ROWS * row_h + 8 + footer_h;
     int px = (w - pw) / 2;
-    int py = h - ph - 48; /* lower half: top of the live DP picture stays unobstructed */
+    int py = h - ph - 48; /* lower half: top of the live DP picture stays visible */
 
-    osd_fill(d, px - 4, py - 4, pw + 8, ph + 8, 70);
-    osd_fill(d, px, py, pw, ph, 16);
-    osd_fill(d, px, py, pw, title_h, 32);
+    osd_fill(d, px - 3, py - 3, pw + 6, ph + 6, 64);
+    osd_fill(d, px, py, pw, ph, 6); /* deep black card */
+    osd_fill(d, px, py, pw, title_h, 20);
     osd_text(d, px + 30, py + 15, "DP MENU", 3, 20);
 
     const char *labels[DP_ROWS] = {"DP Profile", "DP HDR Boost", "3DoF Mode",
@@ -559,9 +559,9 @@ static void draw_dp_menu(struct osd *d, int row, int editing) {
     char val_str[DP_ROWS][24];
     int pct[DP_ROWS] = {0};
 
-    static const char *const k_prof_names[4] = {"WORK", "READING", "CINEMA", "GAMING"};
+    static const char *const k_prof_names[5] = {"WORK", "READING", "E-INK", "CINEMA", "GAMING"};
     int prof = (int)conf_get("dp_profile", 0);
-    if (prof < 0 || prof > 3) prof = 0;
+    if (prof < 0 || prof > 4) prof = 0;
     snprintf(val_str[0], sizeof(val_str[0]), "%s", k_prof_names[prof]);
     snprintf(val_str[1], sizeof(val_str[1]), "%s", conf_get("dp_hdr", 0) != 0 ? "ON" : "OFF");
     int fm = (int)conf_get("follow_mode", 1);

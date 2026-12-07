@@ -352,6 +352,15 @@ void osd_clear_alpha(struct osd *d) {
     memset(pixels_of(d), 0, d->frame_bytes);
 }
 
+void osd_dim_alpha(struct osd *d, uint8_t alpha) {
+    if (!d || !pixels_of(d)) return;
+    if (d->rgb565) { memset(pixels_of(d), 0, d->frame_bytes); return; }
+    uint32_t col = ((uint32_t)alpha) << 24;
+    uint32_t *px = pixels_of(d);
+    size_t n = (size_t)d->width * (size_t)d->height;
+    for (size_t i = 0; i < n; i++) px[i] = col;
+}
+
 void osd_fill(struct osd *d, int x, int y, int width, int height, uint8_t shade) {
     if (x < 0) { width += x; x = 0; }
     if (y < 0) { height += y; y = 0; }

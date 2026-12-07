@@ -462,18 +462,19 @@ static void vsync_pose_update(int eye) {
                 double iz = 1.0 / g_zoom;
                 double tx = p0[0] - iz * (c * cx - sn * cy);
                 double ty = p0[1] - iz * (sn * cx + c * cy);
-                /* Text-sharpness lock for WORK (0) and READING (1) in DP mode:
-                 * snap sub-pixel gyro micro-jitter to whole pixels when head is still
-                 * so 1-px fonts do not blur/smear across adjacent pixels. */
+                /* Text/edge-sharpness lock in DP mode:
+                 * WORK (0), READING (1), E-INK (2): 1.2 px snap cone;
+                 * CINEMA (3): subtle 0.7 px snap for crisp subtitles and thin edges when head is still. */
                 static double snap_x = 0, snap_y = 0;
                 static int have_snap = 0;
-                if (g_dp_active_display && (g_dp_profile == 0 || g_dp_profile == 1)) {
-                    if (!have_snap || fabs(tx - snap_x) > 1.2 || fabs(ty - snap_y) > 1.2) {
+                if (g_dp_active_display && g_dp_profile <= 3) {
+                    double cone = (g_dp_profile == 3) ? 0.7 : 1.2;
+                    if (!have_snap || fabs(tx - snap_x) > cone || fabs(ty - snap_y) > cone) {
                         snap_x = floor(tx + 0.5);
                         snap_y = floor(ty + 0.5);
                         have_snap = 1;
                     }
-                    if (fabs(tx - snap_x) <= 1.2 && fabs(ty - snap_y) <= 1.2) {
+                    if (fabs(tx - snap_x) <= cone && fabs(ty - snap_y) <= cone) {
                         tx = snap_x;
                         ty = snap_y;
                     }
@@ -515,7 +516,7 @@ static void *pose_thread(void *arg) {
                             else if (!strncmp(l, "dp_profile=", 11)) prof = atoi(l + 11);
                             else if (!strncmp(l, "dp_hdr=", 7)) hdr = atoi(l + 7);
                         }
-                        if (prof < 0 || prof > 3) prof = 0;
+                        if (prof < 0 || prof > 4) prof = 0;
                         hdr = hdr ? 1 : 0;
                         if (prof != g_dp_profile || hdr != g_dp_hdr) {
                             g_dp_profile = prof;
@@ -661,8 +662,8 @@ static int vo_cb(int is_vo0, int event, void *info, int size) {
     w32(p, 0x0c, g_dims[0]); w32(p, 0x10, g_dims[1]);
     w32(p, 0x14, g_dims[2]); w32(p, 0x18, g_dims[3]); w32(p, 0x1c, g_dims[4]);
     uint32_t pa_u = g_cur[1], pa_v = g_cur[2];
-    if (g_dp_active_display && g_dp_profile == 1 && g_gray_uv_pa) {
-        /* READING mode: feed neutral 0x80 U/V plane -> pure 1920x1080 luma, 0% CPU, 0 text rainbow */
+    if (g_dp_active_display && g_dp_profile == 2 && g_gray_uv_pa) {
+        /* E-INK mode (profile 2): feed neutral 0x80 U/V plane -> pure 1920x1080 luma, 0% CPU, 0 text rainbow */
         pa_u = g_gray_uv_pa;
         pa_v = g_gray_uv_pa;
     }
@@ -1061,10 +1062,11 @@ int main(void) {
                 g_dp_profile_dirty = 0;
                 int duty_v = 26, ct1 = 0, ct2 = 0, gam = 1;
                 if (dp_live) {
-                    static const int p_duty[4] = {45, 65, 50, 26};     /* WORK, READING, CINEMA, GAMING */
-                    static const int p_ct1[4]  = { 0, 12,  4, -4};
-                    static const int p_ct2[4]  = { 0,-12, -4,  4};
-                    int p = g_dp_profile; if (p < 0 || p > 3) p = 0;
+                    /* 0=WORK, 1=READING, 2=E-INK, 3=CINEMA, 4=GAMING */
+                    static const int p_duty[5] = {45, 65, 70, 50, 26};
+                    static const int p_ct1[5]  = { 0, 12, 10,  4, -4};
+                    static const int p_ct2[5]  = { 0,-12,-10, -4,  4};
+                    int p = g_dp_profile; if (p < 0 || p > 4) p = 0;
                     duty_v = p_duty[p];
                     ct1 = p_ct1[p];
                     ct2 = p_ct2[p];

@@ -67,6 +67,7 @@ void osd_close(struct osd *d);
 int osd_present(struct osd *d);
 void osd_fill(struct osd *d, int x, int y, int width, int height, uint8_t shade);
 void osd_clear_alpha(struct osd *d);
+void osd_dim_alpha(struct osd *d, uint8_t alpha);
 void osd_text(struct osd *d, int x, int y, const char *text, int scale, int max_chars);
 /* RGB-заливка (внутри приводится к формату слоя). */
 void osd_box(struct osd *d, int x, int y, int width, int height, int r, int g, int b);
