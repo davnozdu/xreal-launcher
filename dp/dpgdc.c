@@ -617,6 +617,25 @@ static void vsync_pose_update(int eye) {
     if (g_vsync_TT_valid) warp_apply_eye(eye, g_vsync_TT[eye]);
 }
 
+static void *ct_baseline_log_thread(void *lib) {
+    sleep(8);
+    int (*b)(uint8_t, uint16_t, int8_t, int8_t, int *, int *) = dlsym(lib, "NRDisplayGetColorTemperatureBaseline");
+    int (*g)(uint8_t, int *, int *) = dlsym(lib, "NRDisplayGetColorTemperature");
+    if (!b) return NULL;
+    static const int lums[] = {80, 140, 230, 500};
+    for (int e = 0; e < 2; e++) {
+        int x = 0, y = 0;
+        if (g) { int r = g((uint8_t)e, &x, &y); printf("ct: eye%d current rc=%d (%d,%d)\n", e, r, x, y); }
+        for (int i = 0; i < 4; i++) {
+            x = y = 0; int r0 = b((uint8_t)e, (uint16_t)lums[i], 0, 0, &x, &y);
+            int x2 = 0, y2 = 0; int r1 = b((uint8_t)e, (uint16_t)lums[i], 19, 17, &x2, &y2);
+            printf("ct: eye%d lum%d base rc=%d (%d,%d) | off(19,17) rc=%d (%d,%d)\n", e, lums[i], r0, x, y, r1, x2, y2);
+        }
+    }
+    fflush(stdout);
+    return NULL;
+}
+
 static void *pose_thread(void *arg) {
     (void)arg;
     struct xreal_pose_shm *sh = NULL;
@@ -1161,6 +1180,12 @@ int main(void) {
     int (*set_duty)(int) = dlsym(lib, "NRDisplaySetDutyValue");
     int (*set_ct)(int, int, int) = dlsym(lib, "NRDisplaySetColorTemperature");
     int (*set_gamma)(int) = dlsym(lib, "NRDisplaySetGammaEnable");
+    {   /* Diagnostics only: log the factory per-eye white-point baseline (Pilot's source for the
+         * per-eye ColorTemperature) in a detached thread, so a blocking IPC never stalls this loop. */
+        static void *s_lib; s_lib = lib;
+        pthread_t ctb;
+        if (pthread_create(&ctb, NULL, ct_baseline_log_thread, s_lib) == 0) pthread_detach(ctb);
+    }
     int screen_done = 0;
     int last_dp_live = -1;
 
@@ -1229,7 +1254,14 @@ int main(void) {
                     }
                 }
                 if (set_duty) (void)set_duty(duty_v);
-                if (set_ct) { (void)set_ct(0, ct1, ct2); (void)set_ct(1, ct1, ct2); }
+                if (set_ct) {
+                    /* The pilot_default_config offsets are RELATIVE to the per-eye factory white point.
+                     * Pilot on this unit (X1112011, hook log) sets eye0 (-42,-44), eye1 (-32,-39);
+                     * applying the bare offsets lost that calibration and left the eyes ~10 apart. */
+                    static const int k_ct_base[2][2] = {{-42, -44}, {-32, -39}};
+                    (void)set_ct(0, k_ct_base[0][0] + ct1, k_ct_base[0][1] + ct2);
+                    (void)set_ct(1, k_ct_base[1][0] + ct1, k_ct_base[1][1] + ct2);
+                }
                 if (set_gamma) (void)set_gamma(gam);
                 printf("dp: applied %s (prof=%d hdr=%d duty=%d ct=%d,%d gamma=%d)\n",
                        active_disp ? "profile" : "neutral", g_dp_profile, g_dp_hdr, duty_v, ct1, ct2, gam);
