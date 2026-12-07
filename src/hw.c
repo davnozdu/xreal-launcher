@@ -202,10 +202,19 @@ void hw_apply_active(void) {
 }
 
 void hw_proximity_tick(int64_t now_ms, int pilot_unloaded) {
+    static int64_t g_recenter_at = 0;
     if (!pilot_unloaded) {
         g_prox_state = -1;
         g_prox_off_since = 0;
+        g_recenter_at = 0;
         return;
+    }
+    if (g_recenter_at && now_ms >= g_recenter_at) {
+        g_recenter_at = 0;
+        if (g_prox_state == 1) {
+            int rfd = open("/tmp/pose_recenter", O_WRONLY | O_CREAT, 0644);
+            if (rfd >= 0) close(rfd);
+        }
     }
     if (now_ms < g_prox_next_poll) return;
     g_prox_next_poll = now_ms + 250;
@@ -221,13 +230,15 @@ void hw_proximity_tick(int64_t now_ms, int pilot_unloaded) {
             hw_set_screen(1);
             hw_set_brightness(g_hw.brightness);
             hw_set_ec(g_hw.dimming);
-            /* Auto-recenter 3DoF (Anchor) immediately when glasses are placed back on */
+            /* Recenter right away AND again 800 ms later once the glasses settle on the nose */
             {
                 int rfd = open("/tmp/pose_recenter", O_WRONLY | O_CREAT, 0644);
                 if (rfd >= 0) close(rfd);
             }
+            g_recenter_at = now_ms + 800;
         }
     } else {
+        g_recenter_at = 0;
         if (g_prox_off_since == 0) g_prox_off_since = now_ms;
         if (g_prox_state != 0 && now_ms - g_prox_off_since >= 600) {
             g_prox_state = 0;
