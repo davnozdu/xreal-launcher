@@ -286,6 +286,11 @@ static void als_handle_line(const char *buf) {
             g_als_ec_target = ec_target;
             if (g_prox_state == 0) g_hw.dimming = g_als_ec_target;
         }
+        /* Always re-apply current brightness/EC to hardware when worn (recovers if dpgdc reset pipeline) */
+        if (g_prox_state == 1) {
+            hw_set_brightness(g_hw.brightness);
+            hw_set_ec(g_hw.dimming);
+        }
         g_als_have_sample = 1;
         FILE *lf = fopen("/tmp/als.log", "w");
         if (lf) {
