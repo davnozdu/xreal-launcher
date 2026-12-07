@@ -910,9 +910,12 @@ static int open_menu(int kfd, struct app_entry *apps, int *selected) {
              * already hold. Handing the display back and reopening it cost the
              * picture on some boots - the second osd_open came up black. */
             if (!strcmp(chosen.exec, "@dp")) {
-                g_dp_on = 1;
-                log_msg("menu: enter to DP");
-                break;   /* close the menu: the picture comes up */
+                if (dp_fps_active()) {
+                    g_dp_on = 1;
+                    log_msg("menu: enter to DP");
+                    break;   /* close the menu: the picture comes up */
+                }
+                log_msg("menu: enter to DP ignored (no DP signal)");
             } else if (!strcmp(chosen.exec, "@portal")) {
                 portal_sync();
                 char action[256] = {0};
@@ -1280,7 +1283,19 @@ int main(int argc, char **argv) {
     int64_t no_dp_check_at = g_cfg.auto_unload_no_dp ? now_ms() + 6000 : 0;
     int auto_menu_tries = 0;
     int64_t auto_menu_at = g_cfg.pilot_autostart ? 0 : now_ms() + 2000;
-    if (g_dp_host && g_dp_on) auto_menu_at = 0;   /* DP at boot: straight to the picture */
+    int64_t dp_boot_wait_at = 0;
+    int64_t dp_lost_since = 0;
+    if (g_dp_host && g_dp_on) {
+        if (dp_fps_active()) {
+            auto_menu_at = 0;   /* real DP signal present: straight to the picture */
+        } else {
+            /* No DP signal yet: keep DP paused (no rainbow) and re-check in 2.5s;
+             * if still no DP signal, fall back straight to the launcher menu. */
+            g_dp_on = 0;
+            auto_menu_at = 0;
+            dp_boot_wait_at = now_ms() + 2500;
+        }
+    }
     if (g_dp_host) dp_show(g_dp_on);
     int up_was = 0, dn_was = 0, alt_was = 0;
     double dp_zoom = 1.0;
@@ -1293,6 +1308,35 @@ int main(int argc, char **argv) {
     while (!g_stop) {
         int down = keys_is_down(fd, g_cfg.gesture_key);
         int64_t now = now_ms();
+        if (dp_boot_wait_at && now >= dp_boot_wait_at) {
+            dp_boot_wait_at = 0;
+            if (dp_fps_active()) {
+                log_msg("dp_at_boot: DP signal active -> showing DP");
+                g_dp_on = 1;
+                dp_show(1);
+            } else {
+                log_msg("dp_at_boot: no DP signal -> opening menu instead of rainbow");
+                g_dp_on = 0;
+                dp_show(0);
+                auto_menu_at = now;
+            }
+        }
+        if (g_dp_host && g_dp_on && !stream.player) {
+            if (dp_fps_active()) {
+                dp_lost_since = 0;
+            } else {
+                if (dp_lost_since == 0) dp_lost_since = now;
+                if (now - dp_lost_since >= 2500) {
+                    dp_lost_since = 0;
+                    log_msg("DP signal lost -> switching to launcher menu");
+                    g_dp_on = 0;
+                    dp_show(0);
+                    auto_menu_at = now;
+                }
+            }
+        } else {
+            dp_lost_since = 0;
+        }
         if (no_dp_check_at && now >= no_dp_check_at) {
             no_dp_check_at = 0;
             if (!dp_fps_active() && find_pilot() > 0) {
