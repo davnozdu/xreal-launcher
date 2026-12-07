@@ -1194,8 +1194,6 @@ int main(int argc, char **argv) {
     if (g_dp_host && g_dp_on) auto_menu_at = 0;   /* DP at boot: straight to the picture */
     if (g_dp_host) dp_show(g_dp_on);
     int up_was = 0, dn_was = 0, alt_was = 0;
-    int alt_taps_bg = 0;
-    int64_t alt_deadline_bg = 0;
 
     log_msg("build: %s", BUILD_TAG);
     if (g_dp_host) log_msg("pilot-free DP host: dp_at_boot=%d, menu=%d X clicks, DP switch = first menu item", g_cfg.dp_at_boot, g_cfg.clicks_menu_dp);
@@ -1278,8 +1276,7 @@ int main(int argc, char **argv) {
             up_was = up;
             dn_was = dn;
 
-            /* Outside menu (when AirMouse is not active):
-             * 1x ALT = recenter 3DoF (Anchor); 2x ALT = open live DP quick menu overlay */
+            /* Short ALT tap outside menu (when AirMouse is not active): instant 3DoF recenter */
             int alt = keys_is_down(fd, g_cfg.menu_key) == 1;
             if (alt_was && !alt) {
                 int am_active = 0;
@@ -1290,23 +1287,12 @@ int main(int argc, char **argv) {
                     fclose(pf);
                 }
                 if (!am_active) {
-                    alt_taps_bg++;
-                    alt_deadline_bg = now + 380;
-                }
-            }
-            alt_was = alt;
-            if (alt_taps_bg > 0 && now >= alt_deadline_bg) {
-                int at = alt_taps_bg;
-                alt_taps_bg = 0;
-                if (at >= 2 && g_dp_on && !stream.player) {
-                    log_msg("2xALT -> DP quick menu overlay");
-                    dp_menu_screen(fd, g_cfg.menu_key);
-                } else {
                     int rfd = open("/tmp/pose_recenter", O_WRONLY | O_CREAT, 0644);
                     if (rfd >= 0) close(rfd);
                     log_msg("ALT tap -> 3DoF recenter");
                 }
             }
+            alt_was = alt;
         }
         if (down == 1 && !was_down) {
             was_down = 1;
@@ -1328,7 +1314,15 @@ int main(int argc, char **argv) {
             int series = taps;
             taps = 0;
             if (g_dp_host && series == g_cfg.clicks_menu_dp && !stream.player) {
-                open_menu(fd, apps, &selected);
+                if (g_dp_on) {
+                    log_msg("3xX in DP -> DP overlay menu");
+                    if (dp_menu_screen(fd, g_cfg.menu_key)) {
+                        g_dp_on = 0;
+                        open_menu(fd, apps, &selected);
+                    }
+                } else {
+                    open_menu(fd, apps, &selected);
+                }
             } else if (stream.player) {
                 /* The player owns the temple keys while it streams (clicks, AirMouse, menu):
                  * a burst of presses there must not reboot the glasses or start AirMouse. */

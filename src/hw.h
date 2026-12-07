@@ -38,6 +38,7 @@ void hw_proximity_tick(int64_t now_ms, int pilot_unloaded);
 
 /* Builtin @settings page drawn by the launcher itself. */
 void settings_screen(struct osd *d, int kfd, int menu_key);
-void dp_menu_screen(int kfd, int menu_key);
+/* Returns 1 if the user chose "Exit to Launcher", 0 if closed back to live DP. */
+int dp_menu_screen(int kfd, int menu_key);
 
 #endif
