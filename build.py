@@ -25,7 +25,7 @@ STUBS = [
         '_exit', '__errno_location', '__assert_fail', 'abort', 'getpid', 'fwrite', 'vfprintf', 'fputc', 'fputs', 'fprintf',
     ]),
     ('libdl.so.2', 'GLIBC_2.17', ['dlopen', 'dlsym', 'dlerror']),
-    ('libm.so.6', 'GLIBC_2.17', ['pow', 'powf', 'ldexp', 'floor', 'floorf', 'sqrtf',
+    ('libm.so.6', 'GLIBC_2.17', ['pow', 'powf', 'ldexp', 'floor', 'floorf', 'sqrt', 'sqrtf', 'remainder', 'log2',
                                  'exp', 'expf', 'log', 'logf', 'fmod', 'fmodf',
                                  'cos', 'cosf', 'sin', 'sinf', 'asin', 'atan2', 'atan2f']),
 ]
