@@ -399,8 +399,10 @@ static void als_tick(int64_t now_ms) {
         hw_set_ec(g_hw.dimming);
     }
 
-    /* 3. Schedule next periodic probe ONLY when worn (plus one-shot boot pre-probe with retry) */
-    if (g_als_pid < 0) {
+    /* 3. Schedule next periodic probe ONLY when worn (plus one-shot boot pre-probe with retry).
+     * No camera during the first minute after boot: its inrush on top of the boot load
+     * browns out a phone's OTG supply and the glasses never enumerate (a laptop copes). */
+    if (g_als_pid < 0 && hw_uptime_s() >= POWERSAVE_BOOT_GRACE_S) {
         static int boot_retries = 0;
         if (!g_als_have_sample && (g_als_next_probe == 0 || (g_als_next_probe > 0 && now_ms >= g_als_next_probe))) {
             als_start_probe(now_ms);
@@ -428,7 +430,7 @@ void hw_apply_active(void) {
         hw_set_screen(0);
         hw_set_powersave(1);
         /* Pre-measure ambient light right after boot while user is about to put glasses on */
-        if (g_hw.auto_brightness) als_start_probe(now);
+        if (g_hw.auto_brightness && hw_uptime_s() >= POWERSAVE_BOOT_GRACE_S) als_start_probe(now);
     } else {
         g_prox_state = 1;
         hw_set_powersave(0);
@@ -442,8 +444,12 @@ void hw_apply_active(void) {
             if (rfd >= 0) close(rfd);
         }
         if (g_hw.auto_brightness) {
-            als_start_probe(now);
-            g_als_next_probe = now + ALS_POLL_INTERVAL_MS;
+            if (hw_uptime_s() >= POWERSAVE_BOOT_GRACE_S) {
+                als_start_probe(now);
+                g_als_next_probe = now + ALS_POLL_INTERVAL_MS;
+            } else {
+                g_als_next_probe = 0; /* first probe once the boot grace is over */
+            }
         }
     }
 }
