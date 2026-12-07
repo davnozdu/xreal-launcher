@@ -163,11 +163,11 @@ int hw_is_worn(void) {
     return -1;
 }
 
-/* The CPU must stay at the vendor clock while the glasses boot and the host (phone)
- * enumerates them: capping it then makes a phone drop the link after 7-20 s (a Mac waits).
- * So the "unworn" power save is deferred until the system has been up for a minute. */
+/* Boot grace for the camera ALS only: no camera inrush during the first minute.
+ * The unworn CPU power save is NOT deferred: measured 2026-12-08, keeping 1272 MHz through
+ * the boot made a phone's OTG supply brown the glasses out (7 aborted boots in a row),
+ * capping to 504 MHz right away boots cleanly. */
 #define POWERSAVE_BOOT_GRACE_S 60
-static int g_powersave_pending = 0;
 
 static double hw_uptime_s(void) {
     double up = 0;
@@ -180,11 +180,6 @@ static double hw_uptime_s(void) {
 }
 
 static void hw_set_powersave(int save) {
-    if (save && hw_uptime_s() < POWERSAVE_BOOT_GRACE_S) {
-        g_powersave_pending = 1;
-        return;
-    }
-    g_powersave_pending = 0;
     if (save) {
         int rfd = open(CPU_MAX_PATH, O_RDONLY);
         if (rfd >= 0) {
@@ -472,8 +467,6 @@ void hw_proximity_tick(int64_t now_ms, int pilot_unloaded) {
     }
     if (now_ms < g_prox_next_poll) return;
     g_prox_next_poll = now_ms + 125;
-    if (g_powersave_pending && g_prox_state == 0 && hw_uptime_s() >= POWERSAVE_BOOT_GRACE_S)
-        hw_set_powersave(1);
 
     int worn = hw_is_worn();
     if (worn < 0) return;
