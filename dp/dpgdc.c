@@ -246,6 +246,7 @@ static int g_vo1_ev2 = 0;
 /* DP-only image profiles (0=WORK, 1=READING, 2=E-INK, 3=CINEMA, 4=GAMING) + HDR Boost + Virtual Loupe */
 static volatile int g_dp_profile = 0;
 static volatile int g_dp_hdr = 0;
+static volatile int g_app_pid = 0;  /* producer of the app frames (menu, player, ...) */
 static volatile int g_color_tone = 0; /* 0 factory, 1 cool (~8000K), 2 cold (~10000K) */
 static volatile int g_dp_profile_dirty = 1;
 static volatile int g_dp_active_display = 0; /* 1 only when DP is live on screen (not paused, not app) */
@@ -947,6 +948,7 @@ static void *app_thread(void *arg) {
         g_cur[0] = y; g_cur[1] = u; g_cur[2] = v;
         __sync_synchronize();
         g_have_frame = 1;
+        g_app_pid = (int)fs->pid;
         if (!g_app) { g_app = 1; printf("app frame: pid %d %ux%u\n", (int)fs->pid, w, h); }
     }
     return NULL;
@@ -1267,7 +1269,14 @@ int main(void) {
             if (tnow - boost_check_ms >= 2000) {
                 boost_check_ms = tnow;
                 int want = 0;
-                if (g_dp_hdr && g_app && get_lum) {
+                int is_player = 0;
+                if (g_app && g_app_pid > 0) {
+                    char cp[48], cm[32] = {0};
+                    snprintf(cp, sizeof cp, "/proc/%d/comm", (int)g_app_pid);
+                    FILE *cf = fopen(cp, "r");
+                    if (cf) { if (fgets(cm, sizeof cm, cf)) is_player = !strncmp(cm, "xreal_miniplay", 14); fclose(cf); }
+                }
+                if (g_dp_hdr && is_player && get_lum) {
                     int lv = 0;
                     if (get_lum(&lv) == 0 && lv >= DP_BOOST_MIN_LUM) want = 1;
                 }
