@@ -16,18 +16,18 @@ ROOT = Path(__file__).resolve().parent
 STUBS = [
     ('libc.so.6', 'GLIBC_2.17', [
         '__libc_start_main', 'printf', 'puts', 'fflush', 'stdout', 'fopen', 'fclose', 'fgets',
-        'snprintf', 'vsnprintf', 'strtol', 'strcmp', 'strncmp', 'strchr', 'strrchr', 'strtok_r', 'strlen',
+        'snprintf', 'vsnprintf', 'strtol', 'strtod', 'strcmp', 'strncmp', 'strncpy', 'strchr', 'strrchr', 'strtok_r', 'strlen',
         'memcpy', 'memset', 'malloc', 'calloc', 'realloc', 'free', 'setenv',
-        'open', 'read', 'write', 'close', 'fcntl', 'ioctl', 'mkdir', 'unlink', 'pipe', 'dup2', 'access', 'mmap', 'munmap',
+        'open', 'read', 'write', 'close', 'fcntl', 'ioctl', 'mkdir', 'unlink', 'pipe', 'dup', 'dup2', 'access', 'mmap', 'munmap',
         'fork', 'execv', 'execl', 'waitpid', 'kill', 'poll', 'usleep', 'sync', 'pipe2', 'setpgid',
-        'readlink', 'strtoll', 'rename', 'socket', 'recv', 'getaddrinfo', 'freeaddrinfo', 'settimeofday', 'alarm', 'strpbrk', 'strstr', 'connect', 'bind', 'listen', 'accept4', 'send', 'sendto', 'setsockopt', 'inet_pton', 'inet_ntop',
+        'readlink', 'strtoll', 'rename', 'socket', 'recv', 'getaddrinfo', 'freeaddrinfo', 'settimeofday', 'alarm', 'strpbrk', 'strstr', 'connect', 'bind', 'listen', 'accept', 'accept4', 'send', 'sendto', 'setsockopt', 'inet_pton', 'inet_ntop',
         'clock_gettime', 'sigaction', 'signal', 'opendir', 'readdir', 'closedir',
         '_exit', '__errno_location', '__assert_fail', 'abort', 'getpid', 'fwrite', 'vfprintf', 'fputc', 'fputs', 'fprintf',
     ]),
     ('libdl.so.2', 'GLIBC_2.17', ['dlopen', 'dlsym', 'dlerror']),
     ('libm.so.6', 'GLIBC_2.17', ['pow', 'powf', 'ldexp', 'floor', 'floorf', 'sqrtf',
                                  'exp', 'expf', 'log', 'logf', 'fmod', 'fmodf',
-                                 'cos', 'cosf', 'sin', 'sinf', 'atan2', 'atan2f']),
+                                 'cos', 'cosf', 'sin', 'sinf', 'asin', 'atan2', 'atan2f']),
 ]
 
 CRT_START = """
@@ -57,6 +57,7 @@ MOUSE_SOURCES = ['xrealmouse.c']
 VBTOOL_SOURCES = ['vbtool.c']
 AUDIOD_SOURCES = ['audio/xreal_audiod.c']
 TIMESYNC_SOURCES = ['timesync.c']
+ALS_SOURCES = ['xreal_als.c']
 
 
 def make_stub(clang, out_dir, soname, version, symbols):
@@ -101,7 +102,7 @@ def main():
     p.add_argument('--clang', default='clang')
     p.add_argument('--sysroot', default='/usr/aarch64-linux-gnu')
     p.add_argument('--output', type=Path)
-    p.add_argument('--target', choices=['launcher', 'mouse', 'vbtool', 'audiod', 'timesync', 'all'], default='all')
+    p.add_argument('--target', choices=['launcher', 'mouse', 'vbtool', 'audiod', 'timesync', 'als', 'all'], default='all')
     args = p.parse_args()
 
     with tempfile.TemporaryDirectory() as td:
@@ -128,6 +129,9 @@ def main():
         if args.target in ('vbtool', 'all'):
             out = args.output if (args.output and args.target == 'vbtool') else ROOT / 'dist/vbtool'
             build_binary(args.clang, args.sysroot, stubs, crt, VBTOOL_SOURCES, out)
+        if args.target in ('als', 'all'):
+            out = args.output if (args.output and args.target == 'als') else ROOT / 'dist/xreal_als'
+            build_binary(args.clang, args.sysroot, stubs, crt, ALS_SOURCES, out)
 
 
 if __name__ == '__main__':

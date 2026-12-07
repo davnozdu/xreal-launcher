@@ -11,11 +11,17 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <linux/input.h>
+#include <math.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -28,9 +34,10 @@
 #define AUTOSTART_KEY "pilot_autostart="
 
 struct hw_settings g_hw = {
-    .brightness = 500,  /* default: maximum brightness */
-    .dimming    = 253,  /* default: maximum lens dimming */
-    .volume     = 800,  /* default: 80% global volume */
+    .brightness      = 500,  /* default: maximum brightness */
+    .dimming         = 253,  /* default: maximum lens dimming */
+    .volume          = 800,  /* default: 80% global volume */
+    .auto_brightness = 1,    /* default: ON (camera ALS, OLED only) */
 };
 
 static const int k_ec_levels[] = {1, 45, 88, 145, 200, 253};
@@ -47,6 +54,7 @@ static int (*g_set_vol)(int) = NULL;
 static int (*g_get_vol)(int *) = NULL;
 
 static int g_prox_state = -1;       /* 1 = worn, 0 = removed, -1 = unknown */
+static int64_t g_prox_on_since = 0;
 static int64_t g_prox_off_since = 0;
 static int64_t g_prox_next_poll = 0;
 static char g_saved_cpu[32] = {0};
@@ -83,9 +91,10 @@ static int clamp_int(int v, int lo, int hi) {
 }
 
 void hw_load(void) {
-    g_hw.brightness = 500;
-    g_hw.dimming    = 253;
-    g_hw.volume     = 800;
+    g_hw.brightness      = 500;
+    g_hw.dimming         = 253;
+    g_hw.volume          = 800;
+    g_hw.auto_brightness = 1;
     FILE *f = fopen(GLASSES_CONF_PATH, "r");
     if (!f) return;
     char line[128];
@@ -98,6 +107,7 @@ void hw_load(void) {
         if (!strcmp(line, "brightness")) g_hw.brightness = clamp_int(val, 0, 500);
         else if (!strcmp(line, "dimming")) g_hw.dimming = clamp_int(val, 1, 253);
         else if (!strcmp(line, "volume")) g_hw.volume = clamp_int(val, 0, 1000);
+        else if (!strcmp(line, "auto_brightness")) g_hw.auto_brightness = val ? 1 : 0;
     }
     fclose(f);
 }
@@ -105,8 +115,8 @@ void hw_load(void) {
 void hw_save(void) {
     FILE *f = fopen(GLASSES_CONF_PATH, "w");
     if (!f) return;
-    fprintf(f, "brightness=%d\ndimming=%d\nvolume=%d\n",
-            g_hw.brightness, g_hw.dimming, g_hw.volume);
+    fprintf(f, "brightness=%d\ndimming=%d\nvolume=%d\nauto_brightness=%d\n",
+            g_hw.brightness, g_hw.dimming, g_hw.volume, g_hw.auto_brightness);
     fclose(f);
 }
 
@@ -178,14 +188,204 @@ static void hw_set_powersave(int save) {
     }
 }
 
+/* --------------------------------------------- IMX681 camera ALS (OLED only) */
+
+#define ALS_HELPER_BIN         "/usrdata/opt/bin/xreal_als"
+#define ALS_SOCK_PATH          "/tmp/xreal_als.sock"
+#define ALS_POLL_INTERVAL_MS   25000
+#define ALS_PROBE_TIMEOUT_MS   2500
+#define ALS_MANUAL_PAUSE_MS    (15 * 60 * 1000)
+#define ALS_HYST_STEP          30
+#define ALS_SMOOTH_STEP        20
+#define ALS_EC_SMOOTH_STEP     18
+
+static pid_t   g_als_pid = -1;     /* >0 if fallback child, 0 if daemon socket active, -1 if idle */
+static int     g_als_fd = -1;
+static int64_t g_als_started_at = 0;
+static int64_t g_als_next_probe = 0;
+static int64_t g_als_manual_until = 0;
+static int     g_als_target = -1;
+static int     g_als_ec_target = -1;
+static int     g_als_have_sample = 0;
+
+static int als_ec_for_lux(double lux) {
+    /* Dark room -> 20% (45) floor; bright indoor/sunlight -> MAX (253) */
+    if (lux < 3.5)  return k_ec_levels[1]; /* 20%    (45)  */
+    if (lux < 7.0)  return k_ec_levels[2]; /* MEDIUM (88)  */
+    if (lux < 15.0) return k_ec_levels[3]; /* 60%    (145) */
+    if (lux < 30.0) return k_ec_levels[4]; /* 80%    (200) */
+    return k_ec_levels[5];                 /* MAX    (253) */
+}
+
+static void als_start_probe(int64_t now_ms) {
+    if (g_als_pid >= 0) return;
+    if (!g_hw.auto_brightness) return;
+    if (access("/dev/camera_plug_detect_imx681", F_OK) != 0) return;
+
+    /* Fast path: connect non-blockingly to resident xreal_als --daemon socket */
+    int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (sfd >= 0) {
+        fcntl(sfd, F_SETFL, O_NONBLOCK);
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        strncpy(addr.sun_path, ALS_SOCK_PATH, sizeof(addr.sun_path) - 1);
+        if (connect(sfd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+            g_als_pid = 0;
+            g_als_fd = sfd;
+            g_als_started_at = now_ms;
+            return;
+        }
+        close(sfd);
+    }
+
+    /* Fallback: one-shot child if daemon is not started yet */
+    if (access(ALS_HELPER_BIN, X_OK) != 0) return;
+    int pfd[2];
+    if (pipe(pfd) != 0) return;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return;
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], 1);
+        for (int fd = 3; fd < 64; fd++) close(fd);
+        execl(ALS_HELPER_BIN, "xreal_als", (char *)NULL);
+        _exit(127);
+    }
+    close(pfd[1]);
+    fcntl(pfd[0], F_SETFL, O_NONBLOCK);
+    g_als_pid = pid;
+    g_als_fd = pfd[0];
+    g_als_started_at = now_ms;
+}
+
+static void als_handle_line(const char *buf) {
+    int target = -1;
+    double lux = 0, ym = 0, exp_ms = 0, gain_x = 0;
+    if (strncmp(buf, "ALS ", 4) == 0) {
+        char *p = (char *)(buf + 4);
+        target = (int)strtol(p, &p, 10);
+        lux    = strtod(p, &p);
+        ym     = strtod(p, &p);
+        exp_ms = strtod(p, &p);
+        gain_x = strtod(p, &p);
+    }
+    if (target >= 100 && target <= 500) {
+        int ec_target = als_ec_for_lux(lux);
+        int diff = target - g_hw.brightness;
+        if (diff < 0) diff = -diff;
+        if (!g_als_have_sample || diff >= ALS_HYST_STEP) {
+            g_als_target = target;
+            if (g_prox_state == 0) g_hw.brightness = g_als_target;
+        }
+        if (!g_als_have_sample || ec_target != g_als_ec_target) {
+            g_als_ec_target = ec_target;
+            if (g_prox_state == 0) g_hw.dimming = g_als_ec_target;
+        }
+        g_als_have_sample = 1;
+        FILE *lf = fopen("/tmp/als.log", "w");
+        if (lf) {
+            fprintf(lf, "Y=%.1f exp=%.2fms gain=%.2fx lux=%.3f target=%d cur=%d ec=%d/%d worn=%d\n",
+                    ym, exp_ms, gain_x, lux, target, g_hw.brightness,
+                    g_hw.dimming, ec_target, g_prox_state);
+            fclose(lf);
+        }
+    }
+}
+
+static void als_tick(int64_t now_ms) {
+    /* 1. Collect active daemon socket or fallback child without blocking */
+    if (g_als_pid == 0 && g_als_fd >= 0) {
+        struct pollfd pf = {.fd = g_als_fd, .events = POLLIN};
+        int ready = poll(&pf, 1, 0);
+        if (ready > 0) {
+            char buf[128];
+            ssize_t n = read(g_als_fd, buf, sizeof(buf) - 1);
+            close(g_als_fd);
+            g_als_fd = -1;
+            g_als_pid = -1;
+            if (n > 0) {
+                buf[n] = '\0';
+                als_handle_line(buf);
+            }
+        } else if (now_ms - g_als_started_at >= ALS_PROBE_TIMEOUT_MS) {
+            close(g_als_fd);
+            g_als_fd = -1;
+            g_als_pid = -1;
+        }
+    } else if (g_als_pid > 0) {
+        int st = 0;
+        pid_t r = waitpid(g_als_pid, &st, WNOHANG);
+        if (r == 0 && now_ms - g_als_started_at >= ALS_PROBE_TIMEOUT_MS) {
+            kill(g_als_pid, SIGKILL);
+            waitpid(g_als_pid, &st, 0);
+            r = g_als_pid;
+        }
+        if (r != 0) {
+            char buf[128];
+            ssize_t n = (g_als_fd >= 0) ? read(g_als_fd, buf, sizeof(buf) - 1) : -1;
+            if (g_als_fd >= 0) { close(g_als_fd); g_als_fd = -1; }
+            g_als_pid = -1;
+            if (n > 0) {
+                buf[n] = '\0';
+                als_handle_line(buf);
+            }
+        }
+    }
+
+    if (!g_hw.auto_brightness) return;
+    if (g_als_manual_until && now_ms < g_als_manual_until) return;
+
+    /* 2. Smoothly step OLED brightness & EC lens dimming toward ALS targets while worn */
+    if (g_prox_state == 1 && g_als_target >= 0 && g_hw.brightness != g_als_target) {
+        int d = g_als_target - g_hw.brightness;
+        if (d > ALS_SMOOTH_STEP) d = ALS_SMOOTH_STEP;
+        else if (d < -ALS_SMOOTH_STEP) d = -ALS_SMOOTH_STEP;
+        g_hw.brightness = clamp_int(g_hw.brightness + d, 0, 500);
+        hw_set_brightness(g_hw.brightness);
+    }
+    if (g_prox_state == 1 && g_als_ec_target >= 1 && g_hw.dimming != g_als_ec_target) {
+        int d = g_als_ec_target - g_hw.dimming;
+        if (d > ALS_EC_SMOOTH_STEP) d = ALS_EC_SMOOTH_STEP;
+        else if (d < -ALS_EC_SMOOTH_STEP) d = -ALS_EC_SMOOTH_STEP;
+        g_hw.dimming = clamp_int(g_hw.dimming + d, 1, 253);
+        hw_set_ec(g_hw.dimming);
+    }
+
+    /* 3. Schedule next periodic probe ONLY when worn (plus one-shot boot pre-probe with retry) */
+    if (g_als_pid < 0) {
+        static int boot_retries = 0;
+        if (!g_als_have_sample && (g_als_next_probe == 0 || (g_als_next_probe > 0 && now_ms >= g_als_next_probe))) {
+            als_start_probe(now_ms);
+            if (g_prox_state == 1) g_als_next_probe = now_ms + ALS_POLL_INTERVAL_MS;
+            else if (++boot_retries < 3) g_als_next_probe = now_ms + 5000;
+            else g_als_next_probe = -1;
+        } else if (g_als_next_probe > 0 && now_ms >= g_als_next_probe) {
+            if (g_prox_state == 1) {
+                als_start_probe(now_ms);
+                g_als_next_probe = now_ms + ALS_POLL_INTERVAL_MS;
+            } else {
+                g_als_next_probe = -1; /* stay idle while unworn */
+            }
+        }
+    }
+}
+
 void hw_apply_active(void) {
     hw_load();
+    int64_t now = hw_now_ms();
     int worn = hw_is_worn();
     if (worn == 0) {
         g_prox_state = 0;
         hw_set_ec(1);
         hw_set_screen(0);
         hw_set_powersave(1);
+        /* Pre-measure ambient light right after boot while user is about to put glasses on */
+        if (g_hw.auto_brightness) als_start_probe(now);
     } else {
         g_prox_state = 1;
         hw_set_powersave(0);
@@ -198,6 +398,10 @@ void hw_apply_active(void) {
             int rfd = open("/tmp/pose_recenter", O_WRONLY | O_CREAT, 0644);
             if (rfd >= 0) close(rfd);
         }
+        if (g_hw.auto_brightness) {
+            als_start_probe(now);
+            g_als_next_probe = now + ALS_POLL_INTERVAL_MS;
+        }
     }
 }
 
@@ -205,6 +409,7 @@ void hw_proximity_tick(int64_t now_ms, int pilot_unloaded) {
     static int64_t g_recenter_at = 0;
     if (!pilot_unloaded) {
         g_prox_state = -1;
+        g_prox_on_since = 0;
         g_prox_off_since = 0;
         g_recenter_at = 0;
         return;
@@ -217,14 +422,15 @@ void hw_proximity_tick(int64_t now_ms, int pilot_unloaded) {
         }
     }
     if (now_ms < g_prox_next_poll) return;
-    g_prox_next_poll = now_ms + 250;
+    g_prox_next_poll = now_ms + 125;
 
     int worn = hw_is_worn();
     if (worn < 0) return;
 
     if (worn == 1) {
         g_prox_off_since = 0;
-        if (g_prox_state != 1) {
+        if (g_prox_on_since == 0) g_prox_on_since = now_ms;
+        if (g_prox_state != 1 && now_ms - g_prox_on_since >= 500) {
             g_prox_state = 1;
             hw_set_powersave(0);
             hw_set_screen(1);
@@ -236,17 +442,82 @@ void hw_proximity_tick(int64_t now_ms, int pilot_unloaded) {
                 if (rfd >= 0) close(rfd);
             }
             g_recenter_at = now_ms + 800;
+            /* Clear manual override and trigger a fresh ALS probe 500 ms after putting on */
+            g_als_manual_until = 0;
+            if (g_hw.auto_brightness) g_als_next_probe = now_ms + 500;
         }
     } else {
+        g_prox_on_since = 0;
         g_recenter_at = 0;
         if (g_prox_off_since == 0) g_prox_off_since = now_ms;
-        if (g_prox_state != 0 && now_ms - g_prox_off_since >= 600) {
+        if (g_prox_state != 0 && now_ms - g_prox_off_since >= 1500) {
             g_prox_state = 0;
+            g_als_next_probe = 0; /* stop periodic probes while unworn */
             hw_set_ec(1);
             hw_set_screen(0);
             hw_set_powersave(1);
         }
     }
+    als_tick(now_ms);
+}
+
+/* ------------------------------------------- 1 kHz temple-tap gesture reader */
+
+struct tap_pose_shm {
+    volatile uint32_t seq;
+    volatile uint32_t valid;
+    volatile uint64_t t_ns;
+    volatile uint64_t mono_ns;
+    volatile float    q[4];
+    volatile float    pos[3];
+    volatile uint64_t packets;
+    volatile uint32_t tap_seq;
+    volatile uint32_t tap_count;
+    volatile uint32_t tap_side;
+    volatile float    tap_peak;
+    volatile float    tap_hx;
+};
+
+int hw_poll_temple_tap(int *out_count, char *out_side) {
+    static struct tap_pose_shm *sh = NULL;
+    static uint32_t last_seq = 0;
+    static int inited = 0;
+
+    if (!sh) {
+        int fd = open("/dev/shm/xreal_pose", O_RDONLY);
+        if (fd < 0) return 0;
+        void *m = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+        close(fd);
+        if (m == MAP_FAILED) return 0;
+        sh = (struct tap_pose_shm *)m;
+    }
+
+    uint32_t tseq = sh->tap_seq;
+    if (!inited) { last_seq = tseq; inited = 1; return 0; }
+    if (tseq == last_seq) return 0;
+    last_seq = tseq;
+
+    uint32_t cnt = sh->tap_count;
+    uint32_t side = sh->tap_side;
+    float peak = sh->tap_peak;
+    float hx = sh->tap_hx;
+
+    FILE *lf = fopen("/tmp/tap.log", "a");
+    if (lf) {
+        fprintf(lf, "seq=%u side=%c count=%u peak=%.1f hx=%.1f worn=%d\n",
+                tseq, (side == 'R' || side == 'L') ? (char)side : '?',
+                cnt, peak, hx, g_prox_state);
+        fclose(lf);
+    }
+
+    /* Safety: only trigger gestures when glasses are actually worn */
+    if (g_prox_state != 1) return 0;
+    if (cnt < 2 || cnt > 4) return 0;
+    if (side != 'R' && side != 'L') return 0;
+
+    if (out_count) *out_count = (int)cnt;
+    if (out_side)  *out_side  = (char)side;
+    return 1;
 }
 
 /* --------------------------------------------------------- @settings UI */
@@ -330,9 +601,9 @@ static void toggle_key(const char *key, int def) {
     conf_set(key, conf_get(key, def) != 0 ? "0" : "1");
 }
 
-/* settings rows: 0-2 bars (hw), 3-5 switches, 6-7 bars (DP 3DoF), 8-9 switches (DP Profile / HDR) */
-#define SET_ROWS 10
-#define ROW_IS_SWITCH(r) (((r) >= 3 && (r) <= 5) || ((r) >= 8 && (r) <= 9))
+/* settings rows: 0-2 bars (hw), 3-5 switches, 6-7 bars (DP 3DoF), 8-10 switches (DP Profile / HDR / Auto Brightness) */
+#define SET_ROWS 11
+#define ROW_IS_SWITCH(r) (((r) >= 3 && (r) <= 5) || ((r) >= 8 && (r) <= 10))
 #define TAU_MIN 0.3
 #define TAU_MAX 3.0
 #define DIST_MIN 2.0
@@ -354,6 +625,15 @@ static void row_toggle(int row) {
     } else if (row == 9) {
         toggle_key("dp_hdr", 0);
     } else if (row == 10) {
+        g_hw.auto_brightness = !g_hw.auto_brightness;
+        g_als_manual_until = 0;
+        if (g_hw.auto_brightness) {
+            int64_t now = hw_now_ms();
+            g_als_have_sample = 0;
+            g_als_next_probe = now;
+        }
+        hw_save();
+    } else if (row == 11) {
         toggle_key("dp_keys_zoom", 1);
     }
 }
@@ -377,7 +657,7 @@ static void draw_settings(struct osd *d, int row, int editing) {
 
     const char *labels[SET_ROWS] = {"Brightness", "Lens Dimming", "Global Volume", "Pilot Autostart",
                                     "DP at Boot", "3DoF Mode", "Follow Smooth", "Screen Distance",
-                                    "Display Profile", "HDR Boost"};
+                                    "Display Profile", "HDR Boost", "Auto Brightness"};
     char val_str[SET_ROWS][24];
     int pct[SET_ROWS] = {0};
 
@@ -408,6 +688,7 @@ static void draw_settings(struct osd *d, int row, int editing) {
     if (prof < 0 || prof > 5) prof = 0;
     snprintf(val_str[8], sizeof(val_str[8]), "%s", k_prof_names[prof]);
     snprintf(val_str[9], sizeof(val_str[9]), "%s", conf_get("dp_hdr", 0) != 0 ? "ON" : "OFF");
+    snprintf(val_str[10], sizeof(val_str[10]), "%s", g_hw.auto_brightness ? "ON" : "OFF");
 
     int top = py + title_h + 20;
     for (int i = 0; i < SET_ROWS; i++) {
@@ -431,10 +712,14 @@ static void draw_settings(struct osd *d, int row, int editing) {
 static void adjust_row(int row, int delta) {
     if (row == 0) {
         g_hw.brightness = clamp_int(g_hw.brightness + delta * 50, 0, 500);
+        g_als_target = g_hw.brightness;
+        g_als_manual_until = hw_now_ms() + ALS_MANUAL_PAUSE_MS;
         hw_set_brightness(g_hw.brightness);
     } else if (row == 1) {
         int idx = clamp_int(ec_index_of(g_hw.dimming) + delta, 0, EC_LEVEL_COUNT - 1);
         g_hw.dimming = k_ec_levels[idx];
+        g_als_ec_target = g_hw.dimming;
+        g_als_manual_until = hw_now_ms() + ALS_MANUAL_PAUSE_MS;
         hw_set_ec(g_hw.dimming);
     } else if (row == 2) {
         g_hw.volume = clamp_int(g_hw.volume + delta * 100, 0, 1000);
@@ -459,7 +744,7 @@ static void adjust_row(int row, int delta) {
 }
 
 void settings_screen(struct osd *d, int kfd, int menu_key) {
-    hw_load();
+    if (!g_als_have_sample) hw_load();
     int row = 0;
     int editing = 0;
     int dirty = 1;
@@ -537,9 +822,9 @@ void settings_screen(struct osd *d, int kfd, int menu_key) {
 
 /* ----------------------------------------------------- DP overlay quick menu */
 
-#define DP_ROWS 9
-/* Maps DP quick menu rows -> settings row indices (-1 = Exit to Launcher, 10 = +/- Keys) */
-static const int k_dp_map[DP_ROWS] = {8, 9, 5, 6, 7, 10, 0, 1, -1};
+#define DP_ROWS 10
+/* Maps DP quick menu rows -> settings row indices (-1 = Exit to Launcher, 11 = +/- Keys) */
+static const int k_dp_map[DP_ROWS] = {8, 9, 5, 6, 7, 11, 0, 10, 1, -1};
 
 static void draw_dp_menu(struct osd *d, int row, int editing) {
     osd_dim_alpha(d, 0x98); /* smooth dark veil over live DP so the menu blends cleanly */
@@ -557,7 +842,7 @@ static void draw_dp_menu(struct osd *d, int row, int editing) {
 
     const char *labels[DP_ROWS] = {"Display Profile", "HDR Boost", "3DoF Mode",
                                    "Follow Smooth", "Screen Distance", "+/- Keys",
-                                   "Brightness", "Lens Dimming", "Exit to Launcher"};
+                                   "Brightness", "Auto Brightness", "Lens Dimming", "Exit to Launcher"};
     char val_str[DP_ROWS][24];
     int pct[DP_ROWS] = {0};
 
@@ -582,16 +867,18 @@ static void draw_dp_menu(struct osd *d, int row, int editing) {
     pct[6] = g_hw.brightness * 100 / 500;
     snprintf(val_str[6], sizeof(val_str[6]), "%d%%", pct[6]);
 
+    snprintf(val_str[7], sizeof(val_str[7]), "%s", g_hw.auto_brightness ? "ON" : "OFF");
+
     int eci = ec_index_of(g_hw.dimming);
-    pct[7] = eci * 100 / (EC_LEVEL_COUNT - 1);
-    snprintf(val_str[7], sizeof(val_str[7]), "%s", k_ec_names[eci]);
-    snprintf(val_str[8], sizeof(val_str[8]), ">");
+    pct[8] = eci * 100 / (EC_LEVEL_COUNT - 1);
+    snprintf(val_str[8], sizeof(val_str[8]), "%s", k_ec_names[eci]);
+    snprintf(val_str[9], sizeof(val_str[9]), ">");
 
     int top = py + title_h + 14;
     for (int i = 0; i < DP_ROWS; i++) {
         int y = top + i * row_h;
         int sr = k_dp_map[i];
-        int is_sw = (sr == 10) || ROW_IS_SWITCH(sr);
+        int is_sw = (sr == 11) || ROW_IS_SWITCH(sr);
         if (i == row) {
             if (editing) osd_box(d, px + 14, y, pw - 28, row_h - 6, 36, 78, 118);
             else osd_fill(d, px + 14, y, pw - 28, row_h - 6, 54);
@@ -616,7 +903,7 @@ int dp_menu_screen(int kfd, int menu_key) {
     osd_use_compositor = saved_comp;
     if (rc != 0) return 0;
 
-    hw_load();
+    if (!g_als_have_sample) hw_load();
     keys_grab(kfd);
     int row = 0, editing = 0, dirty = 1, want_launcher = 0;
     int64_t alt_down_at = 0, mode_down_at = 0, alt_deadline = 0;
@@ -643,7 +930,7 @@ int dp_menu_screen(int kfd, int menu_key) {
                     else if (ev.value == 0) {
                         if (mode_down_at && hw_now_ms() - mode_down_at < HOLD_REBOOT_MS) {
                             if (sr < 0) { want_launcher = 1; goto done; }
-                            if (sr == 10 || ROW_IS_SWITCH(sr)) row_toggle(sr);
+                            if (sr == 11 || ROW_IS_SWITCH(sr)) row_toggle(sr);
                             else editing = !editing;
                             dirty = 1;
                         }
@@ -682,7 +969,7 @@ int dp_menu_screen(int kfd, int menu_key) {
             if (taps >= 2) break;
             int sr = k_dp_map[row];
             if (sr < 0) { want_launcher = 1; break; }
-            if (sr == 10 || ROW_IS_SWITCH(sr)) row_toggle(sr);
+            if (sr == 11 || ROW_IS_SWITCH(sr)) row_toggle(sr);
             else editing = !editing;
             dirty = 1;
         }

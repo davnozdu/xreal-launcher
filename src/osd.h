@@ -65,6 +65,11 @@ int osd_open(struct osd *d, int rgb565);
 void osd_init_headless(struct osd *d, void *buf, int width, int height, int rgb565);
 void osd_close(struct osd *d);
 int osd_present(struct osd *d);
+/* Fast partial-band present for interactive overlays (e.g. keyboard in bottom 30%):
+ * call osd_sync_comp_bg(d) once after the initial full osd_present(d), then
+ * osd_present_band(d, y0, y1) only converts & flushes rows [y0..y1]. */
+void osd_sync_comp_bg(struct osd *d);
+int osd_present_band(struct osd *d, int y0, int y1);
 void osd_fill(struct osd *d, int x, int y, int width, int height, uint8_t shade);
 void osd_clear_alpha(struct osd *d);
 void osd_dim_alpha(struct osd *d, uint8_t alpha);

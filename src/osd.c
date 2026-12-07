@@ -113,9 +113,12 @@ static void comp_publish(struct osd *d, int idx, int active) {
     f->seq++;
 }
 
-/* RGB565 -> YUV420P (BT.601 full range: the GDC/VO path shows Y=16 as grey); chroma from the top-left pixel of each 2x2 */
-static void comp_convert(const uint16_t *src, uint8_t *yp, uint8_t *up, uint8_t *vp) {
-    for (int y = 0; y < OSD_HEIGHT; y++) {
+/* RGB565 -> YUV420P (BT.601 full range) for rows [y0..y1) */
+static void comp_convert_rows(const uint16_t *src, uint8_t *yp, uint8_t *up, uint8_t *vp, int y0, int y1) {
+    if (y0 < 0) y0 = 0;
+    if (y1 > OSD_HEIGHT) y1 = OSD_HEIGHT;
+    y0 &= ~1;
+    for (int y = y0; y < y1; y++) {
         const uint16_t *row = src + (size_t)y * OSD_WIDTH;
         uint8_t *yo = yp + (size_t)y * OSD_WIDTH;
         int chroma = !(y & 1);
@@ -134,6 +137,10 @@ static void comp_convert(const uint16_t *src, uint8_t *yp, uint8_t *up, uint8_t 
             }
         }
     }
+}
+
+static void comp_convert(const uint16_t *src, uint8_t *yp, uint8_t *up, uint8_t *vp) {
+    comp_convert_rows(src, yp, up, vp, 0, OSD_HEIGHT);
 }
 
 int osd_open(struct osd *d, int rgb565) {
@@ -312,6 +319,40 @@ int osd_present(struct osd *d) {
      * different buffer arrives, so re-sending the same one leaves the screen
      * frozen on the first image while the drawing code happily updates it. */
     d->current = (d->current + 1) % d->num_buffers;
+    return 0;
+}
+
+void osd_sync_comp_bg(struct osd *d) {
+    if (!d || d->headless || !d->compositor || d->comp_n < 2) return;
+    int last = (d->comp_next + d->comp_n - 1) % d->comp_n;
+    for (int i = 0; i < d->comp_n; i++) {
+        if (i == last) continue;
+        memcpy(d->comp_va[i], d->comp_va[last], COMP_BYTES);
+        d->mmz_flush(d->comp_pa[i], d->comp_va[i], COMP_BYTES);
+    }
+}
+
+int osd_present_band(struct osd *d, int y0, int y1) {
+    if (!d || d->headless) return 0;
+    if (!d->compositor) return osd_present(d);
+    if (y0 < 0) y0 = 0;
+    if (y1 > OSD_HEIGHT) y1 = OSD_HEIGHT;
+    y0 &= ~1;
+    int i = d->comp_next;
+    d->comp_next = (d->comp_next + 1) % d->comp_n;
+    uint8_t *yp = d->comp_va[i];
+    uint8_t *up = yp + COMP_Y;
+    uint8_t *vp = up + COMP_Y / 4;
+    comp_convert_rows((const uint16_t *)d->cached_pixels[0], yp, up, vp, y0, y1);
+    /* Flush only the modified Y, U, V row bands */
+    uint32_t y_off = (uint32_t)y0 * OSD_WIDTH;
+    uint32_t y_len = (uint32_t)(y1 - y0) * OSD_WIDTH;
+    uint32_t c_off = (uint32_t)(y0 / 2) * (OSD_WIDTH / 2);
+    uint32_t c_len = (uint32_t)((y1 - y0 + 1) / 2) * (OSD_WIDTH / 2);
+    d->mmz_flush(d->comp_pa[i] + y_off, yp + y_off, y_len);
+    d->mmz_flush(d->comp_pa[i] + COMP_Y + c_off, up + c_off, c_len);
+    d->mmz_flush(d->comp_pa[i] + COMP_Y + COMP_Y / 4 + c_off, vp + c_off, c_len);
+    comp_publish(d, i, 1);
     return 0;
 }
 

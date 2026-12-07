@@ -7,9 +7,10 @@
 #define GLASSES_CONF_PATH "/usrdata/opt/var/glasses.conf"
 
 struct hw_settings {
-    int brightness;     /* 0..500, default 500 (100% max) */
-    int dimming;        /* 1..253, default 253 (max dark) */
-    int volume;         /* 0..1000, default 800 (80%) */
+    int brightness;      /* 0..500, default 500 (100% max) */
+    int dimming;         /* 1..253, default 253 (max dark) */
+    int volume;          /* 0..1000, default 800 (80%) */
+    int auto_brightness; /* 0 = off, 1 = on (IMX681 camera ALS, OLED only) */
 };
 
 extern struct hw_settings g_hw;
@@ -35,6 +36,11 @@ void launcher_reboot(void);
  * removed -> EC clear (1), OLED off, CPU power-save;
  * worn    -> EC dimming, OLED on, brightness restored, CPU restored. */
 void hw_proximity_tick(int64_t now_ms, int pilot_unloaded);
+
+/* Non-blocking poll for 2x/3x temple tap gestures from phost (/dev/shm/xreal_pose).
+ * Only fires when glasses are worn (hw_is_worn == 1).
+ * Returns 1 if a new gesture arrived (fills *out_count = 2|3, *out_side = 'L'|'R'). */
+int hw_poll_temple_tap(int *out_count, char *out_side);
 
 /* Builtin @settings page drawn by the launcher itself. */
 void settings_screen(struct osd *d, int kfd, int menu_key);

@@ -723,6 +723,36 @@ static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, 
         int ready = poll(pfds, (nfds_t)nfds, 60);
         int64_t now = now_ms();
         hw_proximity_tick(now, g_pilot_unloaded);
+        {
+            int tcnt = 0;
+            char tside = 0;
+            if (hw_poll_temple_tap(&tcnt, &tside)) {
+                log_msg("menu temple tap: %dx %c", tcnt, tside);
+                if (tside == 'R' && tcnt == 2) {
+                    char out[96] = {0};
+                    int ok = keyboard_run(d, kfd, "KEYBOARD", "", out, sizeof(out));
+                    if (ok && out[0] && access("/usrdata/opt/bin/xrealkbd", X_OK) == 0) {
+                        pid_t pid = fork();
+                        if (pid == 0) {
+                            execl("/usrdata/opt/bin/xrealkbd", "xrealkbd", "--layout=ru-mac", out, (char *)NULL);
+                            _exit(127);
+                        }
+                        if (pid > 0) waitpid(pid, NULL, 0);
+                    }
+                    dirty = 1;
+                } else if (tside == 'L' && tcnt == 2) {
+                    int rfd = open("/tmp/pose_recenter", O_WRONLY | O_CREAT, 0644);
+                    if (rfd >= 0) close(rfd);
+                } else if (tside == 'L' && tcnt == 3) {
+                    char out[256] = {0};
+                    run_capture("/usrdata/opt/bin/airmouse.sh", "", out, sizeof(out));
+                    log_msg("menu tap 3xL -> airmouse: %s", out[0] ? out : "done");
+                } else if (tside == 'R' && tcnt == 4 && !g_menu_lock) {
+                    ret = MENU_CLOSED;
+                    break;
+                }
+            }
+        }
 
         if (ready > 0) {
             struct input_event evs[32];
@@ -994,6 +1024,39 @@ static void serve_keyboard_request(int kfd) {
     log_msg("keyboard: done ok=%d text='%s'", ok, out);
 }
 
+/* Quick on-screen keyboard triggered by 2x tap on right temple:
+ * draws over live DP (or launcher) and types confirmed text into the host via xrealkbd. */
+static void open_quick_keyboard(int kfd) {
+    struct osd display;
+    if (keys_grab(kfd) != 0) {
+        log_msg("quick_kb: event0 busy");
+        return;
+    }
+    int saved_comp = osd_use_compositor;
+    osd_use_compositor = 0; /* hardware ARGB8888 overlay: visible over live DP and when DP is paused */
+    int rc = osd_open(&display, 0);
+    osd_use_compositor = saved_comp;
+    if (rc != 0) {
+        log_msg("quick_kb: osd open failed");
+        keys_ungrab(kfd);
+        return;
+    }
+    char out[96] = {0};
+    int ok = keyboard_run(&display, kfd, "KEYBOARD", "", out, sizeof(out));
+    keys_ungrab(kfd);
+    osd_close(&display);
+
+    log_msg("quick_kb: done ok=%d text='%s'", ok, out);
+    if (ok && out[0] && access("/usrdata/opt/bin/xrealkbd", X_OK) == 0) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            execl("/usrdata/opt/bin/xrealkbd", "xrealkbd", "--layout=ru-mac", out, (char *)NULL);
+            _exit(127);
+        }
+        if (pid > 0) waitpid(pid, NULL, 0);
+    }
+}
+
 /* --------------------------------------------------------------- snapshot */
 
 /* Снимок экрана в BMP: рисуем тот же кадр в обычную память. Нужен, чтобы
@@ -1163,6 +1226,7 @@ int main(int argc, char **argv) {
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
+    unlink("/tmp/anchor_lock");
 
     load_config();
     /* Menu lock (menu_lock=1 or pilot_autostart=0): once the menu is open,
@@ -1280,6 +1344,43 @@ int main(int argc, char **argv) {
         }
         stream_tick(&stream, now);
         if (!stream.player) hw_proximity_tick(now, g_pilot_unloaded);
+
+        /* Temple-tap gestures (2x/3x left or right temple, worn-only):
+         *   2x Right -> quick on-screen keyboard (+ USB HID xrealkbd in DP mode)
+         *   3x Right -> DP Menu / Launcher Menu
+         *   2x Left  -> 3DoF recenter (or zoom reset)
+         *   3x Left  -> toggle AirMouse */
+        {
+            int tcnt = 0;
+            char tside = 0;
+            if (hw_poll_temple_tap(&tcnt, &tside)) {
+                log_msg("temple tap: %dx %c", tcnt, tside);
+                if (tside == 'R' && tcnt == 2 && !stream.player) {
+                    open_quick_keyboard(fd);
+                } else if (tside == 'R' && tcnt == 3 && !stream.player) {
+                    if (g_dp_host && g_dp_on) {
+                        if (dp_menu_screen(fd, g_cfg.menu_key)) {
+                            g_dp_on = 0;
+                            open_menu(fd, apps, &selected);
+                        }
+                    } else {
+                        open_menu(fd, apps, &selected);
+                    }
+                } else if (tside == 'L' && tcnt == 2) {
+                    if (g_dp_on && dp_zoom > 1.01) {
+                        dp_zoom = 1.0;
+                        dp_set_zoom(1.0);
+                    } else {
+                        int rfd = open("/tmp/pose_recenter", O_WRONLY | O_CREAT, 0644);
+                        if (rfd >= 0) close(rfd);
+                    }
+                } else if (tside == 'L' && tcnt == 3 && !stream.player) {
+                    char out[256] = {0};
+                    run_capture("/usrdata/opt/bin/airmouse.sh", "", out, sizeof(out));
+                    log_msg("temple tap 3xL -> airmouse: %s", out[0] ? out : "done");
+                }
+            }
+        }
 
         if (g_dp_host) {
             /* In DP mode: "+" / "-" control either virtual loupe ZOOM (default) or VOLUME
