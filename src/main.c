@@ -856,17 +856,17 @@ out:
     return ret;
 }
 
-/* menu.list plus, on the Pilot-free DP host, a first entry that switches the DP picture */
+/* menu.list plus, on the Pilot-free DP host, a last entry that switches the DP picture */
 static int load_menu_entries(struct app_entry *apps) {
-    int off = g_dp_host ? 1 : 0;
-    int count = menu_load(MENU_LIST, apps + off, MENU_MAX_APPS - off);
+    int max_apps = g_dp_host ? (MENU_MAX_APPS - 1) : MENU_MAX_APPS;
+    int count = menu_load(MENU_LIST, apps, max_apps);
     if (count < 0) count = 0;
-    if (g_dp_host) {
-        memset(&apps[0], 0, sizeof(apps[0]));
-        snprintf(apps[0].id, sizeof(apps[0].id), "00-dp");
-        snprintf(apps[0].name, sizeof(apps[0].name), "Enter to DP");
-        snprintf(apps[0].exec, sizeof(apps[0].exec), "@dp");
-        snprintf(apps[0].kind, sizeof(apps[0].kind), "tool");
+    if (g_dp_host && count < MENU_MAX_APPS) {
+        memset(&apps[count], 0, sizeof(apps[count]));
+        snprintf(apps[count].id, sizeof(apps[count].id), "zz-dp");
+        snprintf(apps[count].name, sizeof(apps[count].name), "Enter to DP");
+        snprintf(apps[count].exec, sizeof(apps[count].exec), "@dp");
+        snprintf(apps[count].kind, sizeof(apps[count].kind), "tool");
         count++;
     }
     return count;
@@ -894,6 +894,11 @@ static int open_menu(int kfd, struct app_entry *apps, int *selected) {
         return -1;
     }
     mark_menu_open();
+    /* Drain stale button presses buffered while the menu was loading */
+    {
+        struct input_event drain;
+        while (read(kfd, &drain, sizeof(drain)) == (ssize_t)sizeof(drain)) {}
+    }
 
     for (;;) {
         int result = menu_loop(&display, kfd, apps, count, selected);
