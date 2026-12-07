@@ -46,7 +46,19 @@ struct osd {
     int (*munmap_cache)(void *, uint32_t);
     int (*flush_cache)(uint64_t, void *, uint32_t);
     int (*flush_cache_pa)(uint64_t, uint32_t);
+    /* compositor mode (Pilot-free DP host): draw into RAM, present = YUV420P into MMZ
+     * buffers handed to dpgdc through /dev/shm/xreal_frame, no VO/OSD layers */
+    int compositor;
+    uint64_t comp_pa[3];
+    void *comp_va[3];
+    int comp_n, comp_next;
+    void *comp_shm;
+    int (*mmz_free)(uint64_t, void *);
+    int (*mmz_flush)(uint64_t, void *, uint32_t);
 };
+
+/* 1 = osd_open() uses the compositor path (set by the launcher on the DP host) */
+extern int osd_use_compositor;
 
 int osd_open(struct osd *d, int rgb565);
 /* Отрисовка в обычную память (снимок): слои и панель не трогаются. */

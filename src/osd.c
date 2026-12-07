@@ -6,6 +6,10 @@
  * frame. No video, no YUV path - the launcher only draws UI. */
 
 #include "osd.h"
+#include "xreal_frame.h"
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/mman.h>
 
 #include <dlfcn.h>
 #include <stddef.h>
@@ -28,7 +32,112 @@ static inline uint32_t *pixels_of(struct osd *d) {
     return d->cached_pixels[d->current] ? d->cached_pixels[d->current] : d->frames[d->current].pixels;
 }
 
+int osd_use_compositor = 0;
+
+#define COMP_Y (OSD_WIDTH * OSD_HEIGHT)
+#define COMP_BYTES (COMP_Y * 3 / 2)
+
+static int comp_open(struct osd *d) {
+    memset(d, 0, sizeof(*d));
+    d->pool = -1;
+    void *lib = dlopen("/usr/lib/libmpi_sys.so", RTLD_NOW | RTLD_GLOBAL);
+    void *ds = dlopen("/lib/libdisplayservice.so", RTLD_NOW | RTLD_GLOBAL);
+    int (*init)(void) = ds ? dlsym(ds, "AR_MPI_SYS_Init") : NULL;
+    int (*alloc)(uint64_t *, void **, const char *, const char *, uint32_t) =
+        lib ? dlsym(lib, "AR_MPI_SYS_MmzAlloc_Cached") : NULL;
+    d->mmz_free = lib ? dlsym(lib, "AR_MPI_SYS_MmzFree") : NULL;
+    d->mmz_flush = lib ? dlsym(lib, "AR_MPI_SYS_MmzFlushCache") : NULL;
+    if (!init || !alloc || !d->mmz_free || !d->mmz_flush || init() != 0) {
+        puts("osd: compositor API unavailable");
+        return -1;
+    }
+    d->compositor = 1;
+    d->width = OSD_WIDTH;
+    d->height = OSD_HEIGHT;
+    d->rgb565 = 1;
+    d->num_buffers = 1;
+    d->frame_bytes = (uint32_t)(OSD_WIDTH * OSD_HEIGHT * 2);
+    d->cached_pixels[0] = malloc(d->frame_bytes);   /* drawing surface: plain RAM */
+    if (!d->cached_pixels[0]) return -1;
+    memset(d->cached_pixels[0], 0, d->frame_bytes);
+    /* 3 YUV buffers (9 MB MMZ, less than the 3 x 4 MB RGB565 OSD pool): dpgdc scans one,
+     * may still hold the previous one, we write the third */
+    for (int i = 0; i < 3; i++) {
+        if (alloc(&d->comp_pa[i], &d->comp_va[i], "LauncherYUV", NULL, COMP_BYTES) != 0 || !d->comp_va[i]) {
+            puts("osd: compositor MMZ alloc failed");
+            osd_close(d);
+            return -1;
+        }
+        d->comp_n++;
+        memset(d->comp_va[i], 0x00, COMP_Y);
+        memset((uint8_t *)d->comp_va[i] + COMP_Y, 0x80, COMP_Y / 2);
+        d->mmz_flush(d->comp_pa[i], d->comp_va[i], COMP_BYTES);
+    }
+    int fd = open(XREAL_FRAME_SHM, O_RDWR | O_CREAT, 0644);
+    if (fd < 0 || ftruncate(fd, 4096) != 0) {
+        if (fd >= 0) close(fd);
+        osd_close(d);
+        return -1;
+    }
+    void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (m == MAP_FAILED) {
+        osd_close(d);
+        return -1;
+    }
+    d->comp_shm = m;
+    printf("osd: compositor ready (3 x %u KB MMZ)\n", (unsigned)(COMP_BYTES / 1024));
+    fflush(stdout);
+    return 0;
+}
+
+static void comp_publish(struct osd *d, int idx, int active) {
+    struct xreal_frame_shm *f = d->comp_shm;
+    if (!f) return;
+    f->seq++;   /* odd: being updated */
+    __sync_synchronize();
+    f->magic = XREAL_FRAME_MAGIC;
+    f->pid = (int32_t)getpid();
+    f->w = OSD_WIDTH;
+    f->h = OSD_HEIGHT;
+    f->stride_y = OSD_WIDTH;
+    f->stride_c = OSD_WIDTH / 2;
+    if (idx >= 0) {
+        f->pa_y = (uint32_t)d->comp_pa[idx];
+        f->pa_u = (uint32_t)(d->comp_pa[idx] + COMP_Y);
+        f->pa_v = (uint32_t)(d->comp_pa[idx] + COMP_Y + COMP_Y / 4);
+        f->frame++;
+    }
+    f->active = (uint32_t)active;
+    __sync_synchronize();
+    f->seq++;
+}
+
+/* RGB565 -> YUV420P (BT.601 full range: the GDC/VO path shows Y=16 as grey); chroma from the top-left pixel of each 2x2 */
+static void comp_convert(const uint16_t *src, uint8_t *yp, uint8_t *up, uint8_t *vp) {
+    for (int y = 0; y < OSD_HEIGHT; y++) {
+        const uint16_t *row = src + (size_t)y * OSD_WIDTH;
+        uint8_t *yo = yp + (size_t)y * OSD_WIDTH;
+        int chroma = !(y & 1);
+        uint8_t *uo = up + (size_t)(y / 2) * (OSD_WIDTH / 2), *vo = vp + (size_t)(y / 2) * (OSD_WIDTH / 2);
+        for (int x = 0; x < OSD_WIDTH; x++) {
+            uint16_t p = row[x];
+            int r = (((p >> 11) & 31) * 527 + 23) >> 6;
+            int g = (((p >> 5) & 63) * 259 + 33) >> 6;
+            int b = ((p & 31) * 527 + 23) >> 6;
+            yo[x] = (uint8_t)(((77 * r + 150 * g + 29 * b + 128) >> 8));
+            if (chroma && !(x & 1)) {
+                int cu = ((-43 * r - 85 * g + 128 * b + 128) >> 8) + 128;
+                int cv = ((128 * r - 107 * g - 21 * b + 128) >> 8) + 128;
+                uo[x >> 1] = (uint8_t)(cu > 255 ? 255 : cu);
+                vo[x >> 1] = (uint8_t)(cv > 255 ? 255 : cv);
+            }
+        }
+    }
+}
+
 int osd_open(struct osd *d, int rgb565) {
+    if (osd_use_compositor) return comp_open(d);
     memset(d, 0, sizeof(*d));
     void *lib = dlopen("/lib/libdisplayservice.so", RTLD_NOW | RTLD_GLOBAL);
     if (!lib) {
@@ -178,6 +287,15 @@ void osd_init_headless(struct osd *d, void *buf, int width, int height, int rgb5
 
 int osd_present(struct osd *d) {
     if (d->headless) return 0;
+    if (d->compositor) {
+        int i = d->comp_next;
+        d->comp_next = (d->comp_next + 1) % d->comp_n;
+        uint8_t *yp = d->comp_va[i];
+        comp_convert((const uint16_t *)d->cached_pixels[0], yp, yp + COMP_Y, yp + COMP_Y + COMP_Y / 4);
+        d->mmz_flush(d->comp_pa[i], d->comp_va[i], COMP_BYTES);
+        comp_publish(d, i, 1);
+        return 0;
+    }
     struct display_frame *frame = &d->frames[d->current];
     if (d->cached_pixels[d->current]) {
         int rc = -1;
@@ -198,6 +316,20 @@ int osd_present(struct osd *d) {
 }
 
 void osd_close(struct osd *d) {
+    if (d->compositor) {
+        if (d->comp_shm) {
+            comp_publish(d, -1, 0);
+            usleep(60000);   /* dpgdc drops the frames before we free them (it polls every 4 ms) */
+            munmap(d->comp_shm, 4096);
+            d->comp_shm = NULL;
+        }
+        for (int i = 0; i < d->comp_n; i++) d->mmz_free(d->comp_pa[i], d->comp_va[i]);
+        d->comp_n = 0;
+        free(d->cached_pixels[0]);
+        d->cached_pixels[0] = NULL;
+        d->compositor = 0;
+        return;
+    }
     for (int i = 0; i < d->enabled; i++) {
         if (d->disable_channel) d->disable_channel(layer_ids[i], 0);
         if (d->disable_layer) d->disable_layer(layer_ids[i]);

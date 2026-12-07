@@ -57,6 +57,16 @@ static volatile uint32_t g_dims[5];
 static volatile int g_have_frame, g_cb_mode, g_cb_event[2] = {-1, -1};
 static volatile int cb_proc_err;
 static uint32_t g_dummy_pa;
+static volatile int g_app, g_app_gone;
+static volatile uint32_t g_fmt = 2;   /* an app frame (launcher menu, player) is on screen */
+static void set_dummy(void) {
+    if (!g_dummy_pa) return;
+    g_fmt = 2;
+    g_dims[0] = 64; g_dims[1] = 36; g_dims[2] = 64; g_dims[3] = 32; g_dims[4] = 32;
+    g_cur[0] = g_dummy_pa; g_cur[1] = g_dummy_pa + 2304; g_cur[2] = g_dummy_pa + 2880;
+    __sync_synchronize();
+    g_have_frame = 1;
+}
 /* Live GDC control: /tmp/gdc_h lines "eye mode m00 m01 m02 m10 m11 m12 m20 m21 m22"
  * (eye -1 = both).  Polled at 10 Hz by ctl_thread; vo_cb copies into the param. */
 #include <pthread.h>
@@ -114,6 +124,7 @@ static void warp_apply(const double T[2][9]) {
 #include <sys/wait.h>
 #include <signal.h>
 #include "xreal_pose.h"
+#include "xreal_frame.h"
 static double g_ctl_dx, g_ctl_dy, g_zoom = 1.0, g_f = 1101.5, g_sgn[3] = {1, 1, 1};
 static int g_3dof, g_conv;
 static double g_tau = 1.2;
@@ -349,6 +360,7 @@ static int vo_cb(int is_vo0, int event, void *info, int size) {
     w32(p, 0x0c, g_dims[0]); w32(p, 0x10, g_dims[1]);
     w32(p, 0x14, g_dims[2]); w32(p, 0x18, g_dims[3]); w32(p, 0x1c, g_dims[4]);
     w32(p, 0x44, g_cur[0]); w32(p, 0x48, g_cur[1]); w32(p, 0x4c, g_cur[2]);
+    w32(p, 0x08, g_fmt);
     if (g_hmode[eye] >= 0) { w32(p, 0x85, (uint32_t)g_hmode[eye]); memcpy(p + 0x89, (const void *)g_h[eye], 36); p[0x84] = (uint8_t)g_hupd[eye]; }
     if (g_proc(p, 0)) cb_proc_err++;
     return 0;
@@ -395,6 +407,49 @@ static int set_ec(int duty) {
     close(fd);
     return (r1 == 0 && r2 == 0) ? 0 : -1;
 }
+/* app frames: /dev/shm/xreal_frame (see xreal_frame.h); polled every 4 ms */
+static void *app_thread(void *arg) {
+    (void)arg;
+    struct xreal_frame_shm *fs = NULL;
+    uint32_t last = 0;
+    for (;;) {
+        usleep(4000);
+        if (!fs) {
+            int fd = open(XREAL_FRAME_SHM, O_RDONLY);
+            if (fd < 0) { usleep(200000); continue; }
+            void *m = mmap(0, 4096, PROT_READ, MAP_SHARED, fd, 0);
+            close(fd);
+            if (m == MAP_FAILED) { usleep(200000); continue; }
+            fs = m;
+        }
+        int alive = fs->magic == XREAL_FRAME_MAGIC && fs->active && fs->pid > 0 && kill(fs->pid, 0) == 0;
+        if (!alive) {
+            if (g_app) {
+                g_app = 0;
+                g_app_gone = 1;   /* main loop puts DP or the black frame back */
+                set_dummy();      /* never keep scanning buffers the app is freeing */
+                printf("app frame: released\n");
+            }
+            continue;
+        }
+        uint32_t s1 = fs->seq;
+        if ((s1 & 1) || s1 == last) continue;
+        __sync_synchronize();
+        uint32_t w = fs->w, h = fs->h, sy = fs->stride_y, sc = fs->stride_c, y = fs->pa_y, u = fs->pa_u, v = fs->pa_v;
+        __sync_synchronize();
+        if (fs->seq != s1) continue;
+        last = s1;
+        if (!w || !h || !y || !fs->active) continue;
+        g_dims[0] = w; g_dims[1] = h; g_dims[2] = sy; g_dims[3] = sc; g_dims[4] = sc;
+        g_fmt = fs->fmt ? fs->fmt : 2;
+        g_cur[0] = y; g_cur[1] = u; g_cur[2] = v;
+        __sync_synchronize();
+        g_have_frame = 1;
+        if (!g_app) { g_app = 1; printf("app frame: pid %d %ux%u\n", (int)fs->pid, w, h); }
+    }
+    return NULL;
+}
+
 int main(void) {
     { pthread_t th; pthread_create(&th, NULL, ctl_thread, NULL); pthread_detach(th); }
     { int lv = ec_level(); printf("EC both lenses %d rc=%d\n", lv, set_ec(lv)); }
@@ -506,7 +561,7 @@ int main(void) {
         if (alloc(&dpa, &dva, "DummyYUV", NULL, 4096) || !dva) { printf("dummy alloc failed\n"); _exit(7); }
         g_dummy_pa = (uint32_t)dpa;
         /* proper 64x36 YUV420P black: Y 64*36 at 0, U 32*18 at 2304, V at 2880 */
-        memset(dva, 0x10, 2304);
+        memset(dva, 0x00, 2304);   /* full range black */
         memset((uint8_t *)dva + 2304, 0x80, 4096 - 2304);
         const unsigned char *dt[2][2] = {{tpl_dummy1_e0, tpl_dummy1_e1}, {tpl_dummy2_e0, tpl_dummy2_e1}};
         for (int n = 0; n < 2; n++)
@@ -546,7 +601,8 @@ int main(void) {
     }
     { pthread_t th; pthread_create(&th, NULL, warp_thread, NULL); pthread_detach(th); }
     g_3dof = getenv("NO3DOF") == NULL; g_conv = getenv("CONV") ? atoi(getenv("CONV")) : 28; if (getenv("TAU")) g_tau = atof(getenv("TAU"));
-    { pthread_t th; pthread_create(&th, NULL, pose_thread, NULL); pthread_detach(th); }
+    { pthread_t th; pthread_create(&th, NULL, pose_thread, NULL);
+    { pthread_t at; pthread_create(&at, NULL, app_thread, NULL); } pthread_detach(th); }
     if (getenv("CFGTEST")) {
         int (*cfg)(void *) = dlsym(lib, "AR_MPI_GDC_ADV_Config");
         int (*start)(void *) = dlsym(lib, "AR_MPI_GDC_ADV_Start");
@@ -595,10 +651,7 @@ int main(void) {
             if (want_pause && !paused) {
                 paused = 1;
                 if (g_dummy_pa) { /* GDC scans a black 64x36 frame instead of buffers we give back */
-                    g_dims[0] = 64; g_dims[1] = 36; g_dims[2] = 64; g_dims[3] = 32; g_dims[4] = 32;
-                    g_cur[0] = g_dummy_pa; g_cur[1] = g_dummy_pa + 2304; g_cur[2] = g_dummy_pa + 2880;
-                    __sync_synchronize();
-                    g_have_frame = 1;   /* also when paused before the first DP frame: panel shows black */
+                    if (!g_app) set_dummy();   /* (an app frame on screen stays) */
                     usleep(50000);   /* let the next VO events pick the dummy up */
                 }
                 for (int k = 0; k < held; k++) rel(fr[(head + ring - 1 - k) % ring]);
@@ -609,6 +662,7 @@ int main(void) {
                 printf("DP resumed: dpisp on rc=%d\n", irq(1));
             }
         }
+        if (g_app_gone) { g_app_gone = 0; if (paused) set_dummy(); }
         if (paused) { usleep(100000); continue; }
         uint8_t *f = fr[head];
         memset(f, 0, 1024);
@@ -624,8 +678,9 @@ int main(void) {
             continue;
         }
         consec = 0;
-        if (g_cb_mode) {
+        if (g_cb_mode && !g_app) {
             g_dims[0] = r32(f, 4); g_dims[1] = r32(f, 8); g_dims[2] = r32(f, 0x70); g_dims[3] = r32(f, 0x74); g_dims[4] = r32(f, 0x78);
+            g_fmt = 2;
             g_cur[0] = (uint32_t)r64(f, 0x28); g_cur[1] = (uint32_t)r64(f, 0x30); g_cur[2] = (uint32_t)r64(f, 0x38);
             __sync_synchronize();
             g_have_frame = 1;

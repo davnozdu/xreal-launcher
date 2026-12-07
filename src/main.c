@@ -1123,6 +1123,8 @@ int main(int argc, char **argv) {
         g_no_dp_mode = 1;
         g_menu_lock = 0;
         g_dp_on = g_cfg.dp_at_boot;
+        /* menu frames go through dpgdc's GDC: same 3DoF follow and distance as DP */
+        if (access("/usrdata/opt/var/no_compositor", F_OK) != 0) osd_use_compositor = 1;
     }
     mkdir("/usrdata/opt/var/log", 0755);
 
