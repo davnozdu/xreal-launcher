@@ -14,6 +14,7 @@
  * The app list is produced by /usrdata/opt/lib/scan_apps.sh into
  * /usrdata/opt/var/menu.list and re-read every time the menu opens. */
 
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -25,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -43,7 +45,7 @@
 #define KB_REQ "/usrdata/opt/var/kb.req"
 #define MENU_MARK "/tmp/menu.open"
 #define SCAN_SCRIPT "/usrdata/opt/lib/scan_apps.sh"
-#define BUILD_TAG "direct-sigterm 2026-12-04"
+#define BUILD_TAG "dp-host 2026-12-07"
 #define LOG_PATH "/tmp/launcher.log"  /* RAM only: /tmp is tmpfs, the eMMC stays idle */
 #define PLAYER_BIN "/usrdata/opt/packages/player/xreal_miniplay"
 #define PLAYER_ENV "LD_LIBRARY_PATH=/lib:/usr/lib:/usrdata/pilot/bin"
@@ -62,6 +64,9 @@ struct config {
     int gesture_key;
     int menu_key;
     int pilot_autostart;
+    int menu_lock;
+    int dp_at_boot;
+    int clicks_menu_dp;
 };
 
 static struct config g_cfg = {
@@ -72,6 +77,9 @@ static struct config g_cfg = {
     .pilot_autostart = 1, /* 1 = Pilot boots and runs the usual way. 0 = Pilot is only
                            * used to bring the display up: the menu then opens by
                            * itself and Pilot is released (see main loop) */
+    .menu_lock = 0,       /* 1 = once opened, menu cannot be closed and auto-reopens */
+    .dp_at_boot = 0,      /* Pilot-free mode: show the DP input (dpgdc) after boot */
+    .clicks_menu_dp = 3,  /* Pilot-free mode: X clicks that open the menu over DP */
 };
 
 static volatile sig_atomic_t g_stop = 0;
@@ -79,6 +87,12 @@ static int64_t g_next_kb_check = 0;
 static int g_pilot_unloaded = 0;
 static int g_menu_lock = 0;      /* pilot_autostart=0: the menu cannot be closed */
 static int g_no_dp_mode = 0;
+/* Pilot-free host (pilot_autostart=0, booted with /etc/services/pilot/down): dpgdc owns
+ * the display and shows the DP input with the stock 3DoF; /tmp/dp.mode on|off pauses it */
+static int g_dp_host = 0;
+static int g_dp_on = 0;          /* DP wanted while no menu/app is on screen */
+#define PILOT_DOWN_FLAG "/etc/services/pilot/down"
+#define DP_MODE_PATH "/tmp/dp.mode"
 
 #define PILOT_SV_CTL "/etc/services/pilot/supervise/control"
 #define PILOT_OFF_MARK "/tmp/pilot-off"
@@ -144,6 +158,17 @@ static pid_t find_pilot(void) {
     }
     closedir(dir);
     return found;
+}
+
+static void dp_show(int on) {
+    if (!g_dp_host) return;
+    int fd = open(DP_MODE_PATH ".new", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return;
+    const char *v = on ? "on\n" : "off\n";
+    if (write(fd, v, strlen(v)) < 0) { /* best effort */ }
+    close(fd);
+    rename(DP_MODE_PATH ".new", DP_MODE_PATH);
+    log_msg("dp: %s", on ? "on" : "off (paused)");
 }
 
 static int pilot_sv_send(const char *cmd) {
@@ -231,6 +256,9 @@ static void load_config(void) {
         else if (!strcmp(line, "gesture_key") && value > 0) g_cfg.gesture_key = value;
         else if (!strcmp(line, "menu_key") && value > 0) g_cfg.menu_key = value;
         else if (!strcmp(line, "pilot_autostart")) g_cfg.pilot_autostart = value ? 1 : 0;
+        else if (!strcmp(line, "menu_lock")) g_cfg.menu_lock = value ? 1 : 0;
+        else if (!strcmp(line, "dp_at_boot")) g_cfg.dp_at_boot = value ? 1 : 0;
+        else if (!strcmp(line, "clicks_menu_dp") && value >= 2) g_cfg.clicks_menu_dp = value;
     }
     fclose(f);
 }
@@ -308,7 +336,8 @@ static void draw_screen(struct osd *d, const struct app_entry *apps, int count, 
 
     osd_fill(d, px, py + ph - footer_h, pw, footer_h, 34);
     osd_text(d, px + pw / 24, py + ph - footer_h + (footer_h - 16) / 2,
-             "+/- select   ALT=OK   2xALT close", 2, 40);
+             g_menu_lock ? "+/- select   ALT/X=OK   Hold X=reboot"
+                         : "+/- select   ALT=OK   2xALT close", 2, 40);
 }
 
 /* -------------------------------------------------------------- launching */
@@ -364,16 +393,18 @@ static void mark_menu_open(void) {
 }
 
 static int reopen_menu(struct osd *display, int kfd, const char *id) {
-    if (osd_open(display, g_cfg.rgb565) != 0) {
-        log_msg("menu: reopen failed after %s", id);
-        return -1;
+    for (int attempt = 0; attempt < 20; attempt++) {
+        if (osd_open(display, g_cfg.rgb565) == 0) {
+            if (keys_grab(kfd) == 0) {
+                mark_menu_open();
+                return 0;
+            }
+            osd_close(display);
+        }
+        usleep(150000);
     }
-    if (keys_grab(kfd) != 0) {
-        log_msg("menu: event0 taken by %s, closing the menu", id);
-        return -1;
-    }
-    mark_menu_open();
-    return 0;
+    log_msg("menu: reopen failed after %s (20 tries)", id);
+    return -1;
 }
 
 static int launch_app(const struct app_entry *a) {
@@ -620,6 +651,34 @@ static void page_screen(struct osd *d, int kfd, const char *helper, const char *
 
 /* ------------------------------------------------------------------ menu */
 
+#define RC_LOCAL_PORT 8770
+#define RC_MAGIC      0x58524331u /* "XRC1" */
+
+struct rc_packet {
+    uint32_t magic;
+    uint16_t code;
+    uint16_t value;
+};
+
+static int rc_udp_open(void) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+    int yes = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(RC_LOCAL_PORT);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
 static void reboot_now(void);
 
 static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, int *selected) {
@@ -628,22 +687,46 @@ static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, 
     draw_screen(d, apps, count, cursor);
     osd_present(d);
 
+    int rcfd = rc_udp_open();
     int64_t alt_down_at = 0;    /* second button: 1 tap = OK, 2 taps = close */
     int64_t mode_down_at = 0;   /* center button: runs on release, so a hold can reboot */
     int alt_taps = 0;
     int64_t alt_deadline = 0;
     int dirty = 0;
+    int ret = MENU_CLOSED;
 
     while (!g_stop) {
-        struct pollfd p = {.fd = kfd, .events = POLLIN};
-        int ready = poll(&p, 1, 60);
+        struct pollfd pfds[2];
+        pfds[0] = (struct pollfd){.fd = kfd, .events = POLLIN};
+        int nfds = 1;
+        if (rcfd >= 0) pfds[nfds++] = (struct pollfd){.fd = rcfd, .events = POLLIN};
+        int ready = poll(pfds, (nfds_t)nfds, 60);
         int64_t now = now_ms();
         hw_proximity_tick(now, g_pilot_unloaded);
 
         if (ready > 0) {
-            struct input_event ev;
-            while (read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
-                if (ev.type != EV_KEY) continue;
+            struct input_event evs[32];
+            int nevs = 0;
+            if (pfds[0].revents & POLLIN) {
+                struct input_event ev;
+                while (nevs < 32 && read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+                    if (ev.type == EV_KEY) evs[nevs++] = ev;
+                }
+            }
+            if (rcfd >= 0 && nfds > 1 && (pfds[1].revents & POLLIN)) {
+                struct rc_packet pkt;
+                while (nevs < 32 && recv(rcfd, &pkt, sizeof(pkt), 0) == (ssize_t)sizeof(pkt)) {
+                    if (ntohl(pkt.magic) != RC_MAGIC) continue;
+                    struct input_event ev;
+                    memset(&ev, 0, sizeof(ev));
+                    ev.type = EV_KEY;
+                    ev.code = ntohs(pkt.code);
+                    ev.value = (int32_t)ntohs(pkt.value);
+                    evs[nevs++] = ev;
+                }
+            }
+            for (int i = 0; i < nevs; i++) {
+                struct input_event ev = evs[i];
                 {   /* key debug: `touch /tmp/keydebug` to see every button event */
                     int dbg = open("/tmp/keydebug", O_RDONLY);
                     if (dbg >= 0) {
@@ -663,7 +746,8 @@ static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, 
                         if (held < HOLD_REBOOT_MS) {
                             if (count > 0) {
                                 *selected = cursor;
-                                return MENU_RUN;
+                                ret = MENU_RUN;
+                                goto out;
                             }
                         }
                     }
@@ -698,15 +782,16 @@ static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, 
             if (taps == 1) {
                 if (count > 0) {
                     *selected = cursor;
-                    return MENU_RUN;
+                    ret = MENU_RUN;
+                    goto out;
                 }
             } else if (g_menu_lock) {
-                /* pilot_autostart=0: the menu is the only thing holding the
-                 * display up, so there is nothing to go back to. Double tap is
-                 * ignored; a 6 s hold on ALT still reboots the glasses. */
+                /* Menu lock: the menu is the only thing holding the display up,
+                 * so double tap is ignored; holding X still reboots the glasses. */
                 log_msg("menu locked: %d taps ignored, staying", taps);
             } else {
-                return MENU_CLOSED;   /* double click = exit */
+                ret = MENU_CLOSED;   /* double click = exit */
+                goto out;
             }
         }
 
@@ -716,14 +801,31 @@ static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, 
             dirty = 0;
         }
     }
-    return MENU_CLOSED;
+out:
+    if (rcfd >= 0) close(rcfd);
+    return ret;
+}
+
+/* menu.list plus, on the Pilot-free DP host, a first entry that switches the DP picture */
+static int load_menu_entries(struct app_entry *apps) {
+    int off = g_dp_host ? 1 : 0;
+    int count = menu_load(MENU_LIST, apps + off, MENU_MAX_APPS - off);
+    if (count < 0) count = 0;
+    if (g_dp_host) {
+        memset(&apps[0], 0, sizeof(apps[0]));
+        snprintf(apps[0].id, sizeof(apps[0].id), "00-dp");
+        snprintf(apps[0].name, sizeof(apps[0].name), "Enter to DP");
+        snprintf(apps[0].exec, sizeof(apps[0].exec), "@dp");
+        snprintf(apps[0].kind, sizeof(apps[0].kind), "tool");
+        count++;
+    }
+    return count;
 }
 
 static int open_menu(int kfd, struct app_entry *apps, int *selected) {
     struct osd display;
     run_scan();
-    int count = menu_load(MENU_LIST, apps, MENU_MAX_APPS);
-    if (count < 0) count = 0;
+    int count = load_menu_entries(apps);
     log_msg("menu open, apps=%d", count);
 
     /* buttons first, layers second: an app (AirMouse, a player) that holds event0 also
@@ -733,10 +835,12 @@ static int open_menu(int kfd, struct app_entry *apps, int *selected) {
         return -1;
     }
     pause_pilot();
+    dp_show(0);   /* menu and apps get the memory and the display */
     if (osd_open(&display, g_cfg.rgb565) != 0) {
         log_msg("menu: osd open failed");
         keys_ungrab(kfd);
         resume_pilot();
+        dp_show(g_dp_on);
         return -1;
     }
     mark_menu_open();
@@ -750,7 +854,11 @@ static int open_menu(int kfd, struct app_entry *apps, int *selected) {
             /* Builtin page: keep the OSD handle we already own and the buttons we
              * already hold. Handing the display back and reopening it cost the
              * picture on some boots - the second osd_open came up black. */
-            if (!strcmp(chosen.exec, "@portal")) {
+            if (!strcmp(chosen.exec, "@dp")) {
+                g_dp_on = 1;
+                log_msg("menu: enter to DP");
+                break;   /* close the menu: the picture comes up */
+            } else if (!strcmp(chosen.exec, "@portal")) {
                 portal_sync();
                 char action[256] = {0};
                 int picked = portal_screen(&display, kfd, action, sizeof(action));
@@ -786,8 +894,7 @@ static int open_menu(int kfd, struct app_entry *apps, int *selected) {
             launch_app(&chosen);
             if (reopen_menu(&display, kfd, chosen.id) != 0) break;
         }
-        count = menu_load(MENU_LIST, apps, MENU_MAX_APPS);
-        if (count < 0) count = 0;
+        count = load_menu_entries(apps);
     }
 
     keys_ungrab(kfd);
@@ -795,6 +902,7 @@ static int open_menu(int kfd, struct app_entry *apps, int *selected) {
     osd_close(&display);
     resume_pilot();
     log_msg("menu closed");
+    dp_show(g_dp_on);
     return 0;
 }
 
@@ -1005,9 +1113,17 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
 
     load_config();
-    /* Auto-menu mode (pilot_autostart=0) leaves the menu holding the display on
-     * its own, so closing it would take the picture down with it. */
-    g_menu_lock = g_cfg.pilot_autostart ? 0 : 1;
+    /* Menu lock (menu_lock=1 or pilot_autostart=0): once the menu is open,
+     * closing it is blocked and any unexpected exit automatically reopens it. */
+    g_menu_lock = (g_cfg.menu_lock || !g_cfg.pilot_autostart) ? 1 : 0;
+    if (!g_cfg.pilot_autostart && access(PILOT_DOWN_FLAG, F_OK) == 0) {
+        /* Pilot never started: dpgdc keeps the display, so the menu may close again */
+        g_dp_host = 1;
+        g_pilot_unloaded = 1;
+        g_no_dp_mode = 1;
+        g_menu_lock = 0;
+        g_dp_on = g_cfg.dp_at_boot;
+    }
     mkdir("/usrdata/opt/var/log", 0755);
 
     if (argc > 1 && !strcmp(argv[1], "--shot")) {
@@ -1041,8 +1157,12 @@ int main(int argc, char **argv) {
     int64_t no_dp_check_at = g_cfg.auto_unload_no_dp ? now_ms() + 6000 : 0;
     int auto_menu_tries = 0;
     int64_t auto_menu_at = g_cfg.pilot_autostart ? 0 : now_ms() + 2000;
+    if (g_dp_host && g_dp_on) auto_menu_at = 0;   /* DP at boot: straight to the picture */
+    if (g_dp_host) dp_show(g_dp_on);
+    int up_was = 0, dn_was = 0;
 
     log_msg("build: %s", BUILD_TAG);
+    if (g_dp_host) log_msg("pilot-free DP host: dp_at_boot=%d, menu=%d X clicks, DP switch = first menu item", g_cfg.dp_at_boot, g_cfg.clicks_menu_dp);
     log_msg("started (menu=%d clicks, reboot=hold 3s, airmouse=%d clicks, gesture key=%d, menu key=%d, settle=%d ms, auto_unload_no_dp=%d, pilot_autostart=%d)",
             g_cfg.clicks_menu, g_cfg.clicks_airmouse, g_cfg.gesture_key, g_cfg.menu_key, g_cfg.settle_ms, g_cfg.auto_unload_no_dp, g_cfg.pilot_autostart);
     while (!g_stop) {
@@ -1061,23 +1181,24 @@ int main(int argc, char **argv) {
          * buttons and release pilot in one go. A failed osd_open means the VO is
          * not answering yet - retry, but do not hammer it. */
         if (auto_menu_at && now >= auto_menu_at) {
-            if (find_pilot() > 0) {
-                log_msg("auto menu: pilot up, opening (try %d)", auto_menu_tries + 1);
+            if (g_pilot_unloaded || find_pilot() > 0) {
+                log_msg("auto menu: opening (try %d, pilot_unloaded=%d)", auto_menu_tries + 1, g_pilot_unloaded);
                 if (open_menu(fd, apps, &selected) == 0) {
                     /* Locked mode: the menu is what keeps the panel alive, so a
                      * return means something closed it under us - bring it back. */
-                    auto_menu_at = g_menu_lock ? now + 1000 : 0;
-                } else if (++auto_menu_tries >= 10) {
+                    auto_menu_tries = 0;
+                    auto_menu_at = g_menu_lock ? now_ms() + 800 : 0;
+                } else if (!g_menu_lock && ++auto_menu_tries >= 10) {
                     auto_menu_at = 0;
                     log_msg("auto menu: giving up after %d tries", auto_menu_tries);
                 } else {
-                    auto_menu_at = now + 1200;
+                    auto_menu_at = now_ms() + 1200;
                 }
-            } else if (++auto_menu_tries >= 40) {
+            } else if (!g_menu_lock && ++auto_menu_tries >= 40) {
                 auto_menu_at = 0;
                 log_msg("auto menu: no pilot, giving up");
             } else {
-                auto_menu_at = now + 500;
+                auto_menu_at = now_ms() + 500;
             }
         }
         /* Only X reboots (hold). ALT is a plain tap key on this unit, so it is not
@@ -1095,6 +1216,23 @@ int main(int argc, char **argv) {
         stream_tick(&stream, now);
         if (!stream.player) hw_proximity_tick(now, g_pilot_unloaded);
 
+        if (g_dp_host) {
+            /* without Pilot nobody handles "+" / "-": volume (state is readable even while
+             * AirMouse grabs event0) */
+            int up = keys_is_down(fd, KEY_CODE_UP) == 1, dn = keys_is_down(fd, KEY_CODE_DOWN) == 1;
+            if ((up_was && !up) || (dn_was && !dn)) {
+                hw_load();
+                int v = g_hw.volume + (up_was && !up ? 100 : -100);
+                if (v < 0) v = 0;
+                if (v > 1000) v = 1000;
+                g_hw.volume = v;
+                hw_set_volume(v);
+                hw_save();
+                log_msg("volume %d", v);
+            }
+            up_was = up;
+            dn_was = dn;
+        }
         if (down == 1 && !was_down) {
             was_down = 1;
         } else if (down == 0 && was_down) {
@@ -1114,12 +1252,18 @@ int main(int argc, char **argv) {
         if (taps > 0 && (now - last_tap >= g_cfg.settle_ms || now - first_tap > 6000)) {
             int series = taps;
             taps = 0;
-            if (stream.player) {
+            if (g_dp_host && series == g_cfg.clicks_menu_dp && !stream.player) {
+                open_menu(fd, apps, &selected);
+            } else if (stream.player) {
                 /* The player owns the temple keys while it streams (clicks, AirMouse, menu):
                  * a burst of presses there must not reboot the glasses or start AirMouse. */
                 log_msg("series of %d ignored: stream player running", series);
             } else if (series == g_cfg.clicks_menu && !stream.player) {
                 open_menu(fd, apps, &selected);
+                if (g_menu_lock) {
+                    auto_menu_tries = 0;
+                    auto_menu_at = now_ms() + 800;
+                }
             } else if (series == g_cfg.clicks_airmouse) {
                 char out[256] = {0};
                 run_capture("/usrdata/opt/bin/airmouse.sh", "", out, sizeof(out));

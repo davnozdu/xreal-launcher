@@ -56,6 +56,7 @@ static volatile uint32_t g_cur[3];   /* phys Y/U/V of the newest DP frame */
 static volatile uint32_t g_dims[5];
 static volatile int g_have_frame, g_cb_mode, g_cb_event[2] = {-1, -1};
 static volatile int cb_proc_err;
+static uint32_t g_dummy_pa;
 /* Live GDC control: /tmp/gdc_h lines "eye mode m00 m01 m02 m10 m11 m12 m20 m21 m22"
  * (eye -1 = both).  Polled at 10 Hz by ctl_thread; vo_cb copies into the param. */
 #include <pthread.h>
@@ -110,10 +111,14 @@ static void warp_apply(const double T[2][9]) {
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <signal.h>
 #include "xreal_pose.h"
 static double g_ctl_dx, g_ctl_dy, g_zoom = 1.0, g_f = 1101.5, g_sgn[3] = {1, 1, 1};
 static int g_3dof, g_conv;
-static double g_tau = 1.2;   /* smooth follow time constant, s (0 = world-locked) */
+static double g_tau = 1.2;
+static double g_dist_m = 4.0;   /* virtual screen distance (Pilot default 4 m = the captured tables) */
+static double g_disp_sign = 1;   /* smooth follow time constant, s (0 = world-locked) */
 static void qmat(const double q[4], double R[9]) { /* x y z w -> rotation matrix */
     double x = q[0], y = q[1], z = q[2], w = q[3];
     R[0] = 1 - 2 * (y * y + z * z); R[1] = 2 * (x * y - w * z);     R[2] = 2 * (x * z + w * y);
@@ -134,13 +139,52 @@ static void build_T(const double *Mt /* M^T or NULL */, double T[9]) {
     double Z[9] = {iz, 0, cx * (1 - iz) + g_ctl_dx, 0, iz, cy * (1 - iz) + g_ctl_dy, 0, 0, 1};
     mul3(Z, R, T);
 }
+/* phost (stock 3DoF over libimu) runs only while head follow is on: with follow off the
+ * IMU is not used at all and stopping phost lets the sensors power down. */
+static int g_follow = 1;
+static pid_t g_phost = 0;
+static void phost_start(void) {
+    if (g_phost > 0) return;
+    unlink("/dev/shm/xreal_pose");
+    pid_t pid = fork();
+    if (pid == 0) {
+        int fd = open("/tmp/posed.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); close(fd); }
+        setenv("LIVE", "1", 1); setenv("POSED", "1", 1);
+        execl("/usrdata/opt/phost/phost", "phost", "0", "1", (char *)NULL);
+        _exit(127);
+    }
+    if (pid > 0) { g_phost = pid; printf("3dof: phost started pid %d\n", (int)pid); }
+}
+static void phost_stop(void) {
+    if (g_phost <= 0) return;
+    kill(g_phost, SIGTERM);
+    for (int i = 0; i < 30 && waitpid(g_phost, NULL, WNOHANG) == 0; i++) usleep(50000);
+    if (waitpid(g_phost, NULL, WNOHANG) == 0) { kill(g_phost, SIGKILL); waitpid(g_phost, NULL, 0); }
+    printf("3dof: phost stopped (IMU off)\n");
+    g_phost = 0;
+}
+static void apply_T(const double T[9]) {
+    /* stereo disparity relative to the 4 m the tables were made for:
+     * per eye (IPD/2)*fx/D = 80.06/D px (player's numbers), eye0 = left */
+    double TT[2][9];
+    double d = g_disp_sign * (80.06 / g_dist_m - 80.06 / 4.0);
+    for (int e = 0; e < 2; e++) {
+        double sh = e == 0 ? -d : d;   /* content right for the left eye: source x - d */
+        for (int j = 0; j < 9; j++) TT[e][j] = T[j];
+        for (int j = 0; j < 3; j++) TT[e][j] += sh * T[6 + j];
+    }
+    warp_apply(TT);
+}
 static void *pose_thread(void *arg) {
     (void)arg;
     struct xreal_pose_shm *sh = NULL;
     double Rref[9]; int have_ref = 0; unsigned n = 0;
+    int static_dirty = 1;
     for (;;) {
         usleep(4000);
         if (!g_3dof) continue;
+        if (g_phost > 0 && waitpid(g_phost, NULL, WNOHANG) == g_phost) { printf("3dof: phost died\n"); g_phost = 0; }
         { /* follow speed from the launcher config, re-read every second:
            * follow_mode=0 world-locked / 1 follow (default); follow_tau=seconds (default 1.2) */
             static unsigned tick; static time_t mt;
@@ -150,19 +194,44 @@ static void *pose_thread(void *arg) {
                     mt = st.st_mtime;
                     FILE *cf = fopen("/usrdata/xreal_launcher.conf", "r");
                     if (cf) {
-                        char l[128]; int mode = 1; double tau = 1.2;
+                        char l[128]; int mode = 1; double tau = 1.2, dist = 400;
                         while (fgets(l, sizeof l, cf)) {
                             if (!strncmp(l, "follow_mode=", 12)) mode = atoi(l + 12);
                             else if (!strncmp(l, "follow_tau=", 11)) tau = atof(l + 11);
+                            else if (!strncmp(l, "dp_distance_cm=", 15)) dist = atof(l + 15);
                         }
+                        if (dist < 100) dist = 100; if (dist > 1000) dist = 1000;
+                        g_dist_m = dist / 100.0;
+                        /* farther = same physical screen, smaller picture (as Pilot); 4 m = tables as captured */
+                        g_zoom = 4.0 / g_dist_m; if (g_zoom > 2.0) g_zoom = 2.0;
+                        printf("3dof: distance %.2f m -> zoom %.2f\n", g_dist_m, g_zoom);
                         fclose(cf);
                         if (tau < 0.05) tau = 0.05; if (tau > 10) tau = 10;
-                        g_tau = mode ? tau : 0;
+                        g_tau = tau;
+                        g_follow = mode ? 1 : 0;
+                        static_dirty = 1;
                         printf("3dof: follow_mode %d tau %.2f s\n", mode, tau);
                     }
                 }
             }
         }
+        if (!g_follow) {   /* fixed screen: no IMU, just zoom/distance */
+            if (g_phost > 0 || sh) {
+                phost_stop();
+                if (sh) { munmap((void *)sh, 4096); sh = NULL; }
+                have_ref = 0;
+            }
+            if (static_dirty) { double T[9]; build_T(NULL, T); apply_T(T); static_dirty = 0; printf("3dof: follow off, fixed screen\n"); }
+            usleep(100000);
+            continue;
+        }
+        if (g_phost <= 0 && !getenv("NOPHOST")) {
+            if (sh) { munmap((void *)sh, 4096); sh = NULL; }
+            have_ref = 0;
+            phost_start();
+            usleep(300000);
+        }
+        static_dirty = 1;
         if (!sh) {
             int fd = open("/dev/shm/xreal_pose", O_RDONLY);
             if (fd < 0) { usleep(200000); continue; }
@@ -172,6 +241,19 @@ static void *pose_thread(void *arg) {
         }
         double q[4]; uint32_t s1, s2;
         do { s1 = sh->seq; __sync_synchronize(); for (int i = 0; i < 4; i++) q[i] = sh->q[i]; __sync_synchronize(); s2 = sh->seq; } while (s1 != s2 || (s1 & 1));
+        {   /* IMU watchdog: another libimu user (AirMouse) calling NRImuStop() silences
+             * phost's stream; no new packets for 1.5 s -> restart phost */
+            static uint64_t lastp; static double lastp_t;
+            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+            double tnow = ts.tv_sec + ts.tv_nsec * 1e-9;
+            if (sh->packets != lastp) { lastp = sh->packets; lastp_t = tnow; }
+            else if (lastp_t > 0 && tnow - lastp_t > 1.5 && g_phost > 0) {
+                printf("3dof: no IMU packets for %.1f s -> restarting phost\n", tnow - lastp_t);
+                phost_stop();
+                munmap((void *)sh, 4096); sh = NULL; have_ref = 0; lastp = 0; lastp_t = 0;
+                continue;
+            }
+        }
         if (!sh->valid || sh->packets < 3000) continue;   /* let the filter settle on gravity first */
         q[0] *= g_sgn[0]; q[1] *= g_sgn[1]; q[2] *= g_sgn[2];
         double R[9]; qmat(q, R);
@@ -209,7 +291,7 @@ static void *pose_thread(void *arg) {
         }
         if (g_conv & 2) { double t[9]; memcpy(t, M, sizeof t); for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) M[i * 3 + j] = t[j * 3 + i]; }
         for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) Mt[i * 3 + j] = M[j * 3 + i];
-        double T[9], TT[2][9];
+        double T[9];
         build_T(Mt, T);
         if (g_conv & 8) { /* affine: shift of the centre + in-plane rotation, no perspective row */
             const double cx = 960, cy = 540, e = 1.0;
@@ -226,8 +308,7 @@ static void *pose_thread(void *arg) {
             T[6] = 0; T[7] = 0; T[8] = 1;
             (void)py;
         }
-        memcpy(TT[0], T, sizeof T); memcpy(TT[1], T, sizeof T);
-        warp_apply(TT);
+        apply_T(T);
         if ((++n % 125) == 0) {
             printf("3dof: q %.3f %.3f %.3f %.3f conv %d M [%.3f %.3f %.3f; %.3f %.3f %.3f; %.3f %.3f %.3f] T/T22 [%.3f %.3f %.1f; %.3f %.3f %.1f; %.2e %.2e]\n",
                    q[0], q[1], q[2], q[3], g_conv, M[0], M[1], M[2], M[3], M[4], M[5], M[6], M[7], M[8],
@@ -248,9 +329,9 @@ static void *warp_thread(void *arg) {
         if (!strcmp(line, last)) continue;
         strcpy(last, line);
         double dx = 0, dy = 0, z = 1, fl = g_f, sg[3] = {g_sgn[0], g_sgn[1], g_sgn[2]};
-        int cv = g_conv; double tau = g_tau;
-        sscanf(line, "%lf %lf %lf %lf %lf %lf %lf %d %lf", &dx, &dy, &z, &fl, &sg[0], &sg[1], &sg[2], &cv, &tau);
-        g_conv = cv; g_tau = tau;
+        int cv = g_conv; double tau = g_tau, ds = g_disp_sign;
+        sscanf(line, "%lf %lf %lf %lf %lf %lf %lf %d %lf %lf", &dx, &dy, &z, &fl, &sg[0], &sg[1], &sg[2], &cv, &tau, &ds);
+        g_conv = cv; g_tau = tau; g_disp_sign = ds;
         g_ctl_dx = dx; g_ctl_dy = dy; g_zoom = z > 0.1 ? z : 1; g_f = fl; memcpy(g_sgn, sg, sizeof sg);
         if (!g_3dof) { double T[9], TT[2][9]; build_T(NULL, T); memcpy(TT[0], T, sizeof T); memcpy(TT[1], T, sizeof T); warp_apply(TT); }
         printf("warp: shift %g %g zoom %g f %g sign %g %g %g\n", dx, dy, g_zoom, g_f, g_sgn[0], g_sgn[1], g_sgn[2]);
@@ -423,6 +504,7 @@ int main(void) {
         if (!*(void **)(ctx + 0x1590)) *(void **)(ctx + 0x1590) = base + OFF_FETCH;
         uint64_t dpa = 0; void *dva = NULL;
         if (alloc(&dpa, &dva, "DummyYUV", NULL, 4096) || !dva) { printf("dummy alloc failed\n"); _exit(7); }
+        g_dummy_pa = (uint32_t)dpa;
         /* proper 64x36 YUV420P black: Y 64*36 at 0, U 32*18 at 2304, V at 2880 */
         memset(dva, 0x10, 2304);
         memset((uint8_t *)dva + 2304, 0x80, 4096 - 2304);
@@ -499,10 +581,49 @@ int main(void) {
     int ring = hold + 1, head = 0, held = 0;
     double t0 = now_ms(), last = t0;
     int frames = 0, fails = 0, perr = 0, window = 0;
-    while (now_ms() - t0 < secs * 1000.0) {
+    int consec = 0, paused = 0;
+    double next_ctl = 0;
+    while (secs <= 0 || now_ms() - t0 < secs * 1000.0) {
+        /* /tmp/dp.mode: "off" = pause (apps/films get the memory and the display),
+         * anything else or missing = DP on.  Checked 5x per second. */
+        if (now_ms() >= next_ctl) {
+            next_ctl = now_ms() + 200;
+            char m[8] = ""; FILE *mf = fopen("/tmp/dp.mode", "r");
+            if (mf) { if (!fgets(m, sizeof m, mf)) m[0] = 0; fclose(mf); }
+            else if (getenv("DP0")) snprintf(m, sizeof m, "%s", getenv("DP0"));   /* boot default */
+            int want_pause = !strncmp(m, "off", 3);
+            if (want_pause && !paused) {
+                paused = 1;
+                if (g_dummy_pa) { /* GDC scans a black 64x36 frame instead of buffers we give back */
+                    g_dims[0] = 64; g_dims[1] = 36; g_dims[2] = 64; g_dims[3] = 32; g_dims[4] = 32;
+                    g_cur[0] = g_dummy_pa; g_cur[1] = g_dummy_pa + 2304; g_cur[2] = g_dummy_pa + 2880;
+                    __sync_synchronize();
+                    g_have_frame = 1;   /* also when paused before the first DP frame: panel shows black */
+                    usleep(50000);   /* let the next VO events pick the dummy up */
+                }
+                for (int k = 0; k < held; k++) rel(fr[(head + ring - 1 - k) % ring]);
+                held = 0;
+                printf("DP paused: frames released, dpisp off rc=%d\n", irq(0));
+            } else if (!want_pause && paused) {
+                paused = 0; consec = 0;
+                printf("DP resumed: dpisp on rc=%d\n", irq(1));
+            }
+        }
+        if (paused) { usleep(100000); continue; }
         uint8_t *f = fr[head];
         memset(f, 0, 1024);
-        if (get(f, tmo) != 0) { fails++; continue; }
+        if (get(f, tmo) != 0) {
+            fails++;
+            /* another libdisplayservice client exiting leaves dpisp stuck (no frames until it is
+             * cycled); stop + start it, the frames we held were force-released by the service */
+            if (++consec == 4) {
+                printf("DP: %d get fails in a row -> dpisp off/on\n", consec);
+                irq(0); usleep(300000); irq(1);
+                held = 0; consec = 0;
+            }
+            continue;
+        }
+        consec = 0;
         if (g_cb_mode) {
             g_dims[0] = r32(f, 4); g_dims[1] = r32(f, 8); g_dims[2] = r32(f, 0x70); g_dims[3] = r32(f, 0x74); g_dims[4] = r32(f, 0x78);
             g_cur[0] = (uint32_t)r64(f, 0x28); g_cur[1] = (uint32_t)r64(f, 0x30); g_cur[2] = (uint32_t)r64(f, 0x38);

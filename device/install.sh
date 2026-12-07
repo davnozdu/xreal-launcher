@@ -59,6 +59,7 @@ cp -f "$HERE/opt/lib/scan_apps.sh" "$B/lib/scan_apps.sh" && chmod +x "$B/lib/sca
 cp -f "$HERE/opt/init.d/S45-net" "$B/init.d/S45-net" && chmod +x "$B/init.d/S45-net"
 cp -f "$HERE/opt/init.d/S46-timesync" "$B/init.d/S46-timesync" && chmod +x "$B/init.d/S46-timesync"
 cp -f "$HERE/opt/init.d/S50-launcher" "$B/init.d/S50-launcher" && chmod +x "$B/init.d/S50-launcher"
+cp -f "$HERE/opt/init.d/S47-dp" "$B/init.d/S47-dp" && chmod +x "$B/init.d/S47-dp"
 # звук для режима обычной USB-гарнитуры: усилитель очков сам не включается
 cp -f "$HERE/opt/audiod.sh" "$B/audiod.sh" && chmod +x "$B/audiod.sh" || exit 1
 cp -f "$HERE/opt/audio_on.sh" "$B/audio_on.sh" && chmod +x "$B/audio_on.sh" || exit 1

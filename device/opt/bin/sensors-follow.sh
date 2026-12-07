@@ -2,6 +2,8 @@
 # sensors-follow.sh — IMU/magnetometer follow the current mode.
 #
 #   AirMouse running        -> hands off (airmouse.sh drives the sensors itself)
+#   phost running           -> hands off (Pilot-free DP host: the stock 3DoF owns libimu;
+#                              dpgdc stops phost when Head Follow is off)
 #   launcher menu open      -> off   (pilot is stopped, nothing reads them)
 #   pilot stopped (SIGSTOP) -> off
 #   pilot running           -> on    (repair: the IMU must feed 3DoF tracking)
@@ -50,6 +52,7 @@ uptime_s() {
 
 decide() {
     if airmouse_running; then echo skip; return; fi
+    if pidof phost >/dev/null 2>&1; then echo skip; return; fi
     if [ "$(uptime_s)" -lt "$BOOT_GRACE" ]; then echo skip; return; fi
     if [ -f /tmp/menu.open ]; then echo off; return; fi
     st=$(pilot_state)

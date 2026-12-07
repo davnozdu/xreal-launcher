@@ -253,24 +253,22 @@ static void draw_bar(struct osd *d, int x, int y, int w, int h, int pct, int act
     }
 }
 
-static int autostart_get(void) {
+/* The launcher config is the single source of truth for these switches; dpgdc re-reads
+ * follow_* and dp_distance_cm by mtime, the boot ones apply on the next boot. */
+static double conf_get(const char *key, double def) {
     FILE *f = fopen(LAUNCHER_CONF, "r");
-    if (!f) return 0;
+    if (!f) return def;
     char line[200];
-    int value = 0;
+    size_t kl = strlen(key);
+    double value = def;
     while (fgets(line, sizeof(line), f)) {
-        if (!strncmp(line, AUTOSTART_KEY, strlen(AUTOSTART_KEY))) {
-            value = (int)strtol(line + strlen(AUTOSTART_KEY), NULL, 10) ? 1 : 0;
-            break;
-        }
+        if (!strncmp(line, key, kl) && line[kl] == '=') value = strtod(line + kl + 1, NULL);
     }
     fclose(f);
     return value;
 }
 
-static void autostart_set(int value) {
-    /* The launcher config stays the single source of truth for the boot mode,
-     * so the switch only has to rewrite one line of it. */
+static void conf_set(const char *key, const char *val) {
     const char *tmp = LAUNCHER_CONF ".new";
     FILE *in = fopen(LAUNCHER_CONF, "r");
     FILE *out = fopen(tmp, "w");
@@ -278,12 +276,13 @@ static void autostart_set(int value) {
         if (in) fclose(in);
         return;
     }
+    size_t kl = strlen(key);
     int found = 0;
     if (in) {
         char line[400];
         while (fgets(line, sizeof(line), in)) {
-            if (!strncmp(line, AUTOSTART_KEY, strlen(AUTOSTART_KEY))) {
-                fprintf(out, "pilot_autostart=%d\n", value ? 1 : 0);
+            if (!strncmp(line, key, kl) && line[kl] == '=') {
+                if (!found) fprintf(out, "%s=%s\n", key, val);
                 found = 1;
             } else {
                 fputs(line, out);
@@ -291,31 +290,60 @@ static void autostart_set(int value) {
         }
         fclose(in);
     }
-    if (!found) fprintf(out, "pilot_autostart=%d\n", value ? 1 : 0);
+    if (!found) fprintf(out, "%s=%s\n", key, val);
     fclose(out);
     rename(tmp, LAUNCHER_CONF);
     sync();
+}
+
+static int autostart_get(void) { return conf_get("pilot_autostart", 1) != 0; }
+static void autostart_set(int value) {
+    conf_set("pilot_autostart", value ? "1" : "0");
+    /* Pilot's run script honours this flag from the very next boot (S47-dp re-syncs it) */
+    if (value) unlink("/etc/services/pilot/down");
+    else close(open("/etc/services/pilot/down", O_WRONLY | O_CREAT, 0644));
+    sync();
+}
+
+static void toggle_key(const char *key, int def) {
+    conf_set(key, conf_get(key, def) != 0 ? "0" : "1");
+}
+
+/* settings rows: 0-2 bars (hw), 3-5 switches, 6-7 bars (DP 3DoF, written to the conf) */
+#define SET_ROWS 8
+#define ROW_IS_SWITCH(r) ((r) >= 3 && (r) <= 5)
+#define TAU_MIN 0.3
+#define TAU_MAX 3.0
+#define DIST_MIN 2.0
+#define DIST_MAX 10.0
+
+static void row_toggle(int row) {
+    if (row == 3) autostart_set(!autostart_get());
+    else if (row == 4) toggle_key("dp_at_boot", 0);
+    else if (row == 5) toggle_key("follow_mode", 1);
 }
 
 static void draw_settings(struct osd *d, int row, int editing) {
     int w = d->width, h = d->height;
     osd_fill(d, 0, 0, w, h, 4);
 
+    int row_h = 60;
+    int title_h = 64;
+    int footer_h = 48;
     int pw = w * 54 / 100;
-    int ph = h * 46 / 100;
+    int ph = title_h + 20 + SET_ROWS * row_h + 10 + footer_h;
     int px = (w - pw) / 2, py = (h - ph) / 2;
 
     osd_fill(d, px - 6, py - 6, pw + 12, ph + 12, 70);
     osd_fill(d, px, py, pw, ph, 18);
 
-    int title_h = 64;
-    int footer_h = 48;
     osd_fill(d, px, py, pw, title_h, 34);
     osd_text(d, px + 36, py + 20, "SETTINGS", 3, 20);
 
-    const char *labels[4] = {"Brightness", "Lens Dimming", "Global Volume", "Pilot Autostart"};
-    char val_str[4][24];
-    int pct[4];
+    const char *labels[SET_ROWS] = {"Brightness", "Lens Dimming", "Global Volume", "Pilot Autostart",
+                                    "DP at Boot", "Head Follow", "Follow Smooth", "Screen Distance"};
+    char val_str[SET_ROWS][24];
+    int pct[SET_ROWS] = {0};
 
     pct[0] = g_hw.brightness * 100 / 500;
     snprintf(val_str[0], sizeof(val_str[0]), "%d%%", pct[0]);
@@ -327,20 +355,27 @@ static void draw_settings(struct osd *d, int row, int editing) {
     pct[2] = g_hw.volume * 100 / 1000;
     snprintf(val_str[2], sizeof(val_str[2]), "%d%%", pct[2]);
 
-    int autostart = autostart_get();
-    snprintf(val_str[3], sizeof(val_str[3]), "%s", autostart ? "ON" : "OFF");
+    snprintf(val_str[3], sizeof(val_str[3]), "%s", autostart_get() ? "ON" : "OFF");
+    snprintf(val_str[4], sizeof(val_str[4]), "%s", conf_get("dp_at_boot", 0) != 0 ? "ON" : "OFF");
+    snprintf(val_str[5], sizeof(val_str[5]), "%s", conf_get("follow_mode", 1) != 0 ? "ON" : "OFF");
 
-    int row_h = 76;
+    double tau = conf_get("follow_tau", 1.2);
+    pct[6] = (int)((tau - TAU_MIN) * 100 / (TAU_MAX - TAU_MIN) + 0.5);
+    snprintf(val_str[6], sizeof(val_str[6]), "%.1f s", tau);
+    double dist = conf_get("dp_distance_cm", 400) / 100.0;
+    pct[7] = (int)((dist - DIST_MIN) * 100 / (DIST_MAX - DIST_MIN) + 0.5);
+    snprintf(val_str[7], sizeof(val_str[7]), "%.1f m", dist);
+
     int top = py + title_h + 20;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < SET_ROWS; i++) {
         int y = top + i * row_h;
         if (i == row) {
-            if (editing) osd_box(d, px + 16, y, pw - 32, row_h - 10, 36, 78, 118);
-            else osd_fill(d, px + 16, y, pw - 32, row_h - 10, 56);
+            if (editing) osd_box(d, px + 16, y, pw - 32, row_h - 8, 36, 78, 118);
+            else osd_fill(d, px + 16, y, pw - 32, row_h - 8, 56);
         }
-        osd_text(d, px + 36, y + 22, labels[i], 2, 18);
-        if (i < 3) draw_bar(d, px + 360, y + 20, 340, 26, pct[i], i == row && editing);
-        osd_text(d, px + 725, y + 22, val_str[i], 2, 12);
+        osd_text(d, px + 36, y + 16, labels[i], 2, 18);
+        if (!ROW_IS_SWITCH(i)) draw_bar(d, px + 360, y + 14, 340, 26, clamp_int(pct[i], 0, 100), i == row && editing);
+        osd_text(d, px + 725, y + 16, val_str[i], 2, 12);
     }
 
     osd_fill(d, px, py + ph - footer_h, pw, footer_h, 34);
@@ -361,8 +396,22 @@ static void adjust_row(int row, int delta) {
     } else if (row == 2) {
         g_hw.volume = clamp_int(g_hw.volume + delta * 100, 0, 1000);
         hw_set_volume(g_hw.volume);
-    } else if (row == 3) {
-        autostart_set(!autostart_get());
+    } else if (row == 6) {
+        double tau = conf_get("follow_tau", 1.2) + delta * 0.1;
+        if (tau < TAU_MIN) tau = TAU_MIN;
+        if (tau > TAU_MAX) tau = TAU_MAX;
+        char v[16];
+        snprintf(v, sizeof(v), "%.1f", tau);
+        conf_set("follow_tau", v);
+    } else if (row == 7) {
+        int cm = (int)conf_get("dp_distance_cm", 400) + delta * 50;
+        if (cm < DIST_MIN * 100) cm = (int)(DIST_MIN * 100);
+        if (cm > DIST_MAX * 100) cm = (int)(DIST_MAX * 100);
+        char v[16];
+        snprintf(v, sizeof(v), "%d", cm);
+        conf_set("dp_distance_cm", v);
+    } else if (ROW_IS_SWITCH(row)) {
+        row_toggle(row);
     }
 }
 
@@ -397,7 +446,7 @@ void settings_screen(struct osd *d, int kfd, int menu_key) {
                         mode_down_at = hw_now_ms();
                     } else if (ev.value == 0) {
                         if (mode_down_at && hw_now_ms() - mode_down_at < HOLD_REBOOT_MS) {
-                            if (row == 3) autostart_set(!autostart_get());
+                            if (ROW_IS_SWITCH(row)) row_toggle(row);
                             else editing = !editing;
                             dirty = 1;
                         }
@@ -413,12 +462,12 @@ void settings_screen(struct osd *d, int kfd, int menu_key) {
                         alt_deadline = hw_now_ms() + 380;
                     }
                 } else if (ev.code == KEY_CODE_UP && ev.value == 1) {
-                    if (editing && row < 3) adjust_row(row, +1);
-                    else row = (row + 3) % 4;
+                    if (editing && !ROW_IS_SWITCH(row)) adjust_row(row, +1);
+                    else row = (row + SET_ROWS - 1) % SET_ROWS;
                     dirty = 1;
                 } else if (ev.code == KEY_CODE_DOWN && ev.value == 1) {
-                    if (editing && row < 3) adjust_row(row, -1);
-                    else row = (row + 1) % 4;
+                    if (editing && !ROW_IS_SWITCH(row)) adjust_row(row, -1);
+                    else row = (row + 1) % SET_ROWS;
                     dirty = 1;
                 }
             }
@@ -436,7 +485,8 @@ void settings_screen(struct osd *d, int kfd, int menu_key) {
                 hw_save();
                 return;
             }
-            editing = !editing;
+            if (ROW_IS_SWITCH(row)) row_toggle(row);
+            else editing = !editing;
             dirty = 1;
         }
     }
