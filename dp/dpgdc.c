@@ -353,27 +353,35 @@ static void vsync_pose_update(int eye) {
             double c = (D[0] + D[4] + D[8] - 1.0) * 0.5; if (c > 1) c = 1; if (c < -1) c = -1;
             double ang_ref = acos(c);
 
-            double ang_step = 0.0;
-            if (anchor_have_prev) {
-                double Rpt[9], Dp[9];
-                for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) Rpt[i * 3 + j] = anchor_prev_R[j * 3 + i];
-                mul3(Rpt, R, Dp);
-                double cp = (Dp[0] + Dp[4] + Dp[8] - 1.0) * 0.5; if (cp > 1) cp = 1; if (cp < -1) cp = -1;
-                ang_step = acos(cp);
-            }
-            memcpy(anchor_prev_R, R, sizeof R);
-            anchor_have_prev = 1;
-
             if (!anchor_recentering) {
-                if (ang_ref > 0.785 && ang_step < 0.0018) { /* >45 deg away & head steady (< ~12 deg/s) */
-                    anchor_still_s += dt;
-                    if (anchor_still_s >= 2.2) {
-                        anchor_recentering = 1;
-                        anchor_still_s = 0.0;
-                        printf("3dof: anchor auto-recenter\n");
+                if (ang_ref > 0.60) { /* > ~34 deg away from screen center */
+                    if (anchor_still_s == 0.0 || !anchor_have_prev) {
+                        memcpy(anchor_prev_R, R, sizeof R);
+                        anchor_have_prev = 1;
+                        anchor_still_s = dt;
+                    } else {
+                        /* Angle from the start of the hold (ignores micro-jitter / gyro noise) */
+                        double Rpt[9], Dp[9];
+                        for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) Rpt[i * 3 + j] = anchor_prev_R[j * 3 + i];
+                        mul3(Rpt, R, Dp);
+                        double cp = (Dp[0] + Dp[4] + Dp[8] - 1.0) * 0.5; if (cp > 1) cp = 1; if (cp < -1) cp = -1;
+                        double drift = acos(cp);
+                        if (drift < 0.105) { /* head stays within +/- 6 deg cone */
+                            anchor_still_s += dt;
+                            if (anchor_still_s >= 1.8) {
+                                anchor_recentering = 1;
+                                anchor_still_s = 0.0;
+                                printf("3dof: anchor auto-recenter (ang=%.0f deg)\n", ang_ref * 57.2958);
+                            }
+                        } else {
+                            /* still turning head: restart hold from current orientation */
+                            memcpy(anchor_prev_R, R, sizeof R);
+                            anchor_still_s = 0.0;
+                        }
                     }
-                } else if (ang_ref < 0.65 || ang_step > 0.004) {
+                } else {
                     anchor_still_s = 0.0;
+                    anchor_have_prev = 0;
                 }
             }
             if (anchor_recentering) {
