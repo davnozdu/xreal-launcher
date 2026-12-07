@@ -1288,7 +1288,18 @@ int main(void) {
                     g_dp_profile_dirty = 1;
                 }
             }
-            if (active_disp != last_dp_live || g_dp_profile_dirty) {
+            /* No tweaks until the glasses have fully booted and settled (phone OTG hosts
+             * drop the link if the boot load grows): the vendor state stays until then. */
+            static int settled = 0;
+            static int64_t settle_check_ms = 0;
+            if (!settled && tnow - settle_check_ms >= 2000) {
+                settle_check_ms = tnow;
+                double up = 0;
+                FILE *uf = fopen("/proc/uptime", "r");
+                if (uf) { if (fscanf(uf, "%lf", &up) != 1) up = 0; fclose(uf); }
+                if (up >= 60.0) { settled = 1; g_dp_profile_dirty = 1; printf("dp: boot settled, applying profile\n"); }
+            }
+            if (settled && (active_disp != last_dp_live || g_dp_profile_dirty)) {
                 last_dp_live = active_disp;
                 g_dp_profile_dirty = 0;
                 int duty_v = DP_FACTORY_DUTY, ct1 = -7, ct2 = -7, gam = 1;
