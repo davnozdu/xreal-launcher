@@ -347,7 +347,7 @@ static void vsync_pose_update(int eye) {
             anchor_recentering = 0;
             g_pose_recenter_req = 0;
         }
-        /* In Anchor mode: auto-recenter smoothly if user looks >45 deg away and stays still for ~2.2 s */
+        /* In Anchor mode: auto-recenter smoothly if user looks outside 16:9 screen (>34 deg H or >20 deg V) and holds ~1.8 s */
         if (g_follow == 2) {
             struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
             double now = ts.tv_sec + ts.tv_nsec * 1e-9;
@@ -360,9 +360,17 @@ static void vsync_pose_update(int eye) {
             mul3(Rrt, R, D);
             double c = (D[0] + D[4] + D[8] - 1.0) * 0.5; if (c > 1) c = 1; if (c < -1) c = -1;
             double ang_ref = acos(c);
+            /* Decompose gaze offset in display frame (Mt = P*D*P^T for conv&4, else D):
+             * 16:9 screen FOV is ~42 deg H x 24.5 deg V, so trigger at >34 deg H or >20 deg V. */
+            double gx = (g_conv & 4) ? -D[1] : D[2];
+            double gy = (g_conv & 4) ? -D[7] : D[5];
+            double gz = (g_conv & 4) ?  D[4] : D[8];
+            double ang_h = (gz > 0.001) ? atan2(fabs(gx), gz) : 1.57;
+            double ang_v = (gz > 0.001) ? atan2(fabs(gy), gz) : 1.57;
+            int out_of_view = (gz <= 0.15) || (ang_ref > 0.60) || (ang_h > 0.60) || (ang_v > 0.35);
 
             if (!anchor_recentering) {
-                if (ang_ref > 0.60) { /* > ~34 deg away from screen center */
+                if (out_of_view) { /* > ~34 deg H or > ~20 deg V away from screen center */
                     if (anchor_still_s == 0.0 || !anchor_have_prev) {
                         memcpy(anchor_prev_R, R, sizeof R);
                         anchor_have_prev = 1;
@@ -379,7 +387,8 @@ static void vsync_pose_update(int eye) {
                             if (anchor_still_s >= 1.8) {
                                 anchor_recentering = 1;
                                 anchor_still_s = 0.0;
-                                printf("3dof: anchor auto-recenter (ang=%.0f deg)\n", ang_ref * 57.2958);
+                                printf("3dof: anchor auto-recenter (H=%.0f V=%.0f deg)\n",
+                                       ang_h * 57.2958, ang_v * 57.2958);
                             }
                         } else {
                             /* still turning head: restart hold from current orientation */
