@@ -347,7 +347,7 @@ static void vsync_pose_update(int eye) {
             anchor_recentering = 0;
             g_pose_recenter_req = 0;
         }
-        /* In Anchor mode: auto-recenter smoothly if user looks outside 16:9 screen (>34 deg H or >20 deg V) and holds ~1.8 s */
+        /* In Anchor mode: auto-recenter smoothly if user looks outside 16:9 screen (>28 deg H or >15 deg V) and holds ~1.0 s */
         if (g_follow == 2) {
             struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
             double now = ts.tv_sec + ts.tv_nsec * 1e-9;
@@ -361,16 +361,16 @@ static void vsync_pose_update(int eye) {
             double c = (D[0] + D[4] + D[8] - 1.0) * 0.5; if (c > 1) c = 1; if (c < -1) c = -1;
             double ang_ref = acos(c);
             /* Decompose gaze offset in display frame (Mt = P*D*P^T for conv&4, else D):
-             * 16:9 screen FOV is ~42 deg H x 24.5 deg V, so trigger at >34 deg H or >20 deg V. */
+             * 16:9 screen half-FOV is ~21 deg H x 12.25 deg V -> trigger at >28 deg H or >15 deg V. */
             double gx = (g_conv & 4) ? -D[1] : D[2];
             double gy = (g_conv & 4) ? -D[7] : D[5];
             double gz = (g_conv & 4) ?  D[4] : D[8];
             double ang_h = (gz > 0.001) ? atan2(fabs(gx), gz) : 1.57;
             double ang_v = (gz > 0.001) ? atan2(fabs(gy), gz) : 1.57;
-            int out_of_view = (gz <= 0.15) || (ang_ref > 0.60) || (ang_h > 0.60) || (ang_v > 0.35);
+            int out_of_view = (gz <= 0.15) || (ang_ref > 0.49) || (ang_h > 0.49) || (ang_v > 0.26);
 
             if (!anchor_recentering) {
-                if (out_of_view) { /* > ~34 deg H or > ~20 deg V away from screen center */
+                if (out_of_view) { /* > ~28 deg H or > ~15 deg V away from screen center */
                     if (anchor_still_s == 0.0 || !anchor_have_prev) {
                         memcpy(anchor_prev_R, R, sizeof R);
                         anchor_have_prev = 1;
@@ -382,9 +382,9 @@ static void vsync_pose_update(int eye) {
                         mul3(Rpt, R, Dp);
                         double cp = (Dp[0] + Dp[4] + Dp[8] - 1.0) * 0.5; if (cp > 1) cp = 1; if (cp < -1) cp = -1;
                         double drift = acos(cp);
-                        if (drift < 0.105) { /* head stays within +/- 6 deg cone */
+                        if (drift < 0.12) { /* head stays within +/- 7 deg cone */
                             anchor_still_s += dt;
-                            if (anchor_still_s >= 1.8) {
+                            if (anchor_still_s >= 1.0) {
                                 anchor_recentering = 1;
                                 anchor_still_s = 0.0;
                                 printf("3dof: anchor auto-recenter (H=%.0f V=%.0f deg)\n",
@@ -406,7 +406,7 @@ static void vsync_pose_update(int eye) {
                     memcpy(Rref, R, sizeof R);
                     anchor_recentering = 0;
                 } else {
-                    double a = 1.0 - exp(-dt / 0.18); /* smooth ~0.6 s glide */
+                    double a = 1.0 - exp(-dt / 0.16); /* smooth ~0.5 s glide */
                     double ax = D[7] - D[5], ay = D[2] - D[6], az = D[3] - D[1], n2 = sqrt(ax * ax + ay * ay + az * az);
                     if (n2 > 1e-9) {
                         ax /= n2; ay /= n2; az /= n2;
