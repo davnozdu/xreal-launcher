@@ -246,6 +246,7 @@ static int g_vo1_ev2 = 0;
 /* DP-only image profiles (0=WORK, 1=READING, 2=E-INK, 3=CINEMA, 4=GAMING) + HDR Boost + Virtual Loupe */
 static volatile int g_dp_profile = 0;
 static volatile int g_dp_hdr = 0;
+static volatile int g_color_tone = 0; /* 0 factory, 1 cool (~8000K), 2 cold (~10000K) */
 static volatile int g_dp_profile_dirty = 1;
 static volatile int g_dp_active_display = 0; /* 1 only when DP is live on screen (not paused, not app) */
 static volatile double g_loupe_target = 1.0; /* 1.0..2.5 via /tmp/dp_zoom */
@@ -671,19 +672,22 @@ static void *pose_thread(void *arg) {
                     mt = st.st_mtime;
                     FILE *cf = fopen("/usrdata/xreal_launcher.conf", "r");
                     if (cf) {
-                        char l[128]; int mode = 1, prof = 0, hdr = 0; double tau = 1.2, dist = 400;
+                        char l[128]; int mode = 1, prof = 0, hdr = 0, tone = 0; double tau = 1.2, dist = 400;
                         while (fgets(l, sizeof l, cf)) {
                             if (!strncmp(l, "follow_mode=", 12)) mode = atoi(l + 12);
                             else if (!strncmp(l, "follow_tau=", 11)) tau = atof(l + 11);
                             else if (!strncmp(l, "dp_distance_cm=", 15)) dist = atof(l + 15);
                             else if (!strncmp(l, "dp_profile=", 11)) prof = atoi(l + 11);
                             else if (!strncmp(l, "dp_hdr=", 7)) hdr = atoi(l + 7);
+                            else if (!strncmp(l, "color_tone=", 11)) tone = atoi(l + 11);
                         }
                         if (prof < 0 || prof > 5) prof = 0;
                         hdr = hdr ? 1 : 0;
-                        if (prof != g_dp_profile || hdr != g_dp_hdr) {
+                        if (tone < 0 || tone > 2) tone = 0;
+                        if (prof != g_dp_profile || hdr != g_dp_hdr || tone != g_color_tone) {
                             g_dp_profile = prof;
                             g_dp_hdr = hdr;
+                            g_color_tone = tone;
                             g_dp_profile_dirty = 1;
                             printf("dp: profile=%d hdr=%d\n", prof, hdr);
                         }
@@ -1295,6 +1299,14 @@ int main(void) {
                     ct2 = p_ct2[p];
                     if (boost_on) duty_v = DP_BOOST_DUTY;
                 }
+                /* Color Tone (user preference, all non-warm profiles and the neutral state):
+                 * factory look ~7000K (-7,-7) -> COOL 8000K (-18,-19) -> COLD 10000K (-33,-35) */
+                if (g_dp_profile != 2 && g_dp_profile != 3) {
+                    static const int k_tone_dx[3] = {0, -11, -26}, k_tone_dy[3] = {0, -12, -28};
+                    int t = g_color_tone; if (t < 0 || t > 2) t = 0;
+                    ct1 += k_tone_dx[t];
+                    ct2 += k_tone_dy[t];
+                }
                 if (set_duty) (void)set_duty(duty_v);
                 if (set_ct) {
                     /* The offsets are RELATIVE to the per-eye factory white point; the old code applied
@@ -1312,8 +1324,8 @@ int main(void) {
                     }
                 }
                 if (set_gamma) (void)set_gamma(gam);
-                printf("dp: applied %s (prof=%d hdr=%d boost=%d duty=%d ct=%+d,%+d lum=%d gamma=%d)\n",
-                       active_disp ? "profile" : "neutral", g_dp_profile, g_dp_hdr, boost_on, duty_v, ct1, ct2, ct_lum, gam);
+                printf("dp: applied %s (tone=%d prof=%d hdr=%d boost=%d duty=%d ct=%+d,%+d lum=%d gamma=%d)\n",
+                       active_disp ? "profile" : "neutral", g_color_tone, g_dp_profile, g_dp_hdr, boost_on, duty_v, ct1, ct2, ct_lum, gam);
             }
         }
         if (!screen_done && g_app && !getenv("NOSCREEN")) {
