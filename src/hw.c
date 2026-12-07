@@ -353,6 +353,8 @@ static void row_toggle(int row) {
         conf_set("dp_profile", v);
     } else if (row == 9) {
         toggle_key("dp_hdr", 0);
+    } else if (row == 10) {
+        toggle_key("dp_keys_zoom", 1);
     }
 }
 
@@ -535,27 +537,27 @@ void settings_screen(struct osd *d, int kfd, int menu_key) {
 
 /* ----------------------------------------------------- DP overlay quick menu */
 
-#define DP_ROWS 8
-/* Maps DP quick menu rows -> settings row indices (-1 = Exit to Launcher) */
-static const int k_dp_map[DP_ROWS] = {8, 9, 5, 6, 7, 0, 1, -1};
+#define DP_ROWS 9
+/* Maps DP quick menu rows -> settings row indices (-1 = Exit to Launcher, 10 = +/- Keys) */
+static const int k_dp_map[DP_ROWS] = {8, 9, 5, 6, 7, 10, 0, 1, -1};
 
 static void draw_dp_menu(struct osd *d, int row, int editing) {
     osd_dim_alpha(d, 0x98); /* smooth dark veil over live DP so the menu blends cleanly */
     int w = d->width, h = d->height;
-    int row_h = 48, title_h = 52, footer_h = 44;
+    int row_h = 46, title_h = 50, footer_h = 42;
     int pw = 960;
-    int ph = title_h + 16 + DP_ROWS * row_h + 8 + footer_h;
+    int ph = title_h + 14 + DP_ROWS * row_h + 8 + footer_h;
     int px = (w - pw) / 2;
-    int py = h - ph - 48; /* lower half: top of the live DP picture stays visible */
+    int py = h - ph - 40; /* lower half: top of the live DP picture stays visible */
 
     osd_fill(d, px - 3, py - 3, pw + 6, ph + 6, 64);
     osd_fill(d, px, py, pw, ph, 6); /* deep black card */
     osd_fill(d, px, py, pw, title_h, 20);
-    osd_text(d, px + 30, py + 15, "DP MENU", 3, 20);
+    osd_text(d, px + 30, py + 14, "DP MENU", 3, 20);
 
     const char *labels[DP_ROWS] = {"DP Profile", "DP HDR Boost", "3DoF Mode",
-                                   "Follow Smooth", "Screen Distance", "Brightness",
-                                   "Lens Dimming", "Exit to Launcher"};
+                                   "Follow Smooth", "Screen Distance", "+/- Keys",
+                                   "Brightness", "Lens Dimming", "Exit to Launcher"};
     char val_str[DP_ROWS][24];
     int pct[DP_ROWS] = {0};
 
@@ -575,25 +577,28 @@ static void draw_dp_menu(struct osd *d, int row, int editing) {
     pct[4] = (int)((dist - DIST_MIN) * 100 / (DIST_MAX - DIST_MIN) + 0.5);
     snprintf(val_str[4], sizeof(val_str[4]), "%.1f m", dist);
 
-    pct[5] = g_hw.brightness * 100 / 500;
-    snprintf(val_str[5], sizeof(val_str[5]), "%d%%", pct[5]);
+    snprintf(val_str[5], sizeof(val_str[5]), "%s", conf_get("dp_keys_zoom", 1) != 0 ? "ZOOM" : "VOLUME");
+
+    pct[6] = g_hw.brightness * 100 / 500;
+    snprintf(val_str[6], sizeof(val_str[6]), "%d%%", pct[6]);
 
     int eci = ec_index_of(g_hw.dimming);
-    pct[6] = eci * 100 / (EC_LEVEL_COUNT - 1);
-    snprintf(val_str[6], sizeof(val_str[6]), "%s", k_ec_names[eci]);
-    snprintf(val_str[7], sizeof(val_str[7]), ">");
+    pct[7] = eci * 100 / (EC_LEVEL_COUNT - 1);
+    snprintf(val_str[7], sizeof(val_str[7]), "%s", k_ec_names[eci]);
+    snprintf(val_str[8], sizeof(val_str[8]), ">");
 
-    int top = py + title_h + 16;
+    int top = py + title_h + 14;
     for (int i = 0; i < DP_ROWS; i++) {
         int y = top + i * row_h;
         int sr = k_dp_map[i];
+        int is_sw = (sr == 10) || ROW_IS_SWITCH(sr);
         if (i == row) {
             if (editing) osd_box(d, px + 14, y, pw - 28, row_h - 6, 36, 78, 118);
             else osd_fill(d, px + 14, y, pw - 28, row_h - 6, 54);
         }
-        osd_text(d, px + 30, y + 12, labels[i], 2, 18);
-        if (sr >= 0 && !ROW_IS_SWITCH(sr)) draw_bar(d, px + 340, y + 10, 330, 24, clamp_int(pct[i], 0, 100), i == row && editing);
-        osd_text(d, px + 700, y + 12, val_str[i], 2, 12);
+        osd_text(d, px + 30, y + 11, labels[i], 2, 18);
+        if (sr >= 0 && !is_sw) draw_bar(d, px + 340, y + 9, 330, 24, clamp_int(pct[i], 0, 100), i == row && editing);
+        osd_text(d, px + 700, y + 11, val_str[i], 2, 12);
     }
 
     osd_fill(d, px, py + ph - footer_h, pw, footer_h, 32);
@@ -638,7 +643,7 @@ int dp_menu_screen(int kfd, int menu_key) {
                     else if (ev.value == 0) {
                         if (mode_down_at && hw_now_ms() - mode_down_at < HOLD_REBOOT_MS) {
                             if (sr < 0) { want_launcher = 1; goto done; }
-                            if (ROW_IS_SWITCH(sr)) row_toggle(sr);
+                            if (sr == 10 || ROW_IS_SWITCH(sr)) row_toggle(sr);
                             else editing = !editing;
                             dirty = 1;
                         }
@@ -677,7 +682,7 @@ int dp_menu_screen(int kfd, int menu_key) {
             if (taps >= 2) break;
             int sr = k_dp_map[row];
             if (sr < 0) { want_launcher = 1; break; }
-            if (ROW_IS_SWITCH(sr)) row_toggle(sr);
+            if (sr == 10 || ROW_IS_SWITCH(sr)) row_toggle(sr);
             else editing = !editing;
             dirty = 1;
         }

@@ -1138,6 +1138,26 @@ static void reboot_now(void) {
     for (;;) usleep(500000);
 }
 
+static int dp_keys_zoom_enabled(void) {
+    FILE *f = fopen("/usrdata/xreal_launcher.conf", "r");
+    int v = 1; /* default: ZOOM in DP mode */
+    if (f) {
+        char l[128];
+        while (fgets(l, sizeof l, f)) {
+            if (!strncmp(l, "dp_keys_zoom=", 13)) v = atoi(l + 13);
+        }
+        fclose(f);
+    }
+    return v != 0;
+}
+
+static void dp_set_zoom(double z) {
+    if (z < 1.0) z = 1.0;
+    if (z > 2.5) z = 2.5;
+    FILE *f = fopen("/tmp/dp_zoom", "w");
+    if (f) { fprintf(f, "%.2f\n", z); fclose(f); }
+}
+
 int main(int argc, char **argv) {
     struct sigaction sa = {.sa_handler = on_signal};
     sigaction(SIGINT, &sa, NULL);
@@ -1194,6 +1214,8 @@ int main(int argc, char **argv) {
     if (g_dp_host && g_dp_on) auto_menu_at = 0;   /* DP at boot: straight to the picture */
     if (g_dp_host) dp_show(g_dp_on);
     int up_was = 0, dn_was = 0, alt_was = 0;
+    double dp_zoom = 1.0;
+    int64_t up_hold_next = 0, dn_hold_next = 0;
 
     log_msg("build: %s", BUILD_TAG);
     if (g_dp_host) log_msg("pilot-free DP host: dp_at_boot=%d, menu=%d X clicks, DP switch = first menu item", g_cfg.dp_at_boot, g_cfg.clicks_menu_dp);
@@ -1260,10 +1282,24 @@ int main(int argc, char **argv) {
         if (!stream.player) hw_proximity_tick(now, g_pilot_unloaded);
 
         if (g_dp_host) {
-            /* without Pilot nobody handles "+" / "-": volume (state is readable even while
-             * AirMouse grabs event0) */
+            /* In DP mode: "+" / "-" control either virtual loupe ZOOM (default) or VOLUME
+             * (selectable in DP MENU -> +/- Keys). Holding "+" or "-" repeats quickly. */
             int up = keys_is_down(fd, KEY_CODE_UP) == 1, dn = keys_is_down(fd, KEY_CODE_DOWN) == 1;
-            if ((up_was && !up) || (dn_was && !dn)) {
+            int zoom_mode = g_dp_on && dp_keys_zoom_enabled();
+            if (zoom_mode) {
+                int step = 0;
+                if (up && !up_was) { step = +1; up_hold_next = now + 320; }
+                else if (up && now >= up_hold_next) { step = +1; up_hold_next = now + 140; }
+                if (dn && !dn_was) { step = -1; dn_hold_next = now + 320; }
+                else if (dn && now >= dn_hold_next) { step = -1; dn_hold_next = now + 140; }
+                if (step != 0) {
+                    dp_zoom += step * 0.25;
+                    if (dp_zoom < 1.0) dp_zoom = 1.0;
+                    if (dp_zoom > 2.5) dp_zoom = 2.5;
+                    dp_set_zoom(dp_zoom);
+                    log_msg("dp zoom %.2fx", dp_zoom);
+                }
+            } else if ((up_was && !up) || (dn_was && !dn)) {
                 hw_load();
                 int v = g_hw.volume + (up_was && !up ? 100 : -100);
                 if (v < 0) v = 0;
@@ -1276,7 +1312,9 @@ int main(int argc, char **argv) {
             up_was = up;
             dn_was = dn;
 
-            /* Short ALT tap outside menu (when AirMouse is not active): instant 3DoF recenter */
+            /* Short ALT tap outside menu (when AirMouse is not active):
+             * if virtual loupe is active (>1.0x), reset loupe to 1.0x immediately;
+             * otherwise recenter 3DoF (Anchor). */
             int alt = keys_is_down(fd, g_cfg.menu_key) == 1;
             if (alt_was && !alt) {
                 int am_active = 0;
@@ -1287,9 +1325,15 @@ int main(int argc, char **argv) {
                     fclose(pf);
                 }
                 if (!am_active) {
-                    int rfd = open("/tmp/pose_recenter", O_WRONLY | O_CREAT, 0644);
-                    if (rfd >= 0) close(rfd);
-                    log_msg("ALT tap -> 3DoF recenter");
+                    if (g_dp_on && dp_zoom > 1.01) {
+                        dp_zoom = 1.0;
+                        dp_set_zoom(1.0);
+                        log_msg("ALT tap -> dp zoom reset 1.0x");
+                    } else {
+                        int rfd = open("/tmp/pose_recenter", O_WRONLY | O_CREAT, 0644);
+                        if (rfd >= 0) close(rfd);
+                        log_msg("ALT tap -> 3DoF recenter");
+                    }
                 }
             }
             alt_was = alt;

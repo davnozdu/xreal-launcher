@@ -240,11 +240,13 @@ static int g_vsync_TT_valid = 0;
 static double g_pred_ms = 0.0; /* disabled by default: phost uses native libnr_perception PRED_MS */
 static volatile int g_warp_phase = 0; /* 0 = right before NRGdcProcess with 4-buffer ring, 1..8 = on vo1 event 2 #phase */
 static int g_vo1_ev2 = 0;
-/* DP-only image profiles (0=WORK, 1=READING, 2=CINEMA, 3=GAMING) + HDR Boost */
+/* DP-only image profiles (0=WORK, 1=READING, 2=E-INK, 3=CINEMA, 4=GAMING) + HDR Boost + Virtual Loupe */
 static volatile int g_dp_profile = 0;
 static volatile int g_dp_hdr = 0;
 static volatile int g_dp_profile_dirty = 1;
 static volatile int g_dp_active_display = 0; /* 1 only when DP is live on screen (not paused, not app) */
+static volatile double g_loupe_target = 1.0; /* 1.0..2.5 via /tmp/dp_zoom */
+static double g_loupe_cur = 1.0;
 
 static void compute_stereo_T(const double T[9], double TT[2][9]) {
     double d = g_disp_sign * (80.06 / g_dist_m - 80.06 / 4.0);
@@ -459,7 +461,13 @@ static void vsync_pose_update(int eye) {
                 double a = atan2(px[1] - p0[1], px[0] - p0[0]);
                 if (g_conv & 16) a = 0; else if (g_conv & 32) a = -a;
                 double c = cos(a), sn = sin(a);
-                double iz = 1.0 / g_zoom;
+                double ltarget = g_dp_active_display ? g_loupe_target : 1.0;
+                g_loupe_cur += (ltarget - g_loupe_cur) * 0.14;
+                if (fabs(g_loupe_cur - ltarget) < 0.002) g_loupe_cur = ltarget;
+                double eff_zoom = g_zoom * g_loupe_cur;
+                if (eff_zoom < 0.25) eff_zoom = 0.25;
+                if (eff_zoom > 4.0) eff_zoom = 4.0;
+                double iz = 1.0 / eff_zoom;
                 double tx = p0[0] - iz * (c * cx - sn * cy);
                 double ty = p0[1] - iz * (sn * cx + c * cy);
                 /* Text/edge-sharpness lock in DP mode:
@@ -569,6 +577,24 @@ static void *pose_thread(void *arg) {
             unlink("/tmp/pose_recenter");
             g_pose_recenter_req = 1;
             printf("3dof: recentered\n");
+        }
+        {   /* Live virtual loupe zoom (1.0..2.5) via /tmp/dp_zoom (tmpfs, <40 ms response) */
+            static time_t zmt;
+            struct stat zst;
+            if (!stat("/tmp/dp_zoom", &zst) && zst.st_mtime != zmt) {
+                zmt = zst.st_mtime;
+                FILE *zf = fopen("/tmp/dp_zoom", "r");
+                if (zf) {
+                    double v = 1.0;
+                    if (fscanf(zf, "%lf", &v) == 1) {
+                        if (v < 1.0) v = 1.0;
+                        if (v > 2.5) v = 2.5;
+                        g_loupe_target = v;
+                        printf("dp: loupe zoom %.2fx\n", v);
+                    }
+                    fclose(zf);
+                }
+            }
         }
         {   /* Optional live tuning of pose prediction latency (ms) via /tmp/gdc_pred */
             static time_t pmt;
