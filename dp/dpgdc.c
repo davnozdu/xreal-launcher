@@ -617,10 +617,30 @@ static void vsync_pose_update(int eye) {
     if (g_vsync_TT_valid) warp_apply_eye(eye, g_vsync_TT[eye]);
 }
 
+#define DP_FACTORY_DUTY 26
+#define DP_BOOST_DUTY 46
+#define DP_BOOST_MIN_LUM 200
+static int64_t now_ms_dp(void) {
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
 static void *ct_baseline_log_thread(void *lib) {
     sleep(8);
     int (*b)(uint8_t, uint16_t, int8_t, int8_t, int *, int *) = dlsym(lib, "NRDisplayGetColorTemperatureBaseline");
     int (*g)(uint8_t, int *, int *) = dlsym(lib, "NRDisplayGetColorTemperature");
+    {
+        int (*dmin)(int *) = dlsym(lib, "NRDisplayGetDutyMinValue");
+        int (*dmax)(int *) = dlsym(lib, "NRDisplayGetDutyMaxValue");
+        int (*dval)(int *) = dlsym(lib, "NRDisplayGetDutyValue");
+        int (*lmin)(int *) = dlsym(lib, "NRDisplayGetLuminanceMinValue");
+        int (*lmax)(int *) = dlsym(lib, "NRDisplayGetLuminanceMaxValue");
+        int (*lval)(int *) = dlsym(lib, "NRDisplayGetLuminanceValue");
+        int a = -1, c = -1, d = -1, e = -1, f = -1, h = -1;
+        if (dmin) dmin(&a); if (dmax) dmax(&c); if (dval) dval(&d);
+        if (lmin) lmin(&e); if (lmax) lmax(&f); if (lval) lval(&h);
+        printf("ct: duty min=%d max=%d cur=%d | lum min=%d max=%d cur=%d\n", a, c, d, e, f, h);
+    }
     if (!b) return NULL;
     static const int lums[] = {80, 140, 230, 500};
     for (int e = 0; e < 2; e++) {
@@ -1180,6 +1200,8 @@ int main(void) {
     int (*set_duty)(int) = dlsym(lib, "NRDisplaySetDutyValue");
     int (*set_ct)(int, int, int) = dlsym(lib, "NRDisplaySetColorTemperature");
     int (*set_gamma)(int) = dlsym(lib, "NRDisplaySetGammaEnable");
+    int (*get_lum)(int *) = dlsym(lib, "NRDisplayGetLuminanceValue");
+    int (*get_ct_base)(uint8_t, uint16_t, int8_t, int8_t, int *, int *) = dlsym(lib, "NRDisplayGetColorTemperatureBaseline");
     {   /* Diagnostics only: log the factory per-eye white-point baseline (Pilot's source for the
          * per-eye ColorTemperature) in a detached thread, so a blocking IPC never stalls this loop. */
         static void *s_lib; s_lib = lib;
@@ -1229,42 +1251,69 @@ int main(void) {
             }
         }
         if (g_app_gone) { g_app_gone = 0; if (paused) set_dummy(); }
-        {   /* Apply hardware display profile (duty, color temp, gamma/HDR) for both DP and Portal/movies */
+        {   /* Hardware display profile: colour temperature per profile, factory duty/gamma,
+             * HDR Boost = extra OLED emission duty only while a video app is on screen and the
+             * room is not dark (in the dark it only costs battery and crushes nothing useful). */
             int active_disp = (!paused || g_app);
             g_dp_active_display = active_disp;
-            if (active_disp != last_dp_live || (active_disp && g_dp_profile_dirty)) {
+            static int64_t boost_check_ms;
+            static int boost_on = 0;
+            static int ct_lum = -1;
+            int64_t tnow = now_ms_dp();
+            if (tnow - boost_check_ms >= 2000) {
+                boost_check_ms = tnow;
+                int want = 0;
+                if (g_dp_hdr && g_app && get_lum) {
+                    int lv = 0;
+                    if (get_lum(&lv) == 0 && lv >= DP_BOOST_MIN_LUM) want = 1;
+                }
+                if (want != boost_on) { boost_on = want; g_dp_profile_dirty = 1; }
+                /* the factory white point depends on luminance: re-apply when ALS moved it */
+                int lv = 0;
+                if (get_lum && get_lum(&lv) == 0 && lv > 0 && (ct_lum < 0 || abs(lv - ct_lum) >= 15)) {
+                    ct_lum = lv;
+                    g_dp_profile_dirty = 1;
+                }
+            }
+            if (active_disp != last_dp_live || g_dp_profile_dirty) {
                 last_dp_live = active_disp;
                 g_dp_profile_dirty = 0;
-                int duty_v = 26, ct1 = 0, ct2 = 0, gam = 1;
+                int duty_v = DP_FACTORY_DUTY, ct1 = -7, ct2 = -7, gam = 1;
                 if (active_disp) {
-                    /* Factory calibrated color_temperature_offset_list from pilot_default_config.json:
-                     *   6500K=(0,0), 6000K=(9,8), 5500K=(19,17), 5000K=(32,28), 7000K=(-7,-7)
-                     * Always keep factory calibrated OLED gamma enabled (gam=1).
-                     * 0=OFF(6500K), 1=WORK(6500K), 2=READING(5500K), 3=E-INK(5000K), 4=CINEMA(6000K), 5=GAMING(7000K) */
-                    static const int p_duty[6] = {26, 45, 65, 70, 50, 26};
-                    static const int p_ct1[6]  = { 0,  0, 19, 32,  9, -7};
-                    static const int p_ct2[6]  = { 0,  0, 17, 28,  8, -7};
+                    /* pilot_default_config color_temperature_offset_list, added to the per-eye factory
+                     * baseline (NRDisplayGetColorTemperatureBaseline at the current luminance):
+                     * 5000K=(32,28) 5500K=(19,17) 6500K=(0,0) 7000K=(-7,-7) 7500K=(-13,-13).
+                     * Measured: Pilot's default look = baseline(500) + (-7,-7) on both eyes.
+                     * 0=OFF / 1=WORK / 4=CINEMA = factory look, 2=READING 5500K,
+                     * 3=E-INK 5000K (+luma only), 5=GAMING 7500K.
+                     * Duty stays at the factory 26 for every profile: the old 45..70 only burnt
+                     * battery and added motion persistence in CINEMA; brightness belongs to ALS. */
+                    static const int p_ct1[6]  = {-7, -7, 19, 32, -7, -13};
+                    static const int p_ct2[6]  = {-7, -7, 17, 28, -7, -13};
                     int p = g_dp_profile; if (p < 0 || p > 5) p = 0;
-                    duty_v = p_duty[p];
                     ct1 = p_ct1[p];
                     ct2 = p_ct2[p];
-                    if (g_dp_hdr) {
-                        duty_v += 20;
-                        if (duty_v > 85) duty_v = 85;
-                    }
+                    if (boost_on) duty_v = DP_BOOST_DUTY;
                 }
                 if (set_duty) (void)set_duty(duty_v);
                 if (set_ct) {
-                    /* The pilot_default_config offsets are RELATIVE to the per-eye factory white point.
-                     * Pilot on this unit (X1112011, hook log) sets eye0 (-42,-44), eye1 (-32,-39);
-                     * applying the bare offsets lost that calibration and left the eyes ~10 apart. */
-                    static const int k_ct_base[2][2] = {{-42, -44}, {-32, -39}};
-                    (void)set_ct(0, k_ct_base[0][0] + ct1, k_ct_base[0][1] + ct2);
-                    (void)set_ct(1, k_ct_base[1][0] + ct1, k_ct_base[1][1] + ct2);
+                    /* The offsets are RELATIVE to the per-eye factory white point; the old code applied
+                     * them bare, losing the calibration and leaving the eyes ~10 apart. */
+                    /* fallback = baseline at luminance 500 measured on this unit */
+                    int base[2][2] = {{-35, -37}, {-25, -32}};
+                    for (int e = 0; e < 2; e++) {
+                        int bx = 0, by = 0;
+                        if (get_ct_base && ct_lum > 0 &&
+                            get_ct_base((uint8_t)e, (uint16_t)ct_lum, 0, 0, &bx, &by) == 0 &&
+                            bx > -100 && bx < 100 && by > -100 && by < 100) {
+                            base[e][0] = bx; base[e][1] = by;
+                        }
+                        (void)set_ct((uint8_t)e, base[e][0] + ct1, base[e][1] + ct2);
+                    }
                 }
                 if (set_gamma) (void)set_gamma(gam);
-                printf("dp: applied %s (prof=%d hdr=%d duty=%d ct=%d,%d gamma=%d)\n",
-                       active_disp ? "profile" : "neutral", g_dp_profile, g_dp_hdr, duty_v, ct1, ct2, gam);
+                printf("dp: applied %s (prof=%d hdr=%d boost=%d duty=%d ct=%+d,%+d lum=%d gamma=%d)\n",
+                       active_disp ? "profile" : "neutral", g_dp_profile, g_dp_hdr, boost_on, duty_v, ct1, ct2, ct_lum, gam);
             }
         }
         if (!screen_done && g_app && !getenv("NOSCREEN")) {
