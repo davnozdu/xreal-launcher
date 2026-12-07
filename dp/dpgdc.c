@@ -239,6 +239,11 @@ static int g_vsync_TT_valid = 0;
 static double g_pred_ms = 0.0; /* disabled by default: phost uses native libnr_perception PRED_MS */
 static volatile int g_warp_phase = 0; /* 0 = right before NRGdcProcess with 4-buffer ring, 1..8 = on vo1 event 2 #phase */
 static int g_vo1_ev2 = 0;
+/* DP-only image profiles (0=WORK, 1=READING, 2=CINEMA, 3=GAMING) + HDR Boost */
+static volatile int g_dp_profile = 0;
+static volatile int g_dp_hdr = 0;
+static volatile int g_dp_profile_dirty = 1;
+static volatile int g_dp_active_display = 0; /* 1 only when DP is live on screen (not paused, not app) */
 
 static void compute_stereo_T(const double T[9], double TT[2][9]) {
     double d = g_disp_sign * (80.06 / g_dist_m - 80.06 / 4.0);
@@ -454,8 +459,28 @@ static void vsync_pose_update(int eye) {
                 if (g_conv & 16) a = 0; else if (g_conv & 32) a = -a;
                 double c = cos(a), sn = sin(a);
                 double iz = 1.0 / g_zoom;
-                T[0] = iz * c; T[1] = -iz * sn; T[2] = p0[0] - iz * (c * cx - sn * cy);
-                T[3] = iz * sn; T[4] = iz * c;  T[5] = p0[1] - iz * (sn * cx + c * cy);
+                double tx = p0[0] - iz * (c * cx - sn * cy);
+                double ty = p0[1] - iz * (sn * cx + c * cy);
+                /* Text-sharpness lock for WORK (0) and READING (1) in DP mode:
+                 * snap sub-pixel gyro micro-jitter to whole pixels when head is still
+                 * so 1-px fonts do not blur/smear across adjacent pixels. */
+                static double snap_x = 0, snap_y = 0;
+                static int have_snap = 0;
+                if (g_dp_active_display && (g_dp_profile == 0 || g_dp_profile == 1)) {
+                    if (!have_snap || fabs(tx - snap_x) > 1.2 || fabs(ty - snap_y) > 1.2) {
+                        snap_x = floor(tx + 0.5);
+                        snap_y = floor(ty + 0.5);
+                        have_snap = 1;
+                    }
+                    if (fabs(tx - snap_x) <= 1.2 && fabs(ty - snap_y) <= 1.2) {
+                        tx = snap_x;
+                        ty = snap_y;
+                    }
+                } else {
+                    have_snap = 0;
+                }
+                T[0] = iz * c; T[1] = -iz * sn; T[2] = tx;
+                T[3] = iz * sn; T[4] = iz * c;  T[5] = ty;
                 T[6] = 0; T[7] = 0; T[8] = 1;
                 (void)py;
             }
@@ -481,11 +506,21 @@ static void *pose_thread(void *arg) {
                     mt = st.st_mtime;
                     FILE *cf = fopen("/usrdata/xreal_launcher.conf", "r");
                     if (cf) {
-                        char l[128]; int mode = 1; double tau = 1.2, dist = 400;
+                        char l[128]; int mode = 1, prof = 0, hdr = 0; double tau = 1.2, dist = 400;
                         while (fgets(l, sizeof l, cf)) {
                             if (!strncmp(l, "follow_mode=", 12)) mode = atoi(l + 12);
                             else if (!strncmp(l, "follow_tau=", 11)) tau = atof(l + 11);
                             else if (!strncmp(l, "dp_distance_cm=", 15)) dist = atof(l + 15);
+                            else if (!strncmp(l, "dp_profile=", 11)) prof = atoi(l + 11);
+                            else if (!strncmp(l, "dp_hdr=", 7)) hdr = atoi(l + 7);
+                        }
+                        if (prof < 0 || prof > 3) prof = 0;
+                        hdr = hdr ? 1 : 0;
+                        if (prof != g_dp_profile || hdr != g_dp_hdr) {
+                            g_dp_profile = prof;
+                            g_dp_hdr = hdr;
+                            g_dp_profile_dirty = 1;
+                            printf("dp: profile=%d hdr=%d\n", prof, hdr);
                         }
                         if (dist < 100) dist = 100; if (dist > 1000) dist = 1000;
                         g_dist_m = dist / 100.0;
@@ -954,7 +989,11 @@ int main(void) {
     if (!owner) printf("NRDpSetDataInterruptEnable(1) rc=%d\n", irq(1));
     int (*scr)(int) = dlsym(lib, "NRDisplaySetScreenEnableBsp");
     int (*lum)(int) = dlsym(lib, "NRDisplaySetLuminanceValue");
+    int (*set_duty)(int) = dlsym(lib, "NRDisplaySetDutyValue");
+    int (*set_ct)(int, int, int) = dlsym(lib, "NRDisplaySetColorTemperature");
+    int (*set_gamma)(int) = dlsym(lib, "NRDisplaySetGammaEnable");
     int screen_done = 0;
+    int last_dp_live = -1;
 
     int secs = getenv("SECS") ? atoi(getenv("SECS")) : 30;
     int hold = getenv("HOLD") ? atoi(getenv("HOLD")) : 2;
@@ -996,6 +1035,35 @@ int main(void) {
             }
         }
         if (g_app_gone) { g_app_gone = 0; if (paused) set_dummy(); }
+        {   /* Apply DP-only profile (duty, color temp, gamma/HDR) when DP is live;
+             * reset to neutral when paused or showing an app/menu. */
+            int dp_live = (!paused && !g_app);
+            g_dp_active_display = dp_live;
+            if (dp_live != last_dp_live || (dp_live && g_dp_profile_dirty)) {
+                last_dp_live = dp_live;
+                g_dp_profile_dirty = 0;
+                int duty_v = 26, ct1 = 0, ct2 = 0, gam = 1;
+                if (dp_live) {
+                    static const int p_duty[4] = {45, 65, 50, 26};     /* WORK, READING, CINEMA, GAMING */
+                    static const int p_ct1[4]  = { 0, 12,  4, -4};
+                    static const int p_ct2[4]  = { 0,-12, -4,  4};
+                    int p = g_dp_profile; if (p < 0 || p > 3) p = 0;
+                    duty_v = p_duty[p];
+                    ct1 = p_ct1[p];
+                    ct2 = p_ct2[p];
+                    if (g_dp_hdr) {
+                        duty_v += 15;
+                        if (duty_v > 85) duty_v = 85;
+                        gam = 0; /* punchier native OLED contrast curve */
+                    }
+                }
+                if (set_duty) (void)set_duty(duty_v);
+                if (set_ct) { (void)set_ct(0, ct1, ct2); (void)set_ct(1, ct1, ct2); }
+                if (set_gamma) (void)set_gamma(gam);
+                printf("dp: applied %s (prof=%d hdr=%d duty=%d ct=%d,%d gamma=%d)\n",
+                       dp_live ? "DP-profile" : "neutral", g_dp_profile, g_dp_hdr, duty_v, ct1, ct2, gam);
+            }
+        }
         if (paused) { usleep(100000); continue; }
         uint8_t *f = fr[head];
         memset(f, 0, 1024);

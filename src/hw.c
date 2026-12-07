@@ -330,9 +330,9 @@ static void toggle_key(const char *key, int def) {
     conf_set(key, conf_get(key, def) != 0 ? "0" : "1");
 }
 
-/* settings rows: 0-2 bars (hw), 3-5 switches, 6-7 bars (DP 3DoF, written to the conf) */
-#define SET_ROWS 8
-#define ROW_IS_SWITCH(r) ((r) >= 3 && (r) <= 5)
+/* settings rows: 0-2 bars (hw), 3-5 switches, 6-7 bars (DP 3DoF), 8-9 switches (DP Profile / HDR) */
+#define SET_ROWS 10
+#define ROW_IS_SWITCH(r) (((r) >= 3 && (r) <= 5) || ((r) >= 8 && (r) <= 9))
 #define TAU_MIN 0.3
 #define TAU_MAX 3.0
 #define DIST_MIN 2.0
@@ -346,6 +346,13 @@ static void row_toggle(int row) {
         char v[8];
         snprintf(v, sizeof(v), "%d", m);
         conf_set("follow_mode", v);
+    } else if (row == 8) {
+        int p = ((int)conf_get("dp_profile", 0) + 1) % 4;
+        char v[8];
+        snprintf(v, sizeof(v), "%d", p);
+        conf_set("dp_profile", v);
+    } else if (row == 9) {
+        toggle_key("dp_hdr", 0);
     }
 }
 
@@ -353,7 +360,7 @@ static void draw_settings(struct osd *d, int row, int editing) {
     int w = d->width, h = d->height;
     osd_fill(d, 0, 0, w, h, 4);
 
-    int row_h = 60;
+    int row_h = 54;
     int title_h = 64;
     int footer_h = 48;
     int pw = w * 54 / 100;
@@ -367,7 +374,8 @@ static void draw_settings(struct osd *d, int row, int editing) {
     osd_text(d, px + 36, py + 20, "SETTINGS", 3, 20);
 
     const char *labels[SET_ROWS] = {"Brightness", "Lens Dimming", "Global Volume", "Pilot Autostart",
-                                    "DP at Boot", "3DoF Mode", "Follow Smooth", "Screen Distance"};
+                                    "DP at Boot", "3DoF Mode", "Follow Smooth", "Screen Distance",
+                                    "DP Profile", "DP HDR Boost"};
     char val_str[SET_ROWS][24];
     int pct[SET_ROWS] = {0};
 
@@ -392,6 +400,12 @@ static void draw_settings(struct osd *d, int row, int editing) {
     double dist = conf_get("dp_distance_cm", 400) / 100.0;
     pct[7] = (int)((dist - DIST_MIN) * 100 / (DIST_MAX - DIST_MIN) + 0.5);
     snprintf(val_str[7], sizeof(val_str[7]), "%.1f m", dist);
+
+    static const char *const k_prof_names[4] = {"WORK", "READING", "CINEMA", "GAMING"};
+    int prof = (int)conf_get("dp_profile", 0);
+    if (prof < 0 || prof > 3) prof = 0;
+    snprintf(val_str[8], sizeof(val_str[8]), "%s", k_prof_names[prof]);
+    snprintf(val_str[9], sizeof(val_str[9]), "%s", conf_get("dp_hdr", 0) != 0 ? "ON" : "OFF");
 
     int top = py + title_h + 20;
     for (int i = 0; i < SET_ROWS; i++) {
