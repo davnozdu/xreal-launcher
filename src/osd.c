@@ -347,6 +347,11 @@ void osd_close(struct osd *d) {
     d->enabled = 0;
 }
 
+void osd_clear_alpha(struct osd *d) {
+    if (!d || !pixels_of(d)) return;
+    memset(pixels_of(d), 0, d->frame_bytes);
+}
+
 void osd_fill(struct osd *d, int x, int y, int width, int height, uint8_t shade) {
     if (x < 0) { width += x; x = 0; }
     if (y < 0) { height += y; y = 0; }

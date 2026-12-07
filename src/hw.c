@@ -532,3 +532,154 @@ void settings_screen(struct osd *d, int kfd, int menu_key) {
         }
     }
 }
+
+/* ----------------------------------------------------- DP overlay quick menu */
+
+#define DP_ROWS 7
+/* Maps DP quick menu rows -> settings row indices in row_toggle/adjust_row */
+static const int k_dp_map[DP_ROWS] = {8, 9, 5, 6, 7, 0, 1};
+
+static void draw_dp_menu(struct osd *d, int row, int editing) {
+    osd_clear_alpha(d);
+    int w = d->width, h = d->height;
+    int row_h = 50, title_h = 54, footer_h = 44;
+    int pw = 960;
+    int ph = title_h + 16 + DP_ROWS * row_h + 8 + footer_h;
+    int px = (w - pw) / 2;
+    int py = h - ph - 56; /* lower half: top of the live DP picture stays unobstructed */
+
+    osd_fill(d, px - 4, py - 4, pw + 8, ph + 8, 70);
+    osd_fill(d, px, py, pw, ph, 16);
+    osd_fill(d, px, py, pw, title_h, 32);
+    osd_text(d, px + 30, py + 16, "DP QUICK MENU", 3, 20);
+
+    const char *labels[DP_ROWS] = {"DP Profile", "DP HDR Boost", "3DoF Mode",
+                                   "Follow Smooth", "Screen Distance", "Brightness", "Lens Dimming"};
+    char val_str[DP_ROWS][24];
+    int pct[DP_ROWS] = {0};
+
+    static const char *const k_prof_names[4] = {"WORK", "READING", "CINEMA", "GAMING"};
+    int prof = (int)conf_get("dp_profile", 0);
+    if (prof < 0 || prof > 3) prof = 0;
+    snprintf(val_str[0], sizeof(val_str[0]), "%s", k_prof_names[prof]);
+    snprintf(val_str[1], sizeof(val_str[1]), "%s", conf_get("dp_hdr", 0) != 0 ? "ON" : "OFF");
+    int fm = (int)conf_get("follow_mode", 1);
+    snprintf(val_str[2], sizeof(val_str[2]), "%s", fm == 2 ? "ANCHOR" : fm == 1 ? "FOLLOW" : "OFF");
+
+    double tau = conf_get("follow_tau", 1.2);
+    pct[3] = (int)((tau - TAU_MIN) * 100 / (TAU_MAX - TAU_MIN) + 0.5);
+    snprintf(val_str[3], sizeof(val_str[3]), "%.1f s", tau);
+
+    double dist = conf_get("dp_distance_cm", 400) / 100.0;
+    pct[4] = (int)((dist - DIST_MIN) * 100 / (DIST_MAX - DIST_MIN) + 0.5);
+    snprintf(val_str[4], sizeof(val_str[4]), "%.1f m", dist);
+
+    pct[5] = g_hw.brightness * 100 / 500;
+    snprintf(val_str[5], sizeof(val_str[5]), "%d%%", pct[5]);
+
+    int eci = ec_index_of(g_hw.dimming);
+    pct[6] = eci * 100 / (EC_LEVEL_COUNT - 1);
+    snprintf(val_str[6], sizeof(val_str[6]), "%s", k_ec_names[eci]);
+
+    int top = py + title_h + 16;
+    for (int i = 0; i < DP_ROWS; i++) {
+        int y = top + i * row_h;
+        int sr = k_dp_map[i];
+        if (i == row) {
+            if (editing) osd_box(d, px + 14, y, pw - 28, row_h - 6, 36, 78, 118);
+            else osd_fill(d, px + 14, y, pw - 28, row_h - 6, 54);
+        }
+        osd_text(d, px + 30, y + 13, labels[i], 2, 18);
+        if (!ROW_IS_SWITCH(sr)) draw_bar(d, px + 340, y + 11, 330, 24, clamp_int(pct[i], 0, 100), i == row && editing);
+        osd_text(d, px + 700, y + 13, val_str[i], 2, 12);
+    }
+
+    osd_fill(d, px, py + ph - footer_h, pw, footer_h, 32);
+    osd_text(d, px + 30, py + ph - footer_h + 14,
+             editing ? "+/- adjust   ALT = done   2xALT = close"
+                     : "+/- select   ALT = edit   2xALT = close",
+             2, 46);
+}
+
+void dp_menu_screen(int kfd, int menu_key) {
+    struct osd d;
+    int saved_comp = osd_use_compositor;
+    osd_use_compositor = 0; /* hardware ARGB8888 OSD overlay on top of live DP */
+    int rc = osd_open(&d, 0);
+    osd_use_compositor = saved_comp;
+    if (rc != 0) return;
+
+    hw_load();
+    keys_grab(kfd);
+    int row = 0, editing = 0, dirty = 1;
+    int64_t alt_down_at = 0, mode_down_at = 0, alt_deadline = 0;
+    int alt_taps = 0;
+
+    for (;;) {
+        if (dirty) {
+            draw_dp_menu(&d, row, editing);
+            osd_present(&d);
+            dirty = 0;
+        }
+        struct pollfd p = {.fd = kfd, .events = POLLIN};
+        int ready = poll(&p, 1, 60);
+        int64_t now = hw_now_ms();
+        hw_proximity_tick(now, 1);
+
+        if (ready > 0) {
+            struct input_event ev;
+            while (read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+                if (ev.type != EV_KEY) continue;
+                int sr = k_dp_map[row];
+                if (ev.code == KEY_CODE_MODE) {
+                    if (ev.value == 1) mode_down_at = hw_now_ms();
+                    else if (ev.value == 0) {
+                        if (mode_down_at && hw_now_ms() - mode_down_at < HOLD_REBOOT_MS) {
+                            if (ROW_IS_SWITCH(sr)) row_toggle(sr);
+                            else editing = !editing;
+                            dirty = 1;
+                        }
+                        mode_down_at = 0;
+                    }
+                } else if (ev.code == menu_key) {
+                    if (ev.value == 1) alt_down_at = hw_now_ms();
+                    else if (ev.value == 0) {
+                        if (alt_down_at == 0) continue;
+                        alt_down_at = 0;
+                        alt_taps++;
+                        alt_deadline = hw_now_ms() + 380;
+                    }
+                } else if (ev.code == KEY_CODE_UP && ev.value == 1) {
+                    if (editing && !ROW_IS_SWITCH(sr)) adjust_row(sr, +1);
+                    else row = (row + DP_ROWS - 1) % DP_ROWS;
+                    dirty = 1;
+                } else if (ev.code == KEY_CODE_DOWN && ev.value == 1) {
+                    if (editing && !ROW_IS_SWITCH(sr)) adjust_row(sr, -1);
+                    else row = (row + 1) % DP_ROWS;
+                    dirty = 1;
+                }
+            }
+        }
+
+        now = hw_now_ms();
+        if (mode_down_at && now - mode_down_at >= HOLD_REBOOT_MS) {
+            hw_save();
+            keys_ungrab(kfd);
+            osd_close(&d);
+            launcher_reboot();
+        }
+        if (alt_taps > 0 && now >= alt_deadline) {
+            int taps = alt_taps;
+            alt_taps = 0;
+            if (taps >= 2) break;
+            int sr = k_dp_map[row];
+            if (ROW_IS_SWITCH(sr)) row_toggle(sr);
+            else editing = !editing;
+            dirty = 1;
+        }
+    }
+
+    hw_save();
+    keys_ungrab(kfd);
+    osd_close(&d);
+}

@@ -58,6 +58,7 @@ static volatile uint32_t g_dims[5];
 static volatile int g_have_frame, g_cb_mode, g_cb_event[2] = {-1, -1};
 static volatile int cb_proc_err;
 static uint32_t g_dummy_pa;
+static uint32_t g_gray_uv_pa; /* 1024x540 0x80 chroma plane for 0-CPU E-Ink READING mode (no text rainbow) */
 static volatile int g_app, g_app_gone;
 static volatile uint32_t g_fmt = 2;   /* an app frame (launcher menu, player) is on screen */
 static void set_dummy(void) {
@@ -659,7 +660,13 @@ static int vo_cb(int is_vo0, int event, void *info, int size) {
     uint8_t *p = g_proc_tpl[eye];
     w32(p, 0x0c, g_dims[0]); w32(p, 0x10, g_dims[1]);
     w32(p, 0x14, g_dims[2]); w32(p, 0x18, g_dims[3]); w32(p, 0x1c, g_dims[4]);
-    w32(p, 0x44, g_cur[0]); w32(p, 0x48, g_cur[1]); w32(p, 0x4c, g_cur[2]);
+    uint32_t pa_u = g_cur[1], pa_v = g_cur[2];
+    if (g_dp_active_display && g_dp_profile == 1 && g_gray_uv_pa) {
+        /* READING mode: feed neutral 0x80 U/V plane -> pure 1920x1080 luma, 0% CPU, 0 text rainbow */
+        pa_u = g_gray_uv_pa;
+        pa_v = g_gray_uv_pa;
+    }
+    w32(p, 0x44, g_cur[0]); w32(p, 0x48, pa_u); w32(p, 0x4c, pa_v);
     w32(p, 0x08, g_fmt);
     if (g_hmode[eye] >= 0) { w32(p, 0x85, (uint32_t)g_hmode[eye]); memcpy(p + 0x89, (const void *)g_h[eye], 36); p[0x84] = (uint8_t)g_hupd[eye]; }
     if (g_proc(p, 0)) cb_proc_err++;
@@ -928,6 +935,16 @@ int main(void) {
         /* proper 64x36 YUV420P black: Y 64*36 at 0, U 32*18 at 2304, V at 2880 */
         memset(dva, 0x00, 2304);   /* full range black */
         memset((uint8_t *)dva + 2304, 0x80, 4096 - 2304);
+        /* 1024x540 neutral chroma plane (540 KB) for 0-CPU monochrome READING mode */
+        {
+            uint64_t gpa = 0; void *gva = NULL;
+            const uint32_t gsz = 1024u * 540u;
+            if (alloc(&gpa, &gva, "GrayUV", NULL, gsz) == 0 && gva) {
+                memset(gva, 0x80, gsz);
+                g_gray_uv_pa = (uint32_t)gpa;
+                printf("GrayUV: %u bytes -> pa %x\n", gsz, g_gray_uv_pa);
+            }
+        }
         const unsigned char *dt[2][2] = {{tpl_dummy1_e0, tpl_dummy1_e1}, {tpl_dummy2_e0, tpl_dummy2_e1}};
         for (int n = 0; n < 2; n++)
             for (int e = 0; e < 2; e++) {
