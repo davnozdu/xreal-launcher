@@ -634,9 +634,13 @@ static int do_probe(char *out, size_t out_sz, int daemon) {
             if (yex < 0.0) yex = 0.0;
             g_ym = yex;
             if (pinned) {
+                /* Above the dark reference too: this camera pins AE (33 ms x 3) already in an
+                 * ordinary daylight room, which then looks like night on the AE scale. The
+                 * res 9 picture tells them apart (2026-12-08: night Y 11.6 above black,
+                 * daylight room 72), so the factor may lift lux up to 4x. */
                 double f = yex / Y_DARK_REF;
                 if (f < 0.03) f = 0.03;
-                if (f > 1.0) f = 1.0;
+                if (f > 4.0) f = 4.0;
                 g_dark_factor = f;
                 g_dark_at_ns = mono_now_ns();
             }
