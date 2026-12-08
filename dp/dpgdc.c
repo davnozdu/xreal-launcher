@@ -989,6 +989,43 @@ static uint64_t load_mmz(mmz_alloc_t alloc, const char *name) {
 #include <fcntl.h>
 #include <sys/ioctl.h>
 /* EC lens dimming is owned by the launcher alone (hw.c lens_apply), dpgdc never writes it. */
+
+/* VO layer CSC (YUV->RGB). The vendor setting (hw code 1,1) lifts Y=0 to a visible grey on
+ * the OLED (panel off = black, Y=0 frame = grey). Code (2,2) gives true black with correct
+ * colours (user-checked 2026-12-08 on a grey wedge + SMPTE bars). Set through the generic
+ * /dev/vo ioctl like ar_hal_vo_layer_set_csc: {cmd 1005/1006, len 16, pad, ptr} ->
+ * {dev, layer idx, a, b}; both eyes = dev 0/1 layer 0. Re-checked every 3 s because VO
+ * re-init restores the vendor value. VOCSC=0 env disables, VOCSC=n picks another code. */
+struct vo_req { uint32_t cmd, len; uint64_t pad; uint64_t ptr; };
+struct vo_csc { uint32_t dev, idx, a, b; };
+static int vo_csc_io(int fd, uint32_t cmd, struct vo_csc *c) {
+    struct vo_req r = {cmd, 16, 0, (uint64_t)(uintptr_t)c};
+    return ioctl(fd, 0xc018410fUL, &r);
+}
+static void *vo_csc_thread(void *arg) {
+    (void)arg;
+    const char *e = getenv("VOCSC");
+    uint32_t want = e ? (uint32_t)atoi(e) : 2;
+    if (!want) return NULL;
+    sleep(3);
+    for (;;) {
+        int fd = open("/dev/vo", O_RDWR);
+        if (fd >= 0) {
+            for (uint32_t dev = 0; dev < 2; dev++) {
+                struct vo_csc c = {dev, 0, 0, 0};
+                if (vo_csc_io(fd, 1006, &c) == 0 && (c.a != want || c.b != want)) {
+                    uint32_t oa = c.a, ob = c.b;
+                    struct vo_csc n2 = {dev, 0, want, want};
+                    int rc = vo_csc_io(fd, 1005, &n2);
+                    printf("vo csc dev %u: %u,%u -> %u rc=%d\n", dev, oa, ob, want, rc);
+                }
+            }
+            close(fd);
+        }
+        sleep(3);
+    }
+    return NULL;
+}
 /* app frames: /dev/shm/xreal_frame (see xreal_frame.h); polled every 4 ms */
 static void *app_thread(void *arg) {
     (void)arg;
@@ -1092,6 +1129,7 @@ int main(void) {
         g_sys_munmap = (int (*)(void *, uint32_t))dlsym(msys, "AR_MPI_SYS_Munmap");
     }
     if (!getenv("NOHDR")) { pthread_t th; if (pthread_create(&th, NULL, hdr_scene_thread, NULL) == 0) pthread_detach(th); }
+    { pthread_t th; if (pthread_create(&th, NULL, vo_csc_thread, NULL) == 0) pthread_detach(th); }
     if (!alloc_cached || !g_mmz_flush) { alloc_cached = alloc; g_mmz_flush = NULL; }
     if (!get || !rel || !irq || !gdc_init || !gdc_proc || !alloc) { printf("missing symbols\n"); return 2; }
 
