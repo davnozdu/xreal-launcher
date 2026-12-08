@@ -999,6 +999,46 @@ static uint64_t load_mmz(mmz_alloc_t alloc, const char *name) {
  * /dev/vo ioctl like ar_hal_vo_layer_set_csc: {cmd 1005/1006, len 16, pad, ptr} ->
  * {dev, layer idx, a, b}; both eyes = dev 0/1 layer 0. Re-checked every 3 s because VO
  * re-init restores the vendor value. */
+/* HDR shadow compensation (user-calibrated 2026-12-08 by A/B blinking a grey wedge):
+ * the boost raises the emission duty 26 -> up to 46, which lifts EVERY level. The OLED gamma
+ * knots 2..5 (10 %, 20-30 %, 30-40 %, 50-70 %) are lowered so shadows and midtones keep their
+ * factory brightness and only the highlights (knot 6 = 60-90 % and 100 %) get brighter.
+ * Full table at duty 46, scaled linearly by (duty-26)/20, none at or below 26. Blue gets
+ * 70 % of the delta (equal deltas washed out the COOL tone). The base is read from the device
+ * before every write (the getter returns the CT-written table, never our compensated one). */
+static const int k_hdr_gk[6] = {0, 0, -22, -30, -38, -38}; /* per knot 0..5 */
+static int g_hdr_gamma_f100 = 0; /* last applied scale, percent */
+static void hdr_gamma_apply(int duty) {
+    int f = duty <= DP_FACTORY_DUTY ? 0 : (duty - DP_FACTORY_DUTY) * 100 / 20;
+    if (f > 100) f = 100;
+    static const char *nm[2] = {"/dev/oled_ecx348_left", "/dev/oled_ecx348_right"};
+    for (int e = 0; e < 2; e++) {
+        int fd = open(nm[e], O_RDWR);
+        if (fd < 0) continue;
+        uint8_t g[21];
+        static uint8_t base_saved[2][21], last_written[2][21];
+        static int have_written[2];
+        if (ioctl(fd, 0x80154f10UL, g) == 0) {
+            /* never stack: if the getter ever returns our own last write, use the saved base */
+            if (have_written[e] && !memcmp(g, last_written[e], 21)) memcpy(g, base_saved[e], 21);
+            else memcpy(base_saved[e], g, 21);
+            for (int k = 2; k <= 5; k++)
+                for (int ch = 0; ch < 3; ch++) {
+                    int i = ch * 7 + k;
+                    int d = k_hdr_gk[k] * f / 100;
+                    if (ch == 2) d = d * 70 / 100;
+                    int x = (int)(int8_t)g[i] + d;
+                    if (x < -128) x = -128;
+                    if (x > 127) x = 127;
+                    g[i] = (uint8_t)x;
+                }
+            if (ioctl(fd, 0x40154f0fUL, g) == 0) { memcpy(last_written[e], g, 21); have_written[e] = 1; }
+        }
+        close(fd);
+    }
+    g_hdr_gamma_f100 = f;
+}
+
 struct vo_req { uint32_t cmd, len; uint64_t pad; uint64_t ptr; };
 struct vo_csc { uint32_t dev, idx, a, b; };
 static int vo_csc_io(int fd, uint32_t cmd, struct vo_csc *c) {
@@ -1427,11 +1467,21 @@ int main(void) {
                 static int64_t hdr_set_ms;
                 static int hdr_applied = -1;
                 int d = g_hdr_scene_duty;
+                static int64_t hdr_gamma_ms;
                 if (settled && boost_on && d > 0 && d != hdr_applied && tnow - hdr_set_ms >= 250 && set_duty) {
                     hdr_set_ms = tnow;
                     hdr_applied = d;
                     (void)set_duty(d);
-                } else if (!boost_on) hdr_applied = -1;
+                    hdr_gamma_apply(d);
+                    hdr_gamma_ms = tnow;
+                } else if (!boost_on) {
+                    hdr_applied = -1;
+                    if (g_hdr_gamma_f100) hdr_gamma_apply(DP_FACTORY_DUTY); /* back to factory knots */
+                } else if (hdr_applied > DP_FACTORY_DUTY && tnow - hdr_gamma_ms >= 2000) {
+                    /* re-assert: a luminance/CT change in displayservice rewrites the knots */
+                    hdr_gamma_apply(hdr_applied);
+                    hdr_gamma_ms = tnow;
+                }
             }
             if (settled && (active_disp != last_dp_live || g_dp_profile_dirty)) {
                 last_dp_live = active_disp;
@@ -1478,6 +1528,8 @@ int main(void) {
                     }
                 }
                 if (set_gamma) (void)set_gamma(gam);
+                /* CT rewrote the knots: compensate again for the duty just set */
+                if (g_hdr_gamma_f100 || duty_v > DP_FACTORY_DUTY) hdr_gamma_apply(duty_v);
                 printf("dp: applied %s (tone=%d prof=%d hdr=%d boost=%d duty=%d ct=%+d,%+d lum=%d gamma=%d)\n",
                        active_disp ? "profile" : "neutral", g_color_tone, g_dp_profile, g_dp_hdr, boost_on, duty_v, ct1, ct2, ct_lum, gam);
             }
