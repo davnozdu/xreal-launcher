@@ -1,0 +1,21 @@
+#!/bin/sh
+# rc.unslung - starts everything in /usrdata/opt/init.d (router /opt style).
+# Called from /usrdata/run.sh, which the vendor boot hook runs as root before
+# pilot starts. Scripts named S<nn>-<name> start in name order; anything with a
+# matching .off file next to it is skipped.
+
+OPT=/usrdata/opt
+INITDIR=$OPT/init.d
+LOG=$OPT/var/log/boot.log
+
+echo "rc.unslung: $(date '+%H:%M:%S') starting services from $INITDIR"
+
+for s in "$INITDIR"/S*; do
+    [ -e "$s" ] || continue
+    case "$s" in *.off) continue ;; esac
+    [ -e "$s.off" ] && { echo "rc.unslung: $(basename "$s") disabled (.off)"; continue; }
+    echo "rc.unslung: start $(basename "$s")"
+    setsid "$s" >> "$LOG" 2>&1 < /dev/null &
+done
+
+echo "rc.unslung: done"

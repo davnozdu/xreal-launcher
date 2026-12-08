@@ -1,25 +1,27 @@
 #!/bin/sh
 # S47-dp - Pilot-free DP host (pilot_autostart=0 in /usrdata/xreal_launcher.conf).
-# Pilot is kept off by /etc/services/pilot/down (its run script honours it); the launcher's
-# "Pilot Autostart" switch writes the flag, this script re-syncs it with the config.
-# In that mode dpgdc owns the display (VO + GDC), shows the DP input with the stock
-# 3DoF follow (it starts phost itself when Head Follow is on) and is paused through
-# /tmp/dp.mode (on|off) by the launcher. Disable with: touch /usrdata/opt/init.d/S47-dp.off
 C=/usrdata/xreal_launcher.conf
 FLAG=/etc/services/pilot/down
 V=/usrdata/opt/var
 auto=$(sed -n 's/^pilot_autostart=\([0-9]\).*/\1/p' "$C" 2>/dev/null | tail -1)
+# The Pilot-free host needs this unit's own GDC tables (dumped from its Pilot, see
+# dp/README.md). Without them - fresh glasses - keep Pilot, or the lenses stay dark.
+if [ "$auto" = "0" ]; then
+    for t in warp0 warp1 mesh0 mesh1 weight0 weight1; do
+        [ -s "$V/gdc/$t.bin" ] || { echo "S47-dp: no $V/gdc/$t.bin - Pilot stays on"; auto=1; break; }
+    done
+    [ -x "$V/dpgdc" ] || auto=1
+fi
 if [ "$auto" != "0" ]; then
     [ -e "$FLAG" ] && { rm -f "$FLAG"; sync; }
     exit 0
 fi
 [ -e "$FLAG" ] || { touch "$FLAG"; sync; }
-# the flag was only set now (config edited by hand): Pilot runs this boot, DP host next boot
 pidof pilot >/dev/null 2>&1 && exit 0
 dpb=$(sed -n 's/^dp_at_boot=\([0-9]\).*/\1/p' "$C" 2>/dev/null | tail -1)
-[ "$dpb" = "1" ] && DP0=on || DP0=off
+dpfps=$(cat /sys/devices/platform/soc/a0a0000.dp/dprx_video_attrs/fps 2>/dev/null)
+[ "$dpb" = "1" ] && [ "${dpfps:-0}" != "0" ] && DP0=on || DP0=off
 (
-    # /tmp becomes tmpfs a few seconds into the boot; media_service must be up too
     while [ "$(cut -d. -f1 /proc/uptime)" -lt 6 ]; do sleep 1; done
     pidof dpgdc >/dev/null 2>&1 && exit 0
     cd /tmp && DP0=$DP0 OWNER=1 CBMODE=1 CBEV1=1 HOLD=3 TMO=500 SECS=0 \

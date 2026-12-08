@@ -112,6 +112,7 @@ icmp_ms() {
 }
 
 status_report() {
+    if [ "$online" = 1 ] && have_default && icmp_ms "$PROBE" >/dev/null; then return 0; fi
     if have_tether; then
         echo "MODE  tether (phone)"
         echo "IP    $(tether_ip) on $UDBUDGET_DEV"
@@ -145,6 +146,7 @@ if [ "$1" = "--status" ]; then
 fi
 
 reconcile() {
+    if [ "$online" = 1 ] && have_default && icmp_ms "$PROBE" >/dev/null; then return 0; fi
     if have_tether; then
         ensure_route "$(tether_router)" "$UDBUDGET_DEV"
         if have_default && icmp_ms "$PROBE" >/dev/null; then return 0; fi
@@ -204,5 +206,5 @@ while true; do
         online=0
     fi
     # Toggling Android's Ethernet tethering does not create a USB add event.
-    sleep 15
+    if [ "$online" = 1 ]; then sleep 60; else sleep 30; fi
 done

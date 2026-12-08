@@ -1,0 +1,17 @@
+#!/bin/sh
+# trigger.action - what the 4-click gesture runs.
+# 1. rescan the app directories so a newly copied binary shows up immediately
+# 2. start the menu (replace /usrdata/opt/bin/menu with your own binary/script)
+
+OPT=/usrdata/opt
+MENU=$OPT/bin/menu
+LOG=$OPT/var/log/trigger.log
+
+[ -x "$OPT/lib/scan_apps.sh" ] && "$OPT/lib/scan_apps.sh" >/dev/null 2>&1
+
+if [ -x "$MENU" ]; then
+    echo "$(cut -d' ' -f1 /proc/uptime) trigger.action: exec $MENU" >> "$LOG"
+    exec "$MENU"
+fi
+
+echo "$(cut -d' ' -f1 /proc/uptime) trigger.action: no menu yet ($MENU missing)" >> "$LOG"

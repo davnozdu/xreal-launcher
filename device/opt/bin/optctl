@@ -1,0 +1,54 @@
+#!/bin/sh
+# optctl - tiny control tool for the /usrdata/opt tree.
+#
+#   optctl list              show init.d entries and whether they are enabled
+#   optctl status            show which services are running
+#   optctl start <name>      run init.d/<name> now (background, logged)
+#   optctl stop <name>       kill its processes by script name
+#   optctl enable|disable <name>
+#   optctl log [lines]       tail the opt log
+
+OPT=/usrdata/opt
+LOG=$OPT/var/log/boot.log
+
+running() {
+    ps w | grep -v grep | grep -c "$1"
+}
+
+case "$1" in
+    list)
+        echo "init.d:"
+        for s in "$OPT"/init.d/S*; do
+            [ -e "$s" ] || continue
+            n=$(basename "$s")
+            if [ -e "$s.off" ]; then echo "  [off] $n"; else echo "  [on ] $n"; fi
+        done
+        ;;
+    status)
+        for s in "$OPT"/init.d/S*; do
+            [ -e "$s" ] || continue
+            n=$(basename "$s")
+            probe=$(sed -n 's/^exec \(\/.*\)$/\1/p' "$s" 2>/dev/null)
+            [ -z "$probe" ] && probe=$n
+            c=$(running "$(basename "$probe")")
+            echo "$n: $c process(es)"
+        done
+        ;;
+    start)
+        [ -z "$2" ] && { echo "usage: optctl start <name>"; exit 2; }
+        s=$OPT/init.d/$2
+        [ -e "$s" ] || s=$OPT/init.d/S*"$2"*
+        echo "starting $2"
+        setsid "$s" >> "$LOG" 2>&1 < /dev/null &
+        sleep 1
+        echo "log: $LOG"
+        ;;
+    stop)
+        [ -z "$2" ] && { echo "usage: optctl stop <name>"; exit 2; }
+        pkill -f "$2" && echo "stopped $2" || echo "nothing matched $2"
+        ;;
+    enable)  rm -f "$OPT/init.d/$2.off"; echo "enabled $2" ;;
+    disable) touch "$OPT/init.d/$2.off"; echo "disabled $2" ;;
+    log)     tail -n "${2:-20}" "$LOG" ;;
+    *)       sed -n '2,12p' "$0" ;;
+esac
