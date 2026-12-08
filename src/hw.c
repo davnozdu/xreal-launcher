@@ -20,7 +20,6 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -137,15 +136,13 @@ int hw_set_ec(int duty) {
  * while an app (MiniPlay, etc.) runs: launch_app() keeps ticking hw_app_tick(). Apps only
  * signal:
  *   /tmp/xreal_peek       exists while the player's peek mode wants clear lenses;
- *   /tmp/xreal_lens_kick  touched when an app turned the panel back on -> re-apply now.
+ *   /tmp/xreal_lens_kick  created when an app turned the panel back on -> re-apply, delete.
  * (2026-12-08: the player, dpgdc and the launcher each wrote EC from their own idea of the
  * state, so the lenses kept "coming back" during tests.) */
 #define LENS_PEEK_FLAG "/tmp/xreal_peek"
 #define LENS_KICK_FILE "/tmp/xreal_lens_kick"
 static int g_lens_ec_written = -1;
 static int g_app_mode = 0;          /* 1 while an app owns the panel (screen/CPU are its job) */
-static time_t g_lens_kick_mtime = 0;
-static long g_lens_kick_nsec = 0;
 
 static void lens_log(const char *fmt, int a, int b) {
     FILE *f = fopen("/tmp/lens.log", "a");
@@ -549,18 +546,12 @@ void hw_proximity_tick(int64_t now_ms, int pilot_unloaded) {
             }
         }
     }
-    {
-        struct stat st;
-        if (stat(LENS_KICK_FILE, &st) == 0 &&
-            (st.st_mtim.tv_sec != g_lens_kick_mtime || st.st_mtim.tv_nsec != g_lens_kick_nsec)) {
-            int first = g_lens_kick_mtime == 0 && g_lens_kick_nsec == 0;
-            g_lens_kick_mtime = st.st_mtim.tv_sec;
-            g_lens_kick_nsec = st.st_mtim.tv_nsec;
-            if (!first && g_prox_state == 1) {
-                hw_set_brightness(g_hw.brightness);
-                lens_apply(1);
-                lens_log("kick: brightness %d ec %d", g_hw.brightness, g_lens_ec_written);
-            }
+    if (access(LENS_KICK_FILE, F_OK) == 0) { /* app turned the panel back on */
+        unlink(LENS_KICK_FILE);
+        if (g_prox_state == 1) {
+            hw_set_brightness(g_hw.brightness);
+            lens_apply(1);
+            lens_log("kick: brightness %d ec %d", g_hw.brightness, g_lens_ec_written);
         }
     }
     lens_apply(0); /* peek flag changes */
