@@ -74,6 +74,8 @@ LOAD_HIGH=85
 LOAD_LOW=45
 DROP_SECS=6
 SETTLE=8
+IDLE_LOW=792000        # menu / light apps without DP, once the boot has settled
+IDLE_SETTLE_UP=90      # uptime (s) before the menu ceiling: the boot keeps the vendor clock
 [ -r "$B/cpufreq.conf" ] && . "$B/cpufreq.conf"
 for v in DP_MAX DP_HIGH LOAD_HIGH LOAD_LOW DROP_SECS SETTLE MAX; do
     eval "x=\$$v"
@@ -110,7 +112,7 @@ while true; do
 
     if [ "$want" != "$mode" ]; then
         case "$want" in
-            idle)   set_range performance 100000 $VENDOR_MAX; ceil=idle ;;
+            idle)   set_range performance 100000 $VENDOR_MAX; ceil=idle; lowcnt=0; sprev="" ;;
             dp)     set_range performance 100000 $VENDOR_MAX
                     ceil=settle; lowcnt=0; dp_ticks=0 ;;
             vendor) echo 100000 > $P/scaling_min_freq 2>/dev/null
@@ -123,6 +125,37 @@ while true; do
         [ "$want" = vendor ] && exit 0
     elif [ "$want" = idle ] && [ "$(cat $P/scaling_governor 2>/dev/null)" != performance ]; then
         set_range performance 100000 $VENDOR_MAX; ceil=idle; note idle-reapply
+    elif [ "$want" = idle ]; then
+        # No DP: after the boot, a 792 MHz ceiling in the menu, 1272 under load (>LOAD_HIGH %
+        # of all cores), back after DROP_SECS quiet seconds. Hands off while the player runs
+        # (it sets its own limits) and while the launcher's unworn power save holds 504 MHz.
+        up=$(cut -d. -f1 /proc/uptime)
+        cur=$(cat $P/scaling_max_freq 2>/dev/null)
+        if [ "$up" -lt "$IDLE_SETTLE_UP" ] || pidof xreal_miniplay >/dev/null 2>&1 ||
+           { [ "$cur" -lt "$IDLE_LOW" ] 2>/dev/null; }; then
+            [ "$ceil" = idle ] || note "idle-handsoff max=$cur"
+            ceil=idle; sprev=""; sleep 2; continue
+        fi
+        set -- $(head -1 /proc/stat)
+        busy=$(( $2 + $3 + $4 + $7 + $8 )); total=$(( busy + $5 + $6 ))
+        if [ -n "$sprev" ]; then
+            dt=$(( total - stot )); [ "$dt" -gt 0 ] || dt=1
+            load=$(( (busy - sbusy) * 100 / dt ))
+            if [ "$ceil" != high ] && [ "$load" -ge "$LOAD_HIGH" ]; then
+                set_range performance 100000 $VENDOR_MAX; ceil=high; lowcnt=0; note "idle-high load=$load%"
+            elif [ "$ceil" = idle ]; then
+                set_range performance 100000 $IDLE_LOW; ceil=low; lowcnt=0; note "idle-low (menu) load=$load%"
+            elif [ "$ceil" = high ] && [ "$load" -le "$LOAD_LOW" ]; then
+                lowcnt=$((lowcnt + 1))
+                if [ "$lowcnt" -ge "$DROP_SECS" ]; then
+                    set_range performance 100000 $IDLE_LOW; ceil=low; lowcnt=0; note "idle-low load=$load%"
+                fi
+            elif [ "$ceil" = high ]; then
+                lowcnt=0
+            fi
+        fi
+        sprev=1; sbusy=$busy; stot=$total
+        sleep 1; continue
     elif [ "$want" = dp ]; then
         if [ "$ceil" = settle ]; then
             # keep the vendor clock until the link and pilot have settled
@@ -153,5 +186,5 @@ while true; do
         fi
         prev=$t
     fi
-    sleep 1
+    if [ "$want" = idle ]; then sleep 10; elif [ "$ceil" = low ]; then sleep 3; else sleep 1; fi
 done
