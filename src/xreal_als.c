@@ -474,13 +474,16 @@ static double g_dark_factor = 1.0;     /* last stage-B dark factor (0.03..1) */
 static uint64_t g_dark_at_ns = 0;      /* when it was measured */
 
 static void meta_frame(const als_rgb_frame_t *info) {
-    /* AE needs ~8 frames from a cold start; settled = same exp & gain 3 frames running */
+    /* AE needs ~8 frames from a cold start and holds its start values (33.3 ms, 2.0x) for
+     * the first ones: "stable" from frame 4 read those as a dark room in daylight
+     * (2026-12-08: lux 1.35, lenses left clear in a bright room). Settled = frame >= 10 and
+     * the same exp & gain 4 frames running. */
     if (info->exp_ns == g_last_exp_ns && info->gain == g_last_gain) g_stable++;
     else g_stable = 0;
     g_last_exp_ns = info->exp_ns;
     g_last_gain = info->gain;
     g_st_frames++;
-    if ((g_st_frames >= 4 && g_stable >= 2) || g_st_frames >= 24) {
+    if ((g_st_frames >= 10 && g_stable >= 3) || g_st_frames >= 30) {
         double exp_ms = info->exp_ns > 0 ? (double)info->exp_ns / 1e6 : 33.3;
         double gain_x = info->gain > 0 ? (double)info->gain / 256.0 : 1.0;
         if (exp_ms < 0.02) exp_ms = 0.02;
@@ -612,7 +615,7 @@ static uint64_t g_drift_at_ns = 0;
 static int do_probe(char *out, size_t out_sz, int daemon) {
     g_target = -1;
     g_ym = -1.0;
-    int rc = run_stage(ST_META, 2, 1400);
+    int rc = run_stage(ST_META, 2, 1800);
     if (rc != 0) return rc;
     double e = g_exp_ms * g_gain_x;
     double lux = LUX_K / e;
