@@ -988,25 +988,7 @@ static uint64_t load_mmz(mmz_alloc_t alloc, const char *name) {
 
 #include <fcntl.h>
 #include <sys/ioctl.h>
-/* Electrochromic lens dimming, same ioctls as xreal-launcher hw_set_ec().
- * Without Pilot the lenses boot in an uneven state (left dark, right clear). */
-static int ec_level(void) {
-    const char *e = getenv("EC");
-    if (e) return atoi(e);
-    int lvl = 253;
-    FILE *f = fopen("/usrdata/xreal_launcher.conf", "r");
-    if (f) { char l[128]; while (fgets(l, sizeof l, f)) if (!strncmp(l, "dimming=", 8)) lvl = atoi(l + 8); fclose(f); }
-    return lvl;
-}
-static int set_ec(int duty) {
-    if (duty < 1) duty = 1; if (duty > 253) duty = 253;
-    int fd = open("/dev/ec", O_RDWR);
-    if (fd < 0) return -1;
-    uint8_t cmd[2] = {(uint8_t)duty, 1};
-    int r1 = ioctl(fd, 0x40026502UL, cmd), r2 = ioctl(fd, 0x40026503UL, cmd);
-    close(fd);
-    return (r1 == 0 && r2 == 0) ? 0 : -1;
-}
+/* EC lens dimming is owned by the launcher alone (hw.c lens_apply), dpgdc never writes it. */
 /* app frames: /dev/shm/xreal_frame (see xreal_frame.h); polled every 4 ms */
 static void *app_thread(void *arg) {
     (void)arg;
@@ -1090,7 +1072,6 @@ static void pool6_up(void) {
 
 int main(void) {
     { pthread_t th; pthread_create(&th, NULL, ctl_thread, NULL); pthread_detach(th); }
-    { int lv = ec_level(); printf("EC both lenses %d rc=%d\n", lv, set_ec(lv)); }
     setvbuf(stdout, NULL, _IONBF, 0);
     void *lib = dlopen(LIB, RTLD_NOW | RTLD_GLOBAL);
     if (!lib) { printf("dlopen: %s\n", dlerror()); return 2; }

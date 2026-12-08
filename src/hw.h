@@ -36,6 +36,11 @@ void launcher_reboot(void);
  * removed -> EC clear (1), OLED off, CPU power-save;
  * worn    -> EC dimming, OLED on, brightness restored, CPU restored. */
 void hw_proximity_tick(int64_t now_ms, int pilot_unloaded);
+/* Same while an app runs: the launcher stays the only owner of EC lens dimming and OLED
+ * brightness (ALS included); screen/CPU power-save on removal are left to the app. */
+void hw_app_tick(int64_t now_ms, int pilot_unloaded);
+/* Drop stale app signals (peek flag) after an app exits / at start. */
+void hw_lens_reset_flags(void);
 
 /* Non-blocking poll for 2x/3x temple tap gestures from phost (/dev/shm/xreal_pose).
  * Only fires when glasses are worn (hw_is_worn == 1).

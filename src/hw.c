@@ -20,6 +20,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -129,6 +130,46 @@ int hw_set_ec(int duty) {
     int r2 = ioctl(fd, EC_SET_RIGHT, cmd);
     close(fd);
     return (r1 == 0 && r2 == 0) ? 0 : -1;
+}
+
+/* ------------------------------------------------ single lens/brightness owner
+ * The launcher is the ONLY writer of the EC lens dimming and of the OLED brightness, also
+ * while an app (MiniPlay, etc.) runs: launch_app() keeps ticking hw_app_tick(). Apps only
+ * signal:
+ *   /tmp/xreal_peek       exists while the player's peek mode wants clear lenses;
+ *   /tmp/xreal_lens_kick  touched when an app turned the panel back on -> re-apply now.
+ * (2026-12-08: the player, dpgdc and the launcher each wrote EC from their own idea of the
+ * state, so the lenses kept "coming back" during tests.) */
+#define LENS_PEEK_FLAG "/tmp/xreal_peek"
+#define LENS_KICK_FILE "/tmp/xreal_lens_kick"
+static int g_lens_ec_written = -1;
+static int g_app_mode = 0;          /* 1 while an app owns the panel (screen/CPU are its job) */
+static time_t g_lens_kick_mtime = 0;
+static long g_lens_kick_nsec = 0;
+
+static void lens_log(const char *fmt, int a, int b) {
+    FILE *f = fopen("/tmp/lens.log", "a");
+    if (!f) return;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    fprintf(f, "%ld.%01ld ", (long)ts.tv_sec, ts.tv_nsec / 100000000L);
+    fprintf(f, fmt, a, b);
+    fputc('\n', f);
+    fclose(f);
+}
+
+static int lens_wanted_ec(void) {
+    if (g_prox_state == 0) return 1;                 /* removed: clear, no EC drive */
+    if (access(LENS_PEEK_FLAG, F_OK) == 0) return 1; /* peek: see-through */
+    return g_hw.dimming;
+}
+
+/* force: write even if unchanged (others may have reset the hardware). */
+static void lens_apply(int force) {
+    int duty = lens_wanted_ec();
+    if (!force && duty == g_lens_ec_written) return;
+    if (duty != g_lens_ec_written) lens_log("ec %d (was %d)", duty, g_lens_ec_written);
+    if (hw_set_ec(duty) == 0) g_lens_ec_written = duty;
 }
 
 int hw_set_brightness(int val) {
@@ -322,7 +363,7 @@ static void als_handle_line(const char *buf) {
         /* Always re-apply current brightness/EC to hardware when worn (recovers if dpgdc reset pipeline) */
         if (g_prox_state == 1) {
             hw_set_brightness(g_hw.brightness);
-            hw_set_ec(g_hw.dimming);
+            lens_apply(1);
         }
         g_als_have_sample = 1;
         FILE *lf = fopen("/tmp/als.log", "w");
@@ -391,7 +432,7 @@ static void als_tick(int64_t now_ms) {
         if (d > ALS_EC_SMOOTH_STEP) d = ALS_EC_SMOOTH_STEP;
         else if (d < -ALS_EC_SMOOTH_STEP) d = -ALS_EC_SMOOTH_STEP;
         g_hw.dimming = clamp_int(g_hw.dimming + d, 1, 253);
-        hw_set_ec(g_hw.dimming);
+        lens_apply(0);
     }
 
     /* 3. Schedule next periodic probe ONLY when worn (plus one-shot boot pre-probe with retry).
@@ -421,7 +462,7 @@ void hw_apply_active(void) {
     int worn = hw_is_worn();
     if (worn == 0) {
         g_prox_state = 0;
-        hw_set_ec(1);
+        lens_apply(1);
         hw_set_screen(0);
         hw_set_powersave(1);
         /* Pre-measure ambient light right after boot while user is about to put glasses on */
@@ -431,7 +472,7 @@ void hw_apply_active(void) {
         hw_set_powersave(0);
         hw_set_screen(1);
         hw_set_brightness(g_hw.brightness);
-        hw_set_ec(g_hw.dimming);
+        lens_apply(1);
         hw_set_volume(g_hw.volume);
         /* Auto-recenter 3DoF (Anchor) when glasses are put back on */
         {
@@ -476,10 +517,13 @@ void hw_proximity_tick(int64_t now_ms, int pilot_unloaded) {
         if (g_prox_on_since == 0) g_prox_on_since = now_ms;
         if (g_prox_state != 1 && now_ms - g_prox_on_since >= 500) {
             g_prox_state = 1;
-            hw_set_powersave(0);
-            hw_set_screen(1);
+            if (!g_app_mode) {
+                hw_set_powersave(0);
+                hw_set_screen(1);
+            }
             hw_set_brightness(g_hw.brightness);
-            hw_set_ec(g_hw.dimming);
+            lens_apply(1);
+            lens_log("worn (app %d)%c", g_app_mode, ' ');
             /* Recenter right away AND again 800 ms later once the glasses settle on the nose */
             {
                 int rfd = open("/tmp/pose_recenter", O_WRONLY | O_CREAT, 0644);
@@ -498,12 +542,40 @@ void hw_proximity_tick(int64_t now_ms, int pilot_unloaded) {
         if (g_prox_state != 0 && now_ms - g_prox_off_since >= 1500) {
             g_prox_state = 0;
             g_als_next_probe = 0; /* stop periodic probes while unworn */
-            hw_set_ec(1);
-            hw_set_screen(0);
-            hw_set_powersave(1);
+            lens_apply(1);
+            lens_log("removed (app %d)%c", g_app_mode, ' ');
+            if (!g_app_mode) {
+                hw_set_screen(0);
+                hw_set_powersave(1);
+            }
         }
     }
+    {
+        struct stat st;
+        if (stat(LENS_KICK_FILE, &st) == 0 &&
+            (st.st_mtim.tv_sec != g_lens_kick_mtime || st.st_mtim.tv_nsec != g_lens_kick_nsec)) {
+            int first = g_lens_kick_mtime == 0 && g_lens_kick_nsec == 0;
+            g_lens_kick_mtime = st.st_mtim.tv_sec;
+            g_lens_kick_nsec = st.st_mtim.tv_nsec;
+            if (!first && g_prox_state == 1) {
+                hw_set_brightness(g_hw.brightness);
+                lens_apply(1);
+                lens_log("kick: brightness %d ec %d", g_hw.brightness, g_lens_ec_written);
+            }
+        }
+    }
+    lens_apply(0); /* peek flag changes */
     als_tick(now_ms);
+}
+
+void hw_app_tick(int64_t now_ms, int pilot_unloaded) {
+    g_app_mode = 1;
+    hw_proximity_tick(now_ms, pilot_unloaded);
+    g_app_mode = 0;
+}
+
+void hw_lens_reset_flags(void) {
+    unlink(LENS_PEEK_FLAG);
 }
 
 /* ------------------------------------------- 1 kHz temple-tap gesture reader */
@@ -785,7 +857,7 @@ static void adjust_row(int row, int delta) {
         g_hw.dimming = k_ec_levels[idx];
         g_als_ec_target = g_hw.dimming;
         g_als_manual_until = hw_now_ms() + ALS_MANUAL_PAUSE_MS;
-        hw_set_ec(g_hw.dimming);
+        lens_apply(1);
     } else if (row == 2) {
         g_hw.volume = clamp_int(g_hw.volume + delta * 100, 0, 1000);
         hw_set_volume(g_hw.volume);

@@ -231,6 +231,7 @@ static void pause_pilot(void) {
     }
     g_pilot_unloaded = 1;
     log_msg("unloaded pilot (was pid %d, took %lld ms)", (int)pid, (long long)(now_ms() - t0));
+    hw_lens_reset_flags();
     hw_apply_active();
 }
 
@@ -459,10 +460,21 @@ static int launch_app(const struct app_entry *a) {
     if (pid < 0) return -1;
     log_msg("started %s", a->exec);
     int status = 0;
-    if (wait_for_child(pid, &status) != 0) {
-        log_msg("waitpid failed for %s (errno=%d)", a->exec, errno);
-        return -1;
+    /* Keep owning the lenses/brightness (and the camera ALS) while the app runs. */
+    for (;;) {
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid) break;
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            log_msg("waitpid failed for %s (errno=%d)", a->exec, errno);
+            hw_lens_reset_flags();
+            return -1;
+        }
+        hw_app_tick(now_ms(), g_pilot_unloaded);
+        usleep(100000);
     }
+    hw_lens_reset_flags();
+    hw_proximity_tick(now_ms(), g_pilot_unloaded); /* peek flag gone -> lenses back now */
     log_msg("app finished status=%d", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
     return 0;
 }
@@ -1392,7 +1404,8 @@ int main(int argc, char **argv) {
             alt_held_at = 0;
         }
         stream_tick(&stream, now);
-        if (!stream.player) hw_proximity_tick(now, g_pilot_unloaded);
+        if (stream.player) hw_app_tick(now, g_pilot_unloaded);
+        else hw_proximity_tick(now, g_pilot_unloaded);
 
         /* Temple-tap gestures (2x/3x left or right temple, worn-only):
          *   2x Right -> quick on-screen keyboard (+ USB HID xrealkbd in DP mode)
