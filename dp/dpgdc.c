@@ -667,8 +667,8 @@ static void *hdr_scene_thread(void *arg) {
         int64_t t0 = now_us_dp();
         const volatile uint8_t *y = hdr_map_y(pa, sy * h);
         if (!y) { g_hdr_scene_duty = DP_FACTORY_DUTY; continue; }
-        enum { GX = 48, GY = 27 };
-        int hist[64] = {0};
+        enum { GX = 64, GY = 36 };
+        int hist[64] = {0}, nbright = 0;
         double sum = 0;
         for (int gy = 0; gy < GY; gy++) {
             const volatile uint8_t *row = y + (size_t)((h * (2 * gy + 1)) / (2 * GY)) * sy;
@@ -676,13 +676,17 @@ static void *hdr_scene_thread(void *arg) {
                 uint8_t v = row[(w * (2 * gx + 1)) / (2 * GX)];
                 sum += lin[v];
                 hist[v >> 2]++;
+                if (v >= 191) nbright++;   /* >= 80 % of the video range: a highlight */
             }
         }
         float apl = (float)(sum / (GX * GY));
         int top = GX * GY / 100, acc = 0, b = 63;   /* 99th percentile */
         for (; b > 0; b--) { acc += hist[b]; if (acc > top) break; }
         float p99 = ((b * 4 + 2) - 16) / 219.0f;
-        float hl = (p99 - 0.72f) / (0.92f - 0.72f);
+        /* Highlights are small by nature (lamps, reflections, sparks: well under 1 % of the
+         * frame, smaller still on the virtual screen), so count bright samples instead of a
+         * percentile: 3 samples (~0.13 % of the frame) start the boost, 10 give it all. */
+        float hl = (nbright - 2) / 8.0f;
         if (hl < 0) hl = 0; if (hl > 1) hl = 1;
         hl = hl * hl * (3 - 2 * hl);
         float gmax = (float)DP_BOOST_DUTY / DP_FACTORY_DUTY;
@@ -705,9 +709,11 @@ static void *hdr_scene_thread(void *arg) {
         if (duty < 20) duty = 20;
         g_hdr_scene_duty = duty;
         int64_t ms = now_ms_dp();
-        if (ms - log_ms >= 10000) {
+        static int logged_duty = -1;
+        if (ms - log_ms >= 10000 || (duty != logged_duty && ms - log_ms >= 1000)) {
             log_ms = ms;
-            printf("hdr: apl %.3f p99 %.2f hl %.2f -> duty %d (%lld us)\n", apl, p99, hl, duty,
+            logged_duty = duty;
+            printf("hdr: apl %.3f p99 %.2f bright %d hl %.2f -> duty %d (%lld us)\n", apl, p99, nbright, hl, duty,
                    (long long)(now_us_dp() - t0));
         }
     }
