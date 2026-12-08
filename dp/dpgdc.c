@@ -991,11 +991,14 @@ static uint64_t load_mmz(mmz_alloc_t alloc, const char *name) {
 /* EC lens dimming is owned by the launcher alone (hw.c lens_apply), dpgdc never writes it. */
 
 /* VO layer CSC (YUV->RGB). The vendor setting (hw code 1,1) lifts Y=0 to a visible grey on
- * the OLED (panel off = black, Y=0 frame = grey). Code (2,2) gives true black with correct
- * colours (user-checked 2026-12-08 on a grey wedge + SMPTE bars). Set through the generic
+ * the OLED (panel off = black, Y=0 frame = grey). (2,2) = limited-range input: true black but
+ * it expands AGAIN what MiniPlay already expanded (0..16 crushed, >=235 clipped). (4,4) =
+ * full-range input: true black, shadows from ~8, highlights to ~250 (user-checked
+ * 2026-12-08 on exact-value patches). Value: /usrdata/opt/var/vocsc (0 = leave vendor),
+ * default 4, re-read every cycle. Set through the generic
  * /dev/vo ioctl like ar_hal_vo_layer_set_csc: {cmd 1005/1006, len 16, pad, ptr} ->
  * {dev, layer idx, a, b}; both eyes = dev 0/1 layer 0. Re-checked every 3 s because VO
- * re-init restores the vendor value. VOCSC=0 env disables, VOCSC=n picks another code. */
+ * re-init restores the vendor value. */
 struct vo_req { uint32_t cmd, len; uint64_t pad; uint64_t ptr; };
 struct vo_csc { uint32_t dev, idx, a, b; };
 static int vo_csc_io(int fd, uint32_t cmd, struct vo_csc *c) {
@@ -1004,11 +1007,12 @@ static int vo_csc_io(int fd, uint32_t cmd, struct vo_csc *c) {
 }
 static void *vo_csc_thread(void *arg) {
     (void)arg;
-    const char *e = getenv("VOCSC");
-    uint32_t want = e ? (uint32_t)atoi(e) : 2;
-    if (!want) return NULL;
     sleep(3);
     for (;;) {
+        uint32_t want = 4;
+        FILE *vf = fopen("/usrdata/opt/var/vocsc", "r");
+        if (vf) { int v; if (fscanf(vf, "%d", &v) == 1 && v >= 0 && v <= 4) want = (uint32_t)v; fclose(vf); }
+        if (!want) { sleep(3); continue; }
         int fd = open("/dev/vo", O_RDWR);
         if (fd >= 0) {
             for (uint32_t dev = 0; dev < 2; dev++) {
