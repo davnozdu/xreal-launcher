@@ -272,14 +272,13 @@ static int     g_als_have_sample = 0;
 static int     g_als_interval_ms = ALS_POLL_INTERVAL_MS;
 
 static int als_ec_for_lux(double lux) {
-    /* Dark -> lenses clear (nothing to block, no EC drive); dim room -> 20% (45);
-     * bright indoor/sunlight -> MAX (253) */
-    if (lux < ALS_DARK_LUX) return k_ec_levels[0]; /* OFF (1) */
-    if (lux < 3.5)  return k_ec_levels[1]; /* 20%    (45)  */
-    if (lux < 7.0)  return k_ec_levels[2]; /* MEDIUM (88)  */
-    if (lux < 15.0) return k_ec_levels[3]; /* 60%    (145) */
-    if (lux < 30.0) return k_ec_levels[4]; /* 80%    (200) */
-    return k_ec_levels[5];                 /* MAX    (253) */
+    /* User rule (2026-12-08): lenses see-through only at night, otherwise fully dark.
+     * The camera AE is coarse: exposure sits at 33.3 ms indoors and the gain steps 3x/2x/1x,
+     * so an ordinary daylight room reads lux 1.35 (2x) and a covered camera / night 0.9 (3x)
+     * before stage B scales it down. Night -> clear, dim evening -> 20%, anything else -> MAX. */
+    if (lux < ALS_DARK_LUX) return k_ec_levels[0]; /* OFF (1)   */
+    if (lux < 1.2)  return k_ec_levels[1];         /* 20%  (45) */
+    return k_ec_levels[5];                         /* MAX (253) */
 }
 
 static void als_start_probe(int64_t now_ms) {
