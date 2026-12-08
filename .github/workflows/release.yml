@@ -39,7 +39,7 @@ jobs:
         with:
           version: 0.17.1
 
-      - name: Build (clang stubs: launcher & daemons; zig: DP host, hooks, small tools)
+      - name: "Build: clang stubs for the launcher and daemons, zig for the DP host, hooks and small tools"
         run: |
           set -eux
           python3 build.py --clang clang --target launcher --output dist/xreal_launcher
