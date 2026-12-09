@@ -8,6 +8,12 @@ OPT=/usrdata/opt
 INITDIR=$OPT/init.d
 LOG=$OPT/var/log/boot.log
 
+# Logs live in RAM (flash wear): a small tmpfs over var/log, wiped at power-off.
+# To keep logs across reboots for debugging: touch /usrdata/opt/var/log-on-flash.
+if [ ! -e "$OPT/var/log-on-flash" ] && ! grep -q " $OPT/var/log " /proc/mounts; then
+    mount -t tmpfs -o size=8m,mode=755 xreal-logs "$OPT/var/log" 2>/dev/null
+fi
+
 echo "rc.unslung: $(date '+%H:%M:%S') starting services from $INITDIR"
 
 for s in "$INITDIR"/S*; do

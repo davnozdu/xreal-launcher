@@ -25,6 +25,6 @@ dpfps=$(cat /sys/devices/platform/soc/a0a0000.dp/dprx_video_attrs/fps 2>/dev/nul
     while [ "$(cut -d. -f1 /proc/uptime)" -lt 6 ]; do sleep 1; done
     pidof dpgdc >/dev/null 2>&1 && exit 0
     cd /tmp && DP0=$DP0 OWNER=1 CBMODE=1 CBEV1=1 HOLD=3 TMO=500 SECS=0 \
-        exec "$V/dpgdc" > "$V/dpgdc.log" 2>&1
+        exec "$V/dpgdc" > "$V/log/dpgdc.log" 2>&1   # var/log is RAM (rc.unslung)
 ) &
 exit 0
