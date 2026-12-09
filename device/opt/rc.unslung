@@ -14,6 +14,20 @@ if [ ! -e "$OPT/var/log-on-flash" ] && ! grep -q " $OPT/var/log " /proc/mounts; 
     mount -t tmpfs -o size=8m,mode=755 xreal-logs "$OPT/var/log" 2>/dev/null
 fi
 
+# The 2 GB user partition (GPT name media_data, exFAT): the vendor mounts it only in
+# factory builds, so /media_data stayed an empty folder on the 248 MB root file system.
+# Mounted here before any app starts; nothing is formatted or repaired.
+if ! grep -q " /media_data " /proc/mounts; then
+    for u in /sys/class/block/*/uevent; do
+        grep -qx 'PARTNAME=media_data' "$u" 2>/dev/null || continue
+        d=/dev/$(sed -n 's/^DEVNAME=//p' "$u")
+        mkdir -p /media_data
+        mount -t exfat -o rw,noatime "$d" /media_data && echo "rc.unslung: $d mounted on /media_data" ||
+            echo "rc.unslung: $d did not mount on /media_data"
+        break
+    done
+fi
+
 echo "rc.unslung: $(date '+%H:%M:%S') starting services from $INITDIR"
 
 for s in "$INITDIR"/S*; do
