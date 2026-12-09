@@ -259,10 +259,18 @@ int main(int argc, char **argv) {
     }
     say("listening (pull), rate", RATE, MAX_PULL);
 
-    if (!dlopen("libstdc++.so.6", RTLD_NOW | RTLD_GLOBAL)) say("no libstdc++", 0, 0);
-    void *lib = dlopen("/lib/libaudio.so", RTLD_NOW | RTLD_GLOBAL);
+    if (!dlopen("libstdc++.so.6", RTLD_LAZY | RTLD_GLOBAL)) {
+        const char *e = dlerror();
+        say("no libstdc++", 0, 0);
+        if (e) { printf("[audiod] %s\n", e); fflush(stdout); }
+    }
+    void *lib = dlopen("/lib/libaudio.so", RTLD_LAZY | RTLD_GLOBAL);
     play_wav = lib ? (int (*)(const char *))dlsym(lib, "NRAudioPlayWavFile") : NULL;
-    if (!play_wav) say("no NRAudioPlayWavFile", 0, 0);
+    if (!play_wav) {
+        const char *e = lib ? dlerror() : "libaudio did not load";
+        say("no NRAudioPlayWavFile", 0, 0);
+        if (e) { printf("[audiod] %s\n", e); fflush(stdout); }
+    }
     last_pull = now_us();
     start_stream();
 
