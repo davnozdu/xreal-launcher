@@ -1287,8 +1287,10 @@ int main(int argc, char **argv) {
     int taps = 0;
     int was_down = 0;
     struct stream_server stream = {
-        .tether.listener = -1, .direct.listener = -1, .client = -1, .control = -1, .status_fd = -1,
+        .tether.listener = -1, .direct.listener = -1, .loop.listener = -1,
+        .client = -1, .control = -1, .status_fd = -1,
     };
+    hw_tunnel_apply();   /* USB Tunnel setting (off by default): bring xbulk up after a restart */
     int64_t first_tap = 0;
     int64_t last_tap = 0;
     int64_t alt_held_at = 0;   /* X or ALT pressed and not released: 6 s = reboot */

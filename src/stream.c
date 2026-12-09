@@ -115,6 +115,31 @@ static void maybe_open(struct stream_link *link, const char *dev, int direct) {
     link->peer = gateway;
 }
 
+/* USB Tunnel (xreal-xbulk): while XREAL Stream holds a tunnel session, xbulkd creates XBULK_APP
+ * and carries the phone's control connections to 127.0.0.1:8764; the player then fetches media
+ * from 127.0.0.1:8765, which xbulkd forwards to the phone. Without the flag nothing listens here. */
+#define XBULK_APP "/tmp/xbulk.app"
+static void maybe_open_loop(struct stream_link *link) {
+    if (access(XBULK_APP, F_OK) != 0) {
+        close_listener(link);
+        return;
+    }
+    if (link->listener >= 0) return;
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return;
+    int enable = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &enable, sizeof(enable));
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(CONTROL_PORT),
+                               .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 4) != 0) {
+        close(fd);
+        return;
+    }
+    link->listener = fd;
+    link->local = addr.sin_addr;
+    link->peer = addr.sin_addr;
+}
+
 static void announce(struct stream_link *link, const char *dev, const char *hello) {
     if (link->listener < 0) return;
     int fd = usb_socket(SOCK_DGRAM, dev);
@@ -401,10 +426,12 @@ void stream_tick(struct stream_server *s, int64_t now) {
         s->next_check = now + (s->direct.listener < 0 ? 200 : 1000);
         maybe_open(&s->tether, STREAM_INTERFACE, 0);
         maybe_open(&s->direct, DIRECT_INTERFACE, 1);
+        maybe_open_loop(&s->loop);
     }
     if (s->player > 0 && s->status.phase == STREAM_PAUSED &&
         (s->tether.listener < 0 || s->player_peer.s_addr != s->tether.peer.s_addr) &&
-        (s->direct.listener < 0 || s->player_peer.s_addr != s->direct.peer.s_addr))
+        (s->direct.listener < 0 || s->player_peer.s_addr != s->direct.peer.s_addr) &&
+        (s->loop.listener < 0 || s->player_peer.s_addr != s->loop.peer.s_addr))
         request_stop(s, now);
     if (now >= s->next_beacon) {
         s->next_beacon = now + 1000;
@@ -413,6 +440,7 @@ void stream_tick(struct stream_server *s, int64_t now) {
     }
     accept_client(s, &s->tether, now);
     accept_client(s, &s->direct, now);
+    accept_client(s, &s->loop, now);
     poll_client(s, now);
 }
 
@@ -420,6 +448,7 @@ void stream_close(struct stream_server *s) {
     close_client(s);
     close_listener(&s->tether);
     close_listener(&s->direct);
+    close_listener(&s->loop);
     if (s->player > 0) {
         kill(s->player, SIGTERM);
         close(s->control);

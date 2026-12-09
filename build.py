@@ -19,7 +19,7 @@ STUBS = [
         'snprintf', 'vsnprintf', 'strtol', 'strtod', 'strcmp', 'strncmp', 'strncpy', 'strchr', 'strrchr', 'strtok_r', 'strlen',
         'memcpy', 'memset', 'malloc', 'calloc', 'realloc', 'free', 'setenv', 'getenv', 'ftruncate', '__isoc99_fscanf',
         'open', 'read', 'write', 'close', 'fcntl', 'ioctl', 'mkdir', 'unlink', 'pipe', 'dup', 'dup2', 'access', 'mmap', 'munmap',
-        'fork', 'execv', 'execl', 'waitpid', 'kill', 'poll', 'usleep', 'sync', 'pipe2', 'setpgid',
+        'fork', 'execv', 'execl', 'setsid', 'waitpid', 'kill', 'poll', 'usleep', 'sync', 'pipe2', 'setpgid',
         'readlink', 'strtoll', 'rename', 'socket', 'recv', 'getaddrinfo', 'freeaddrinfo', 'settimeofday', 'alarm', 'strpbrk', 'strstr', 'connect', 'bind', 'listen', 'accept', 'accept4', 'send', 'sendto', 'setsockopt', 'inet_pton', 'inet_ntop',
         'clock_gettime', 'sigaction', 'signal', 'opendir', 'readdir', 'closedir',
         '_exit', '__errno_location', '__assert_fail', 'abort', 'getpid', 'fwrite', 'vfprintf', 'fputc', 'fputs', 'fprintf',

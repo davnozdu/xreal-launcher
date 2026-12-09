@@ -49,6 +49,8 @@ int hw_poll_temple_tap(int *out_count, char *out_side);
 
 /* Builtin @settings page drawn by the launcher itself. */
 void settings_screen(struct osd *d, int kfd, int menu_key);
+/* start or stop the USB Tunnel (xbulk) to match the usb_tunnel setting; never blocks */
+void hw_tunnel_apply(void);
 /* Returns 1 if the user chose "Exit to Launcher", 0 if closed back to live DP. */
 int dp_menu_screen(int kfd, int menu_key);
 
