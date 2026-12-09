@@ -725,21 +725,33 @@ int hw_internet_tunnel(void) {
            access(XBULK_DIR "/libxtun.so", R_OK) == 0;
 }
 
-void hw_tunnel_apply(void) {
-    int on = conf_get("usb_tunnel", 0) != 0;
-    const char *script = on ? XBULK_DIR "/xbulk-up.sh" : XBULK_DIR "/xbulk-down.sh";
+/* runs a script detached (double fork, own session): the launcher never waits on it */
+static void run_detached(const char *script, const char *arg) {
     if (access(script, X_OK) != 0) return;
-    if (!on && access("/sys/kernel/config/usb_gadget/g0/configs/b.1/f_xbulk", F_OK) != 0) return;
     pid_t pid = fork();
     if (pid == 0) {
         setsid();
         if (fork() == 0) {
-            execl("/bin/sh", "sh", script, (char *)NULL);
+            execl("/bin/sh", "sh", script, arg, (char *)NULL);
             _exit(127);
         }
         _exit(0);
     }
     if (pid > 0) (void)waitpid(pid, NULL, 0);
+}
+
+/* "Internet via Tunnel" for the whole system: libxtun.so via /etc/ld.so.preload (RAM-only
+ * bind mount, see xbulk-preload.sh); processes started from now on */
+static void hw_preload_apply(void) {
+    run_detached(XBULK_DIR "/xbulk-preload.sh", hw_internet_tunnel() ? "on" : "off");
+}
+
+void hw_tunnel_apply(void) {
+    int on = conf_get("usb_tunnel", 0) != 0;
+    const char *script = on ? XBULK_DIR "/xbulk-up.sh" : XBULK_DIR "/xbulk-down.sh";
+    if (on || access("/sys/kernel/config/usb_gadget/g0/configs/b.1/f_xbulk", F_OK) == 0)
+        run_detached(script, NULL);
+    hw_preload_apply();
 }
 
 /* settings rows: 0-2 bars (hw), 3-5 switches, 6-7 bars (DP 3DoF), 8-11 switches (DP Profile / HDR /
@@ -787,6 +799,7 @@ static void row_toggle(int row) {
         hw_tunnel_apply();
     } else if (row == 13) {
         toggle_key("internet_tunnel", 0);   /* used for apps started from now on */
+        hw_preload_apply();
     } else if (row == 14) {
         toggle_key("dp_keys_zoom", 1);
     }
