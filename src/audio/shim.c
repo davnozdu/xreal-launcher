@@ -183,6 +183,11 @@ __attribute__((visibility("default"))) i64 lseek(int fd, i64 off, int whence) {
     return c->pos;
 }
 
+/* same for the 64-bit aliases: libaudio is built with _FILE_OFFSET_BITS=64 */
+__attribute__((visibility("default"))) i64 lseek64(int fd, i64 off, int whence) {
+    return lseek(fd, off, whence);
+}
+
 __attribute__((visibility("default"))) int close(int fd) {
     struct ctx *c = ctx_of(fd);
     if (c) {
@@ -205,6 +210,21 @@ __attribute__((visibility("default"))) int open(const char *path, int flags, ...
 }
 
 __attribute__((visibility("default"))) int openat(int dfd, const char *path, int flags, ...) {
+    int r = open_maybe_live(path);
+    if (r != -2) return r;
+    return (int)sc6(SYS_openat, dfd, (i64)path, flags, 0644, 0, 0);
+}
+
+/* glibc with _FILE_OFFSET_BITS=64 (what libaudio is built with) calls open64/openat64,
+ * and those are separate PLT entries: without them libaudio's open of the live path just
+ * failed with -1 and nothing was played. */
+__attribute__((visibility("default"))) int open64(const char *path, int flags, ...) {
+    int r = open_maybe_live(path);
+    if (r != -2) return r;
+    return (int)sc6(SYS_openat, AT_FDCWD, (i64)path, flags, 0644, 0, 0);
+}
+
+__attribute__((visibility("default"))) int openat64(int dfd, const char *path, int flags, ...) {
     int r = open_maybe_live(path);
     if (r != -2) return r;
     return (int)sc6(SYS_openat, dfd, (i64)path, flags, 0644, 0, 0);
