@@ -420,7 +420,7 @@ int main(int argc, char **argv) {
         if (client >= 0) {
             /* audio_service stopped asking (its stream ended, or it was restarted):
              * hand it a fresh path so the shim is opened again */
-            if (now - last_pull > 3000000) {
+            if (now - last_pull > 10000000 && served == 0) {
                 say("reader idle, re-arm", (long)((now - last_pull) / 1000), (long)stream_idx);
                 start_stream();
                 last_pull = now;
@@ -431,8 +431,14 @@ int main(int argc, char **argv) {
         }
         if (now >= underrun_report) {
             underrun_report = now + 5000000;
-            if (underrun_bytes && client >= 0)
-                say("underrun ms in 5 s (producer late)", (long)(underrun_bytes * 1000 / BPS), (long)ring_n);
+            static long long last_served;
+            if (served != last_served || underrun_bytes) {
+                say("served KB / underrun ms / ring KB",
+                    (long)(served / 1024), (long)(underrun_bytes * 1000 / BPS));
+                printf("[audiod]   ring %ld KB, producer %d\n", (long)(ring_n / 1024), client >= 0);
+                fflush(stdout);
+            }
+            last_served = served;
             underrun_bytes = 0;
         }
     }

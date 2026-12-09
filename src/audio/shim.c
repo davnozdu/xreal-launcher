@@ -59,6 +59,32 @@ static inline i64 sc3(i64 n, i64 a, i64 b, i64 c) { return sc6(n, a, b, c, 0, 0,
 #define FRAME       8                /* stereo s32le */
 #define MAX_CTX     4
 
+/* /tmp/xreal-shim.log: one line per hook, so a silent stream can be traced without a
+ * debugger on the device. touch /tmp/xreal-shim.on to enable */
+static i64 dbg_fd = -1;
+static void dbg(const char *tag, const char *path) {
+    if (dbg_fd == -1) {
+        char on[32];
+        i64 fd = sc3(SYS_openat, AT_FDCWD, (i64)"/tmp/xreal-shim.on", 0);
+        if (fd < 0) { dbg_fd = -2; return; }
+        sc3(SYS_close, fd, 0, 0);
+        dbg_fd = sc6(SYS_openat, AT_FDCWD, (i64)"/tmp/xreal-shim.log", 0x441 /* O_WRONLY|O_CREAT|O_APPEND */, 0644, 0, 0);
+        if (dbg_fd < 0) { dbg_fd = -2; return; }
+    }
+    if (dbg_fd < 0) return;
+    char line[160];
+    int n = 0;
+    for (; tag[n] && n < 60; n++) line[n] = tag[n];
+    if (path) {
+        line[n++] = ' ';
+        for (int i = 0; path[i] && n < 158; i++) line[n++] = path[i];
+    }
+    line[n++] = '\n';
+    sc3(SYS_write, dbg_fd, (i64)line, n);
+}
+
+#define SYS_readlinkat 78
+
 struct sockaddr_un_ { unsigned short family; char path[108]; };
 
 struct ctx {
@@ -89,8 +115,35 @@ static int starts_with(const char *s, const char *p) {
     return 1;
 }
 
+static int pull_connect(void);
+
 static struct ctx *ctx_of(int fd) {
     for (int i = 0; i < MAX_CTX; i++) if (ctxs[i].used && ctxs[i].fd == fd) return &ctxs[i];
+    /* The vendor opens this file through a path we cannot intercept (not libc's open),
+     * so recognise the stream by the descriptor itself: /proc/self/fd/N -> /tmp/xreal-live*.
+     * From then on reads are served from xreal_audiod and lseeks are virtual. */
+    char proc[32] = "/proc/self/fd/";
+    int i = 14, n = fd, digits[12], k = 0;
+    if (fd < 0) return 0;
+    do { digits[k++] = n % 10; n /= 10; } while (n && k < 11);
+    while (k) proc[i++] = (char)('0' + digits[--k]);
+    proc[i] = 0;
+    char target[96];
+    i64 len = sc6(SYS_readlinkat, AT_FDCWD, (i64)proc, (i64)target, sizeof(target) - 1, 0, 0);
+    if (len < (i64)(sizeof(LIVE_PREFIX) - 1)) return 0;
+    target[len] = 0;
+    if (!starts_with(target, LIVE_PREFIX)) return 0;
+    for (int s = 0; s < MAX_CTX; s++) {
+        if (!ctxs[s].used) {
+            ctxs[s].used = 1;
+            ctxs[s].fd = fd;
+            ctxs[s].sock = pull_connect();
+            ctxs[s].pos = sc3(SYS_lseek, fd, 0, SEEK_CUR);
+            if (ctxs[s].pos < 0) ctxs[s].pos = 0;
+            dbg("adopted-fd", target);
+            return &ctxs[s];
+        }
+    }
     return 0;
 }
 
@@ -130,6 +183,7 @@ static int open_live(void) {
 
 /* ask xreal_audiod for n bytes of PCM; 0 when it has nothing (silence follows) */
 static i64 pull_read(struct ctx *c, unsigned char *buf, i64 n) {
+    if (c->sock < 0) c->sock = pull_connect();   /* the daemon may have been restarting */
     if (c->sock < 0) return 0;
     unsigned char req[4];
     u64 want = (u64)n;
@@ -152,7 +206,8 @@ static i64 pull_read(struct ctx *c, unsigned char *buf, i64 n) {
 
 __attribute__((visibility("default"))) i64 read(int fd, void *buf, u64 count) {
     struct ctx *c = ctx_of(fd);
-    if (!c) return sc3(SYS_read, fd, (i64)buf, (i64)count);
+    if (!c) { static int n1; if (n1 < 3) { dbg("read-not-ours", 0); n1++; } return sc3(SYS_read, fd, (i64)buf, (i64)count); }
+    { static int n2; if (n2 < 3) { dbg("read-ours", 0); n2++; } }
     i64 want = (i64)count, done = 0;
     unsigned char *out = (unsigned char *)buf;
     if (c->pos < 44) {                       /* the WAV header the vendor parser expects */
@@ -176,7 +231,7 @@ __attribute__((visibility("default"))) i64 read(int fd, void *buf, u64 count) {
 
 __attribute__((visibility("default"))) i64 lseek(int fd, i64 off, int whence) {
     struct ctx *c = ctx_of(fd);
-    if (!c) return sc3(SYS_lseek, fd, off, whence);
+    if (!c) { static int n3; if (n3 < 3) { dbg("lseek-not-ours", 0); n3++; } return sc3(SYS_lseek, fd, off, whence); }
     i64 base = whence == SEEK_SET ? 0 : (whence == SEEK_CUR ? c->pos : (i64)DECLARED + 44);
     if (base + off < 0) return -1;
     c->pos = base + off;
@@ -200,7 +255,10 @@ __attribute__((visibility("default"))) int close(int fd) {
 
 static int open_maybe_live(const char *path) {
     if (!path || !starts_with(path, LIVE_PREFIX)) return -2;
-    return open_live();
+    dbg("live-path", path);
+    int r = open_live();
+    if (r < 0) dbg("live-open-failed", 0);
+    return r;
 }
 
 __attribute__((visibility("default"))) int open(const char *path, int flags, ...) {
