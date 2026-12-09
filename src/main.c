@@ -423,6 +423,19 @@ static void set_compositor_preload(void) {
     }
 }
 
+/* "Internet via Tunnel" (off by default): the app's internet TCP goes through the USB tunnel;
+ * without a tunnel session libxtun.so connects the old way by itself. */
+static void set_tunnel_preload(void) {
+    if (!hw_internet_tunnel()) return;
+    const char *lib = "/usrdata/opt/xbulk/libxtun.so";
+    const char *cur = getenv("LD_PRELOAD");
+    if (cur && strstr(cur, "libxtun.so")) return;
+    char buf[1024];
+    if (cur && *cur) snprintf(buf, sizeof(buf), "%s:%s", lib, cur);
+    else snprintf(buf, sizeof(buf), "%s", lib);
+    setenv("LD_PRELOAD", buf, 1);
+}
+
 static int launch_app(const struct app_entry *a) {
     close_leftover_apps();
     char args[sizeof(a->args)];
@@ -454,6 +467,7 @@ static int launch_app(const struct app_entry *a) {
             }
         }
         if (strcmp(a->id, "airmouse") != 0) set_compositor_preload();
+        set_tunnel_preload();
         execv(a->exec, argv);
         _exit(127);
     }
