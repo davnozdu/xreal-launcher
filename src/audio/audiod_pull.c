@@ -169,12 +169,31 @@ static int stream_idx;
 static long long served;
 static int64_t last_pull;
 
+static void put_le(uint8_t *p, uint32_t v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
+
+/* libaudio checks the path before it sends the play command (in *this* process, where the
+ * shim is not loaded), so the name has to exist. It holds nothing but a WAV header that
+ * declares ~93 min of PCM: no audio byte is ever written here, audio_service's shim serves
+ * every read from memory. */
+static void write_header(const char *path) {
+    uint8_t h[44];
+    memcpy(h, "RIFF", 4); put_le(h + 4, DECLARED + 36); memcpy(h + 8, "WAVEfmt ", 8);
+    put_le(h + 16, 16); h[20] = 1; h[21] = 0; h[22] = 2; h[23] = 0;      /* PCM, stereo */
+    put_le(h + 24, RATE); put_le(h + 28, BPS); h[32] = FRAME; h[33] = 0; h[34] = 32; h[35] = 0;
+    memcpy(h + 36, "data", 4); put_le(h + 40, DECLARED);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return;
+    write_all(fd, h, sizeof(h));
+    close(fd);
+}
+
 /* tell audio_service (through libaudio's IPC) to start reading /tmp/xreal-live-<n>.wav;
- * the file never exists, the shim answers that open and every read */
+ * the file is a header only, the shim answers every read */
 static int start_stream(void) {
     if (!play_wav) return -1;
     char path[64];
     snprintf(path, sizeof(path), "/tmp/xreal-live-%d.wav", stream_idx++);
+    write_header(path);
     int rc = play_wav(path);
     say("play_wav index rc", stream_idx - 1, rc);
     served = 0;
