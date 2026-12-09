@@ -184,6 +184,10 @@ static void write_header(const char *path) {
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return;
     write_all(fd, h, sizeof(h));
+    /* the reader stops when its position reaches the file size (it plays by size, not by
+     * EOF of our hook), so the stub is stretched to the declared length. On tmpfs this is
+     * sparse: no page is allocated until something is written, and nothing ever is. */
+    ftruncate(fd, (off_t)(DECLARED + 44));
     close(fd);
 }
 
@@ -236,12 +240,35 @@ static int send_main(const char *src, const char *sock_path) {
  * audio_service must always receive a full read. The player's stream is held back until
  * PREFILL_BYTES is buffered, which is the lead the old file-based design kept in front of
  * the reader; UI/mix channels play regardless. */
+/* audio_service reads as fast as we answer, so the daemon has to be the clock: with the
+ * growing file the reader was paced by the bytes that existed. A leaky bucket at
+ * 48 kHz*8 B lets it read in real time with a 250 ms burst. */
+static void pace(long long bytes) {
+    static int64_t last;
+    static long long tokens;
+    const long long cap = (long long)BPS / 4;
+    int64_t now = now_us();
+    if (!last) last = now;
+    while (bytes > 0) {
+        tokens += (now - last) * (long long)BPS / 1000000;
+        last = now;
+        if (tokens > cap) tokens = cap;
+        long long n = bytes < cap ? bytes : cap;
+        if (tokens >= n) { tokens -= n; bytes -= n; continue; }
+        usleep(2000);
+        now = now_us();
+    }
+}
+
 static int serve_pull(int fd, size_t count, int producer, int *started, long long *underrun) {
     static uint8_t out[MAX_REQ];
     static uint8_t mix_tmp[MAX_REQ];
+    { static int64_t last; if (now_us() - last > 2000000) { last = now_us(); say("serve req bytes", (long)count, 0); } }
+
     size_t left = count;
     while (left) {
         size_t n = left < sizeof(out) ? left : sizeof(out);
+        pace((long long)n);
         size_t got = 0;
         if (*started || ring_n >= PREFILL_BYTES) {
             *started = 1;

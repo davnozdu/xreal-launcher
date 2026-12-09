@@ -84,6 +84,27 @@ static void dbg(const char *tag, const char *path) {
 }
 
 #define SYS_readlinkat 78
+#ifndef SYS_pread64
+#define SYS_pread64 67
+#endif
+
+static int dbg_fd_v = -1;
+static void dbgn(const char *tag, long long v) {
+    char b[24];
+    int n = 0, neg = v < 0;
+    unsigned long long u = neg ? (unsigned long long)(-v) : (unsigned long long)v;
+    do { b[n++] = (char)('0' + u % 10); u /= 10; } while (u);
+    char out[48];
+    int k = 0;
+    for (; tag[k]; k++) out[k] = tag[k];
+    out[k++] = ' ';
+    if (neg) out[k++] = '-';
+    while (n) out[k++] = b[--n];
+    out[k] = 0;
+    dbg_fd_v = 1;
+    dbg(out, 0);
+}
+
 
 struct sockaddr_un_ { unsigned short family; char path[108]; };
 
@@ -204,10 +225,9 @@ static i64 pull_read(struct ctx *c, unsigned char *buf, i64 n) {
     return got;
 }
 
-__attribute__((visibility("default"))) i64 read(int fd, void *buf, u64 count) {
-    struct ctx *c = ctx_of(fd);
-    if (!c) { static int n1; if (n1 < 3) { dbg("read-not-ours", 0); n1++; } return sc3(SYS_read, fd, (i64)buf, (i64)count); }
-    { static int n2; if (n2 < 3) { dbg("read-ours", 0); n2++; } }
+static i64 serve_ctx(struct ctx *c, void *buf, u64 count) {
+    static int rc_cnt;
+    if (rc_cnt < 40) { dbgn("req", (long long)count); rc_cnt++; }
     i64 want = (i64)count, done = 0;
     unsigned char *out = (unsigned char *)buf;
     if (c->pos < 44) {                       /* the WAV header the vendor parser expects */
@@ -227,6 +247,27 @@ __attribute__((visibility("default"))) i64 read(int fd, void *buf, u64 count) {
     }
     c->pos += done;
     return done;
+}
+
+__attribute__((visibility("default"))) i64 read(int fd, void *buf, u64 count) {
+    struct ctx *c = ctx_of(fd);
+    if (!c) { static int n1; if (n1 < 3) { dbg("read-not-ours", 0); n1++; } return sc3(SYS_read, fd, (i64)buf, (i64)count); }
+    { static int n2; if (n2 < 3) { dbg("read-ours", 0); n2++; } }
+    return serve_ctx(c, buf, count);
+}
+
+/* libaudio streams the file with pread, not read: without this it reads the 44-byte
+ * header stub once and stops */
+__attribute__((visibility("default"))) i64 pread(int fd, void *buf, u64 count, i64 off) {
+    struct ctx *c = ctx_of(fd);
+    if (!c) return sc6(SYS_pread64, fd, (i64)buf, (i64)count, off, 0, 0);
+    { static int n4; if (n4 < 3) { dbg("pread-ours", 0); n4++; } }
+    if (off >= 0) c->pos = off;
+    return serve_ctx(c, buf, count);
+}
+
+__attribute__((visibility("default"))) i64 pread64(int fd, void *buf, u64 count, i64 off) {
+    return pread(fd, buf, count, off);
 }
 
 __attribute__((visibility("default"))) i64 lseek(int fd, i64 off, int whence) {
