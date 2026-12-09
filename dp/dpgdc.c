@@ -179,6 +179,45 @@ static void warp_apply(const double T[2][9]) {
 #include "xreal_pose.h"
 #include "xreal_vis_drift.h"
 #include "xreal_frame.h"
+
+/* Publish the latest live DP frame physical addresses into /dev/shm/xreal_dp_frame
+ * so screenshot tools (xreal-cap) can read it via AR_MPI_SYS_Mmap without touching
+ * libdisplayservice.so or disturbing the 120 Hz GDC loop. */
+static struct xreal_frame_shm *g_dp_shm = NULL;
+static void dp_shm_publish(uint32_t w, uint32_t h, uint32_t sy, uint32_t sc,
+                           uint32_t pay, uint32_t pau, uint32_t pav, uint32_t frame) {
+    if (!g_dp_shm) {
+        int fd = open("/dev/shm/xreal_dp_frame", O_RDWR | O_CREAT, 0666);
+        if (fd >= 0) {
+            if (ftruncate(fd, 4096) == 0) {
+                void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                if (m != MAP_FAILED) {
+                    g_dp_shm = (struct xreal_frame_shm *)m;
+                    memset(g_dp_shm, 0, sizeof(*g_dp_shm));
+                    g_dp_shm->magic = XREAL_FRAME_MAGIC;
+                    g_dp_shm->pid = getpid();
+                }
+            }
+            close(fd);
+        }
+        if (!g_dp_shm) return;
+    }
+    g_dp_shm->seq++;
+    __sync_synchronize();
+    g_dp_shm->pid = getpid();
+    g_dp_shm->active = 1;
+    g_dp_shm->w = w;
+    g_dp_shm->h = h;
+    g_dp_shm->stride_y = sy;
+    g_dp_shm->stride_c = sc;
+    g_dp_shm->pa_y = pay;
+    g_dp_shm->pa_u = pau;
+    g_dp_shm->pa_v = pav;
+    g_dp_shm->frame = frame;
+    g_dp_shm->fmt = 2;
+    __sync_synchronize();
+    g_dp_shm->seq++;
+}
 static double g_ctl_dx, g_ctl_dy, g_zoom = 1.0, g_f = 2486.0, g_sgn[3] = {1, 1, 1};
 static int g_3dof, g_conv;
 static double g_tau = 1.2;
@@ -1575,6 +1614,9 @@ int main(void) {
             __sync_synchronize();
             g_have_frame = 1;
         }
+        dp_shm_publish(r32(f, 4), r32(f, 8), r32(f, 0x70), r32(f, 0x74),
+                       (uint32_t)r64(f, 0x28), (uint32_t)r64(f, 0x30), (uint32_t)r64(f, 0x38),
+                       (uint32_t)frames);
         for (int e = 0; e < 2 && !g_cb_mode; e++) {
             uint8_t *p = proc[e];
             w32(p, 0x0c, r32(f, 4));      /* w */

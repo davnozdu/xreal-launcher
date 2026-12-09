@@ -60,6 +60,15 @@
 #   load_low   pilot ticks/s that lower it      (default 45)
 #   drop_secs  how long it must stay low        (default 6)
 #   settle     seconds at 1272 after DP appears (default 8)
+#   swap_high  swap pages/s that count as load  (default 48, ~192 kB/s)
+#   swap_on    0 disables the swap rule entirely
+#
+# Swap rule (zram): compressing on swap-out and decompressing on swap-in is CPU
+# work done by the kernel, invisible in pilot's own tick counter.  Without it a
+# box that starts swapping stays pinned at the 504 MHz ceiling and the fault
+# that needs the page waits on a decompression running at a fifth of the clock.
+# So pswpin+pswpout are sampled every tick and a busy swap lifts the ceiling the
+# same way a loaded pilot does (and holds it SWAP_QUIET ticks after it stops).
 #
 # Disable: touch /usrdata/opt/cpufreq.off (restores performance @ 1272 MHz).
 B=/usrdata/opt
@@ -75,9 +84,12 @@ LOAD_LOW=45
 DROP_SECS=6
 SETTLE=8
 IDLE_LOW=792000        # menu / light apps without DP, once the boot has settled
+SWAP_HIGH=48           # swap pages/s (pswpin+pswpout) that count as load
+SWAP_QUIET=3           # quiet ticks before the swap boost is released
+SWAP_ON=1
 IDLE_SETTLE_UP=90      # uptime (s) before the menu ceiling: the boot keeps the vendor clock
 [ -r "$B/cpufreq.conf" ] && . "$B/cpufreq.conf"
-for v in DP_MAX DP_HIGH LOAD_HIGH LOAD_LOW DROP_SECS SETTLE MAX; do
+for v in DP_MAX DP_HIGH LOAD_HIGH LOAD_LOW DROP_SECS SETTLE MAX SWAP_HIGH SWAP_QUIET; do
     eval "x=\$$v"
     case "$x" in ''|*[!0-9]*) eval "$v=\$VENDOR_MAX" ;; esac
 done
@@ -91,6 +103,11 @@ set_range() {   # set_range <governor> <min> <max>
 
 note() { echo "$(cut -d' ' -f1 /proc/uptime) $*" >> "$LOG"; }
 
+swap_pages() {
+    # total swap pages in + out since boot; delta over time is the rate
+    awk '/^pswpin /{s+=$2} /^pswpout /{s+=$2} END{print s+0}' /proc/vmstat 2>/dev/null
+}
+
 pilot_ticks() {
     p=$(pidof pilot)
     [ -n "$p" ] || { echo ""; return; }
@@ -102,12 +119,34 @@ ceil=""
 prev=""
 lowcnt=0
 dp_ticks=0
+sp_prev=""
+sp_t=""
+swapbusy=0
+sp_quiet=0
 while true; do
     if [ -e "$B/cpufreq.off" ]; then
         want=vendor
     else
         fps=$(cat "$DP_FPS" 2>/dev/null)
         if [ "${fps:-0}" -gt 0 ] 2>/dev/null; then want=dp; else want=idle; fi
+    fi
+
+    if [ "$SWAP_ON" = 1 ] && [ -r /proc/vmstat ]; then
+        sp=$(swap_pages)
+        sp_now=$(cut -d. -f1 /proc/uptime)
+        if [ -n "$sp_prev" ] && [ -n "$sp" ]; then
+            dt=$(( sp_now - sp_t )); [ "$dt" -gt 0 ] || dt=1
+            sprate=$(( (sp - sp_prev) / dt )); [ "$sprate" -lt 0 ] && sprate=0
+            if [ "$sprate" -ge "$SWAP_HIGH" ]; then
+                swapbusy=1; sp_quiet=0
+            elif [ "$swapbusy" = 1 ]; then
+                sp_quiet=$((sp_quiet + 1))
+                if [ "$sp_quiet" -ge "$SWAP_QUIET" ]; then swapbusy=0; sp_quiet=0; fi
+            fi
+        fi
+        sp_prev=$sp; sp_t=$sp_now
+    else
+        swapbusy=0
     fi
 
     if [ "$want" != "$mode" ]; then
@@ -138,6 +177,11 @@ while true; do
         fi
         set -- $(head -1 /proc/stat)
         busy=$(( $2 + $3 + $4 + $7 + $8 )); total=$(( busy + $5 + $6 ))
+        if [ "$swapbusy" = 1 ] && [ "$ceil" != high ]; then
+            set_range performance 100000 $VENDOR_MAX; ceil=high; lowcnt=0; note "idle-high swap"
+        elif [ "$swapbusy" = 1 ]; then
+            lowcnt=0
+        fi
         if [ -n "$sprev" ]; then
             dt=$(( total - stot )); [ "$dt" -gt 0 ] || dt=1
             load=$(( (busy - sbusy) * 100 / dt ))
@@ -167,6 +211,11 @@ while true; do
             sleep 1
             continue
         fi
+        if [ "$swapbusy" = 1 ] && [ "$ceil" = low ]; then
+            set_range performance 100000 $DP_HIGH; ceil=high; lowcnt=0; note "dp-high swap"
+        elif [ "$swapbusy" = 1 ]; then
+            lowcnt=0
+        fi
         # pilot's own CPU time decides the ceiling (see the table above)
         t=$(pilot_ticks)
         if [ -n "$t" ] && [ -n "$prev" ]; then
@@ -182,6 +231,14 @@ while true; do
                 fi
             else
                 lowcnt=0
+            fi
+        elif [ -z "$t" ] && [ "$ceil" = high ]; then
+            # pilot is gone (no camera/3D path at all): nothing to measure load
+            # from, so the boost has to expire on its own or it sticks forever.
+            lowcnt=$((lowcnt + 1))
+            if [ "$lowcnt" -ge "$DROP_SECS" ] && [ "$swapbusy" != 1 ]; then
+                set_range performance 100000 $DP_MAX; ceil=low; lowcnt=0
+                note "dp-low nopilot"
             fi
         fi
         prev=$t

@@ -32,7 +32,7 @@ struct stream_link {
 struct stream_server {
     int client, control, status_fd;
     pid_t player;
-    struct stream_link tether, direct;
+    struct stream_link tether, direct, loop; /* loop: 127.0.0.1 via the USB Tunnel (xbulk) */
     struct in_addr client_peer, player_peer;
     char session[33], line[128];
     size_t received;
@@ -43,6 +43,8 @@ struct stream_server {
     int audio_count, audio_ready;
 };
 
+/* the phone is knocking (a control connection waits): menus close so the main loop serves it */
+int stream_pending(struct stream_server *s, int64_t now);
 void stream_tick(struct stream_server *server, int64_t now);
 void stream_close(struct stream_server *server);
 

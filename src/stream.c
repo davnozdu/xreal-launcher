@@ -3,6 +3,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <poll.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -113,6 +114,31 @@ static void maybe_open(struct stream_link *link, const char *dev, int direct) {
     link->listener = fd;
     link->local = local;
     link->peer = gateway;
+}
+
+/* USB Tunnel (xreal-xbulk): while XREAL Stream holds a tunnel session, xbulkd creates XBULK_APP
+ * and carries the phone's control connections to 127.0.0.1:8764; the player then fetches media
+ * from 127.0.0.1:8765, which xbulkd forwards to the phone. Without the flag nothing listens here. */
+#define XBULK_APP "/tmp/xbulk.app"
+static void maybe_open_loop(struct stream_link *link) {
+    if (access(XBULK_APP, F_OK) != 0) {
+        close_listener(link);
+        return;
+    }
+    if (link->listener >= 0) return;
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return;
+    int enable = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &enable, sizeof(enable));
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(CONTROL_PORT),
+                               .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 4) != 0) {
+        close(fd);
+        return;
+    }
+    link->listener = fd;
+    link->local = addr.sin_addr;
+    link->peer = addr.sin_addr;
 }
 
 static void announce(struct stream_link *link, const char *dev, const char *hello) {
@@ -360,6 +386,27 @@ static void poll_client(struct stream_server *s, int64_t now) {
     else if (s->received == sizeof(s->line) - 1) close_client(s);
 }
 
+static void listen_refresh(struct stream_server *s, int64_t now) {
+    if (now >= s->next_check) {
+        /* The DHCP lease appears ~0.4 s after the USB link: until the direct listener is
+         * open, look every 200 ms instead of every second, so the phone finds us sooner. */
+        s->next_check = now + (s->direct.listener < 0 ? 200 : 1000);
+        maybe_open(&s->tether, STREAM_INTERFACE, 0);
+        maybe_open(&s->direct, DIRECT_INTERFACE, 1);
+        maybe_open_loop(&s->loop);
+    }
+}
+
+int stream_pending(struct stream_server *s, int64_t now) {
+    listen_refresh(s, now);
+    struct pollfd p[3];
+    int n = 0;
+    if (s->tether.listener >= 0) p[n++] = (struct pollfd){.fd = s->tether.listener, .events = POLLIN};
+    if (s->direct.listener >= 0) p[n++] = (struct pollfd){.fd = s->direct.listener, .events = POLLIN};
+    if (s->loop.listener >= 0) p[n++] = (struct pollfd){.fd = s->loop.listener, .events = POLLIN};
+    return n > 0 && poll(p, (nfds_t)n, 0) > 0;
+}
+
 void stream_tick(struct stream_server *s, int64_t now) {
     if (s->player > 0) {
         struct stream_status pending;
@@ -395,16 +442,11 @@ void stream_tick(struct stream_server *s, int64_t now) {
             if (s->stop_deadline && now > s->stop_deadline) kill(s->player, SIGKILL);
         }
     }
-    if (now >= s->next_check) {
-        /* The DHCP lease appears ~0.4 s after the USB link: until the direct listener is
-         * open, look every 200 ms instead of every second, so the phone finds us sooner. */
-        s->next_check = now + (s->direct.listener < 0 ? 200 : 1000);
-        maybe_open(&s->tether, STREAM_INTERFACE, 0);
-        maybe_open(&s->direct, DIRECT_INTERFACE, 1);
-    }
+    listen_refresh(s, now);
     if (s->player > 0 && s->status.phase == STREAM_PAUSED &&
         (s->tether.listener < 0 || s->player_peer.s_addr != s->tether.peer.s_addr) &&
-        (s->direct.listener < 0 || s->player_peer.s_addr != s->direct.peer.s_addr))
+        (s->direct.listener < 0 || s->player_peer.s_addr != s->direct.peer.s_addr) &&
+        (s->loop.listener < 0 || s->player_peer.s_addr != s->loop.peer.s_addr))
         request_stop(s, now);
     if (now >= s->next_beacon) {
         s->next_beacon = now + 1000;
@@ -413,6 +455,7 @@ void stream_tick(struct stream_server *s, int64_t now) {
     }
     accept_client(s, &s->tether, now);
     accept_client(s, &s->direct, now);
+    accept_client(s, &s->loop, now);
     poll_client(s, now);
 }
 
@@ -420,6 +463,7 @@ void stream_close(struct stream_server *s) {
     close_client(s);
     close_listener(&s->tether);
     close_listener(&s->direct);
+    close_listener(&s->loop);
     if (s->player > 0) {
         kill(s->player, SIGTERM);
         close(s->control);

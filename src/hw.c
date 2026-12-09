@@ -716,10 +716,49 @@ static void toggle_key(const char *key, int def) {
     conf_set(key, conf_get(key, def) != 0 ? "0" : "1");
 }
 
+/* USB Tunnel (xreal-xbulk): an extra raw USB bulk interface that XREAL Stream uses instead of
+ * the USB network when it is there. Off by default; the stock network path is always kept.
+ * Switching re-binds the USB gadget (a 1-2 s reconnect); the scripts roll back on failure. */
+#define XBULK_DIR "/usrdata/opt/xbulk"
+int hw_internet_tunnel(void) {
+    return conf_get("usb_tunnel", 0) != 0 && conf_get("internet_tunnel", 0) != 0 &&
+           access(XBULK_DIR "/libxtun.so", R_OK) == 0;
+}
+
+/* runs a script detached (double fork, own session): the launcher never waits on it */
+static void run_detached(const char *script, const char *arg) {
+    if (access(script, X_OK) != 0) return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        setsid();
+        if (fork() == 0) {
+            execl("/bin/sh", "sh", script, arg, (char *)NULL);
+            _exit(127);
+        }
+        _exit(0);
+    }
+    if (pid > 0) (void)waitpid(pid, NULL, 0);
+}
+
+/* "Internet via Tunnel" for the whole system: libxtun.so via /etc/ld.so.preload (RAM-only
+ * bind mount, see xbulk-preload.sh); processes started from now on */
+static void hw_preload_apply(void) {
+    run_detached(XBULK_DIR "/xbulk-preload.sh", hw_internet_tunnel() ? "on" : "off");
+}
+
+void hw_tunnel_apply(void) {
+    int on = conf_get("usb_tunnel", 0) != 0;
+    const char *script = on ? XBULK_DIR "/xbulk-up.sh" : XBULK_DIR "/xbulk-down.sh";
+    if (on || access("/sys/kernel/config/usb_gadget/g0/configs/b.1/f_xbulk", F_OK) == 0)
+        run_detached(script, NULL);
+    hw_preload_apply();
+}
+
 /* settings rows: 0-2 bars (hw), 3-5 switches, 6-7 bars (DP 3DoF), 8-11 switches (DP Profile / HDR /
- * Auto Brightness / Color Tone); id 12 = DP-menu-only +/- keys switch */
-#define SET_ROWS 12
-#define ROW_IS_SWITCH(r) (((r) >= 3 && (r) <= 5) || ((r) >= 8 && (r) <= 11))
+ * Auto Brightness / Color Tone), 12-13 switches (USB Tunnel / Internet via Tunnel);
+ * id 14 = DP-menu-only +/- keys switch */
+#define SET_ROWS 14
+#define ROW_IS_SWITCH(r) (((r) >= 3 && (r) <= 5) || ((r) >= 8 && (r) <= 13))
 static const char *const k_tone_names[3] = {"FACTORY", "COOL", "COLD"};
 #define TAU_MIN 0.3
 #define TAU_MAX 3.0
@@ -756,6 +795,12 @@ static void row_toggle(int row) {
         snprintf(v, sizeof(v), "%d", t);
         conf_set("color_tone", v);
     } else if (row == 12) {
+        toggle_key("usb_tunnel", 0);
+        hw_tunnel_apply();
+    } else if (row == 13) {
+        toggle_key("internet_tunnel", 0);   /* used for apps started from now on */
+        hw_preload_apply();
+    } else if (row == 14) {
         toggle_key("dp_keys_zoom", 1);
     }
 }
@@ -779,7 +824,8 @@ static void draw_settings(struct osd *d, int row, int editing) {
 
     const char *labels[SET_ROWS] = {"Brightness", "Lens Dimming", "Global Volume", "Pilot Autostart",
                                     "DP at Boot", "3DoF Mode", "Follow Smooth", "Screen Distance",
-                                    "Display Profile", "HDR Boost", "Auto Brightness", "Color Tone"};
+                                    "Display Profile", "HDR Boost", "Auto Brightness", "Color Tone",
+                                    "USB Tunnel", "Internet via Tunnel"};
     char val_str[SET_ROWS][24];
     int pct[SET_ROWS] = {0};
 
@@ -816,6 +862,8 @@ static void draw_settings(struct osd *d, int row, int editing) {
         if (t < 0 || t > 2) t = 0;
         snprintf(val_str[11], sizeof(val_str[11]), "%s", k_tone_names[t]);
     }
+    snprintf(val_str[12], sizeof(val_str[12]), "%s", conf_get("usb_tunnel", 0) != 0 ? "ON" : "OFF");
+    snprintf(val_str[13], sizeof(val_str[13]), "%s", conf_get("internet_tunnel", 0) != 0 ? "ON" : "OFF");
 
     int top = py + title_h + 20;
     for (int i = 0; i < SET_ROWS; i++) {
@@ -950,8 +998,8 @@ void settings_screen(struct osd *d, int kfd, int menu_key) {
 /* ----------------------------------------------------- DP overlay quick menu */
 
 #define DP_ROWS 11
-/* Maps DP quick menu rows -> settings row indices (-1 = Exit to Launcher, 12 = +/- Keys, 11 = Color Tone) */
-static const int k_dp_map[DP_ROWS] = {8, 9, 5, 6, 7, 12, 0, 10, 1, 11, -1};
+/* Maps DP quick menu rows -> settings row indices (-1 = Exit to Launcher, 14 = +/- Keys, 11 = Color Tone) */
+static const int k_dp_map[DP_ROWS] = {8, 9, 5, 6, 7, 14, 0, 10, 1, 11, -1};
 
 static void draw_dp_menu(struct osd *d, int row, int editing) {
     osd_dim_alpha(d, 0x98); /* smooth dark veil over live DP so the menu blends cleanly */
@@ -1011,7 +1059,7 @@ static void draw_dp_menu(struct osd *d, int row, int editing) {
     for (int i = 0; i < DP_ROWS; i++) {
         int y = top + i * row_h;
         int sr = k_dp_map[i];
-        int is_sw = (sr == 12) || ROW_IS_SWITCH(sr);
+        int is_sw = (sr == 14) || ROW_IS_SWITCH(sr);
         if (i == row) {
             if (editing) osd_box(d, px + 14, y, pw - 28, row_h - 6, 36, 78, 118);
             else osd_fill(d, px + 14, y, pw - 28, row_h - 6, 54);
@@ -1063,7 +1111,7 @@ int dp_menu_screen(int kfd, int menu_key) {
                     else if (ev.value == 0) {
                         if (mode_down_at && hw_now_ms() - mode_down_at < HOLD_REBOOT_MS) {
                             if (sr < 0) { want_launcher = 1; goto done; }
-                            if (sr == 12 || ROW_IS_SWITCH(sr)) row_toggle(sr);
+                            if (sr == 14 || ROW_IS_SWITCH(sr)) row_toggle(sr);
                             else editing = !editing;
                             dirty = 1;
                         }
@@ -1102,7 +1150,7 @@ int dp_menu_screen(int kfd, int menu_key) {
             if (taps >= 2) break;
             int sr = k_dp_map[row];
             if (sr < 0) { want_launcher = 1; break; }
-            if (sr == 12 || ROW_IS_SWITCH(sr)) row_toggle(sr);
+            if (sr == 14 || ROW_IS_SWITCH(sr)) row_toggle(sr);
             else editing = !editing;
             dirty = 1;
         }
