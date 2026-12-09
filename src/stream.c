@@ -3,6 +3,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <poll.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -385,6 +386,27 @@ static void poll_client(struct stream_server *s, int64_t now) {
     else if (s->received == sizeof(s->line) - 1) close_client(s);
 }
 
+static void listen_refresh(struct stream_server *s, int64_t now) {
+    if (now >= s->next_check) {
+        /* The DHCP lease appears ~0.4 s after the USB link: until the direct listener is
+         * open, look every 200 ms instead of every second, so the phone finds us sooner. */
+        s->next_check = now + (s->direct.listener < 0 ? 200 : 1000);
+        maybe_open(&s->tether, STREAM_INTERFACE, 0);
+        maybe_open(&s->direct, DIRECT_INTERFACE, 1);
+        maybe_open_loop(&s->loop);
+    }
+}
+
+int stream_pending(struct stream_server *s, int64_t now) {
+    listen_refresh(s, now);
+    struct pollfd p[3];
+    int n = 0;
+    if (s->tether.listener >= 0) p[n++] = (struct pollfd){.fd = s->tether.listener, .events = POLLIN};
+    if (s->direct.listener >= 0) p[n++] = (struct pollfd){.fd = s->direct.listener, .events = POLLIN};
+    if (s->loop.listener >= 0) p[n++] = (struct pollfd){.fd = s->loop.listener, .events = POLLIN};
+    return n > 0 && poll(p, (nfds_t)n, 0) > 0;
+}
+
 void stream_tick(struct stream_server *s, int64_t now) {
     if (s->player > 0) {
         struct stream_status pending;
@@ -420,14 +442,7 @@ void stream_tick(struct stream_server *s, int64_t now) {
             if (s->stop_deadline && now > s->stop_deadline) kill(s->player, SIGKILL);
         }
     }
-    if (now >= s->next_check) {
-        /* The DHCP lease appears ~0.4 s after the USB link: until the direct listener is
-         * open, look every 200 ms instead of every second, so the phone finds us sooner. */
-        s->next_check = now + (s->direct.listener < 0 ? 200 : 1000);
-        maybe_open(&s->tether, STREAM_INTERFACE, 0);
-        maybe_open(&s->direct, DIRECT_INTERFACE, 1);
-        maybe_open_loop(&s->loop);
-    }
+    listen_refresh(s, now);
     if (s->player > 0 && s->status.phase == STREAM_PAUSED &&
         (s->tether.listener < 0 || s->player_peer.s_addr != s->tether.peer.s_addr) &&
         (s->direct.listener < 0 || s->player_peer.s_addr != s->direct.peer.s_addr) &&

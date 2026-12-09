@@ -43,6 +43,8 @@ struct stream_server {
     int audio_count, audio_ready;
 };
 
+/* the phone is knocking (a control connection waits): menus close so the main loop serves it */
+int stream_pending(struct stream_server *s, int64_t now);
 void stream_tick(struct stream_server *server, int64_t now);
 void stream_close(struct stream_server *server);
 

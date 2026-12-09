@@ -713,6 +713,8 @@ static int rc_udp_open(void) {
 
 static void reboot_now(void);
 
+static struct stream_server *g_stream;   /* the menu hands the screen back when the phone calls */
+
 static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, int *selected) {
     int cursor = *selected;
     if (cursor >= count) cursor = 0;
@@ -735,6 +737,11 @@ static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, 
         int ready = poll(pfds, (nfds_t)nfds, 60);
         int64_t now = now_ms();
         hw_proximity_tick(now, g_pilot_unloaded);
+        if (g_stream && stream_pending(g_stream, now)) {
+            log_msg("menu: XREAL Stream is calling -> closing the menu");
+            ret = MENU_CLOSED;
+            break;
+        }
         {
             int tcnt = 0;
             char tside = 0;
@@ -1290,6 +1297,7 @@ int main(int argc, char **argv) {
         .tether.listener = -1, .direct.listener = -1, .loop.listener = -1,
         .client = -1, .control = -1, .status_fd = -1,
     };
+    g_stream = &stream;
     hw_tunnel_apply();   /* USB Tunnel setting (off by default): bring xbulk up after a restart */
     int64_t first_tap = 0;
     int64_t last_tap = 0;
