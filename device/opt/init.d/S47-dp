@@ -23,6 +23,6 @@ dpb=$(sed -n 's/^dp_at_boot=\([0-9]\).*/\1/p' "$C" 2>/dev/null | tail -1)
     while [ "$(cut -d. -f1 /proc/uptime)" -lt 6 ]; do sleep 1; done
     pidof dpgdc >/dev/null 2>&1 && exit 0
     cd /tmp && DP0=$DP0 OWNER=1 CBMODE=1 CBEV1=1 HOLD=3 TMO=500 SECS=0 \
-        exec "$V/dpgdc" > "$V/dpgdc.log" 2>&1
+        exec "$V/dpgdc" > "$V/log/dpgdc.log" 2>&1   # var/log is RAM (rc.unslung)
 ) &
 exit 0
