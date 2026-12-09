@@ -1,12 +1,21 @@
-/* xreal_audio_shim.so - LD_PRELOAD for audio_service: turns its WAV player into a stream sink.
+/* xreal_audio_shim.so - LD_PRELOAD for audio_service: a PCM sink with no file behind it.
  *
- * audio_service plays a WAV file by reading it in ~60 ms steps while it plays. For the files
- * of the live stream (/tmp/xreal-live*.wav, written in real time by xreal_audiod) a read at
- * the end of the file waits up to 40 ms for more data and then returns SILENCE without moving
- * the file position, instead of EOF (EOF made audio_service loop its last chunk forever).
- * audio_service never blocks, so its mixer keeps running (host/phone USB audio stays alive)
- * whether xreal_audiod writes or not. Data already played is punched out of the tmpfs file,
- * so the endless stream does not use up RAM. /tmp/xreal-live.eof lets a stream end normally.
+ * The firmware plays audio only through NRAudioPlayWavFile(path) -> libaudio.so, which
+ * opens the path, parses a WAV header and then reads PCM in ~60 ms steps. There is no
+ * ALSA playback device in the system (the only card is the UAC1 gadget), so a path is the
+ * only handle the vendor stack accepts.
+ *
+ * This shim accepts the handle but has no file behind it:
+ *   open("/tmp/xreal-live*.wav") -> an anonymous memfd (no inode, no tmpfs, no pages,
+ *                                   never written) plus a connection to xreal_audiod's
+ *                                   pull socket;
+ *   read()                       -> the 44-byte WAV header from a constant, then PCM asked
+ *                                   from xreal_audiod on demand; silence if it has nothing,
+ *                                   because audio_service must never block;
+ *   lseek()                      -> the virtual position of that stream.
+ *
+ * Nothing lands in /tmp, there are no punch-holes and no declared-size bookkeeping:
+ * the reader pulls, so the writer cannot run ahead or drift behind - there is no pacing.
  *
  * Freestanding: raw syscalls only, no libc calls, so it cannot disturb audio_service. */
 typedef long i64;
@@ -23,107 +32,180 @@ static inline i64 sc6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
     __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory");
     return x0;
 }
-#define SYS_fallocate 47
-#define SYS_openat 56
-#define SYS_close 57
-#define SYS_lseek 62
-#define SYS_read 63
-#define SYS_readlinkat 78
-#define SYS_newfstatat 79
-#define SYS_nanosleep 101
+static inline i64 sc3(i64 n, i64 a, i64 b, i64 c) { return sc6(n, a, b, c, 0, 0, 0); }
+
+#define SYS_ppoll     73
+#define SYS_read      63
+#define SYS_write     64
+#define SYS_close     57
+#define SYS_lseek     62
+#define SYS_openat    56
+#define SYS_socket    198
+#define SYS_connect   203
+#define SYS_memfd     279
+#define SYS_ftruncate 46
+
+#define AF_UNIX  1
 #define AT_FDCWD -100
-#define O_RDWR 2
-#define FALLOC_FL_KEEP_SIZE 1
-#define FALLOC_FL_PUNCH_HOLE 2
 
-static const char PREFIX[] = "/tmp/xreal-live";
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
 
-static int is_live(int fd, char *path, int cap) {
-    char proc[32] = "/proc/self/fd/";
-    int i = 14, n = fd, digits[12], k = 0;
-    if (fd < 0) return 0;
-    do { digits[k++] = n % 10; n /= 10; } while (n && k < 11);
-    while (k) proc[i++] = (char)('0' + digits[--k]);
-    proc[i] = 0;
-    i64 len = sc6(SYS_readlinkat, AT_FDCWD, (i64)proc, (i64)path, cap - 1, 0, 0);
-    if (len < (i64)(sizeof(PREFIX) - 1)) return 0;
-    path[len] = 0;
-    for (i = 0; PREFIX[i]; i++) if (path[i] != PREFIX[i]) return 0;
+#define PULL_PATH   "/tmp/xreal-audiod.pull.sock"
+#define LIVE_PREFIX "/tmp/xreal-live"
+#define DECLARED    0x7FFF0000u      /* what the header claims: ~93 min of PCM */
+#define RATE        48000
+#define FRAME       8                /* stereo s32le */
+#define MAX_CTX     4
+
+struct sockaddr_un_ { unsigned short family; char path[108]; };
+
+struct ctx {
+    int used;
+    int fd;      /* the memfd handed to libaudio */
+    int sock;    /* pull connection to xreal_audiod, -1 if it is not running */
+    i64 pos;     /* virtual read position */
+};
+static struct ctx ctxs[MAX_CTX];
+
+static const unsigned char HEADER[44] = {
+    'R','I','F','F', (unsigned char)((DECLARED + 36) & 0xff), (unsigned char)(((DECLARED + 36) >> 8) & 0xff),
+    (unsigned char)(((DECLARED + 36) >> 16) & 0xff), (unsigned char)(((DECLARED + 36) >> 24) & 0xff),
+    'W','A','V','E','f','m','t',' ', 16,0,0,0, 1,0, 2,0,
+    (unsigned char)(RATE & 0xff), (unsigned char)((RATE >> 8) & 0xff),
+    (unsigned char)((RATE >> 16) & 0xff), (unsigned char)((RATE >> 24) & 0xff),
+    (unsigned char)((RATE * FRAME) & 0xff), (unsigned char)(((RATE * FRAME) >> 8) & 0xff),
+    (unsigned char)(((RATE * FRAME) >> 16) & 0xff), (unsigned char)(((RATE * FRAME) >> 24) & 0xff),
+    (unsigned char)FRAME, 0, 32, 0,
+    'd','a','t','a',
+    (unsigned char)(DECLARED & 0xff), (unsigned char)((DECLARED >> 8) & 0xff),
+    (unsigned char)((DECLARED >> 16) & 0xff), (unsigned char)((DECLARED >> 24) & 0xff),
+};
+
+static int starts_with(const char *s, const char *p) {
+    int i = 0;
+    for (; p[i]; i++) if (s[i] != p[i]) return 0;
     return 1;
 }
 
-/* xreal_audiod asks to drop what is behind when audio_service has fallen behind:
- * /tmp/xreal-live.skip holds a file offset; reads below it jump there. */
-static i64 skip_offset(void) {
-    char buf[24];
-    i64 fd = sc6(SYS_openat, AT_FDCWD, (i64)"/tmp/xreal-live.skip", 0 /* O_RDONLY */, 0, 0, 0);
-    if (fd < 0) return 0;
-    i64 n = sc6(SYS_read, fd, (i64)buf, sizeof(buf) - 1, 0, 0, 0);
-    sc6(SYS_close, fd, 0, 0, 0, 0, 0);
-    i64 v = 0;
-    for (i64 i = 0; i < n && buf[i] >= '0' && buf[i] <= '9'; i++) v = v * 10 + (buf[i] - '0');
-    return v;
+static struct ctx *ctx_of(int fd) {
+    for (int i = 0; i < MAX_CTX; i++) if (ctxs[i].used && ctxs[i].fd == fd) return &ctxs[i];
+    return 0;
 }
 
-static int eof_requested(void) {
-    char st[128];
-    return sc6(SYS_newfstatat, AT_FDCWD, (i64)"/tmp/xreal-live.eof", (i64)st, 0, 0, 0) == 0;
-}
-
-static void nap_ms(int ms) {
-    i64 ts[2] = {0, (i64)ms * 1000000};
-    sc6(SYS_nanosleep, (i64)ts, 0, 0, 0, 0, 0);
-}
-
-/* release the tmpfs pages already played (keeps the last 512 KB) */
-static void punch(const char *path, i64 pos) {
-    static i64 punched;
-    static char last[96];
-    int same = 1;
-    for (int i = 0; i < 95 && (path[i] || last[i]); i++) if (path[i] != last[i]) { same = 0; break; }
-    if (!same) {
-        punched = 0;
-        int i = 0;
-        for (; path[i] && i < 95; i++) last[i] = path[i];
-        last[i] = 0;
+static int pull_connect(void) {
+    i64 s = sc3(SYS_socket, AF_UNIX, 1 /* SOCK_STREAM */, 0);
+    if (s < 0) return -1;
+    struct sockaddr_un_ addr;
+    addr.family = AF_UNIX;
+    int i = 0;
+    for (; PULL_PATH[i] && i < 107; i++) addr.path[i] = PULL_PATH[i];
+    for (; i < 108; i++) addr.path[i] = 0;
+    if (sc3(SYS_connect, s, (i64)&addr, sizeof(addr)) != 0) {
+        sc3(SYS_close, s, 0, 0);
+        return -1;
     }
-    i64 upto = (pos - 512 * 1024) & ~4095L;
-    if (upto - punched < 1024 * 1024) return;
-    i64 fd = sc6(SYS_openat, AT_FDCWD, (i64)path, O_RDWR, 0, 0, 0);
-    if (fd < 0) return;
-    if (sc6(SYS_fallocate, fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, punched, upto - punched, 0, 0) == 0)
-        punched = upto;
-    sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+    return (int)s;
+}
+
+static int open_live(void) {
+    i64 m = sc3(SYS_memfd, (i64)"xreal-live", 0, 0);
+    if (m < 0) return -1;
+    sc3(SYS_ftruncate, m, (i64)DECLARED, 0);   /* sparse; we never write to it, reads are served below */
+    int sock = pull_connect();
+    for (int i = 0; i < MAX_CTX; i++) {
+        if (!ctxs[i].used) {
+            ctxs[i].used = 1;
+            ctxs[i].fd = (int)m;
+            ctxs[i].sock = sock;
+            ctxs[i].pos = 0;
+            return (int)m;
+        }
+    }
+    sc3(SYS_close, m, 0, 0);
+    if (sock >= 0) sc3(SYS_close, sock, 0, 0);
+    return -1;
+}
+
+/* ask xreal_audiod for n bytes of PCM; 0 when it has nothing (silence follows) */
+static i64 pull_read(struct ctx *c, unsigned char *buf, i64 n) {
+    if (c->sock < 0) return 0;
+    unsigned char req[4];
+    u64 want = (u64)n;
+    req[0] = (unsigned char)(want & 0xff);
+    req[1] = (unsigned char)((want >> 8) & 0xff);
+    req[2] = (unsigned char)((want >> 16) & 0xff);
+    req[3] = (unsigned char)((want >> 24) & 0xff);
+    if (sc3(SYS_write, c->sock, (i64)req, 4) != 4) { sc3(SYS_close, c->sock, 0, 0); c->sock = -1; return 0; }
+    i64 got = 0;
+    for (int tries = 0; got < (i64)want && tries < 4; tries++) {
+        struct { int fd; short events; short revents; } p = {c->sock, 1 /* POLLIN */, 0};
+        i64 ts[2] = {0, 10 * 1000000};          /* 10 ms per wait, 40 ms in total */
+        if (sc3(SYS_ppoll, (i64)&p, 1, (i64)ts) <= 0) continue;
+        i64 k = sc3(SYS_read, c->sock, (i64)(buf + got), (i64)want - got);
+        if (k <= 0) { sc3(SYS_close, c->sock, 0, 0); c->sock = -1; break; }
+        got += k;
+    }
+    return got;
 }
 
 __attribute__((visibility("default"))) i64 read(int fd, void *buf, u64 count) {
-    if (count >= 4096) {                      /* audio chunk reads: honour a skip request */
-        char lp[96];
-        if (is_live(fd, lp, sizeof(lp))) {
-            i64 want = skip_offset(), pos = sc6(SYS_lseek, fd, 0, 1, 0, 0, 0);
-            if (want > pos && pos >= 44) sc6(SYS_lseek, fd, want, 0, 0, 0, 0);
-        }
+    struct ctx *c = ctx_of(fd);
+    if (!c) return sc3(SYS_read, fd, (i64)buf, (i64)count);
+    i64 want = (i64)count, done = 0;
+    unsigned char *out = (unsigned char *)buf;
+    if (c->pos < 44) {                       /* the WAV header the vendor parser expects */
+        i64 h = 44 - c->pos;
+        if (h > want) h = want;
+        for (i64 i = 0; i < h; i++) out[i] = HEADER[c->pos + i];
+        c->pos += h;
+        done = h;
     }
-    i64 r = sc6(SYS_read, fd, (i64)buf, (i64)count, 0, 0, 0);
-    if (r != 0 || count == 0) {
-        if (r >= 4096) {                /* audio chunk sized reads only: cheap filter */
-            char path[96];
-            if (is_live(fd, path, sizeof(path))) punch(path, sc6(SYS_lseek, fd, 0, 1, 0, 0, 0));
-        }
-        return r;
+    if (done < want) {
+        i64 got = pull_read(c, out + done, want - done);
+        if (got > 0) done += got;
     }
-    char path[96];
-    if (!is_live(fd, path, sizeof(path))) return 0;
-    /* end of the live file: wait briefly for the writer, then hand out silence */
-    if (eof_requested()) return 0;
-    for (int waited = 0; waited < 40; waited += 3) {
-        nap_ms(3);
-        r = sc6(SYS_read, fd, (i64)buf, (i64)count, 0, 0, 0);
-        if (r != 0) return r;
+    if (done < want) {                      /* nothing from the daemon: silence, never a stall */
+        for (i64 i = done; i < want; i++) out[i] = 0;
+        done = want;
     }
-    u64 n = count > 32768 ? 32768 : count;       /* ~85 ms of silence, position unchanged */
-    n &= ~7UL;
-    if (!n) n = count;
-    for (u64 i = 0; i < n; i++) ((char *)buf)[i] = 0;
-    return (i64)n;
+    c->pos += done;
+    return done;
+}
+
+__attribute__((visibility("default"))) i64 lseek(int fd, i64 off, int whence) {
+    struct ctx *c = ctx_of(fd);
+    if (!c) return sc3(SYS_lseek, fd, off, whence);
+    i64 base = whence == SEEK_SET ? 0 : (whence == SEEK_CUR ? c->pos : (i64)DECLARED + 44);
+    if (base + off < 0) return -1;
+    c->pos = base + off;
+    return c->pos;
+}
+
+__attribute__((visibility("default"))) int close(int fd) {
+    struct ctx *c = ctx_of(fd);
+    if (c) {
+        if (c->sock >= 0) sc3(SYS_close, c->sock, 0, 0);
+        c->used = 0;
+        c->sock = -1;
+    }
+    return (int)sc3(SYS_close, fd, 0, 0);
+}
+
+static int open_maybe_live(const char *path) {
+    if (!path || !starts_with(path, LIVE_PREFIX)) return -2;
+    return open_live();
+}
+
+__attribute__((visibility("default"))) int open(const char *path, int flags, ...) {
+    int r = open_maybe_live(path);
+    if (r != -2) return r;
+    return (int)sc6(SYS_openat, AT_FDCWD, (i64)path, flags, 0644, 0, 0);
+}
+
+__attribute__((visibility("default"))) int openat(int dfd, const char *path, int flags, ...) {
+    int r = open_maybe_live(path);
+    if (r != -2) return r;
+    return (int)sc6(SYS_openat, dfd, (i64)path, flags, 0644, 0, 0);
 }

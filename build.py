@@ -55,7 +55,7 @@ __attribute__((naked)) void _start(void) {
 SOURCES = ['main.c', 'osd.c', 'keys.c', 'menu.c', 'stream.c', 'portal.c', 'keyboard.c', 'hw.c']
 MOUSE_SOURCES = ['xrealmouse.c']
 VBTOOL_SOURCES = ['vbtool.c']
-AUDIOD_SOURCES = ['audio/xreal_audiod.c']
+AUDIOD_SOURCES = ['audio/audiod_pull.c']
 TIMESYNC_SOURCES = ['timesync.c']
 ALS_SOURCES = ['xreal_als.c']
 
