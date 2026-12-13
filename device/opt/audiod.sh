@@ -107,7 +107,7 @@ while [ ! -e "$B/audiod.off" ]; do
     # /etc/services/audio_service/run); restarted if it ever exits
     if [ -x "$B/bin/xreal_audiod" ] && [ -n "$pid" ] && ! pidof xreal_audiod > /dev/null 2>&1 &&
        grep -q xreal_audio_shim /proc/$pid/maps 2>/dev/null; then
-        LD_LIBRARY_PATH=/lib:/usr/lib:/usrdata/pilot/bin "$B/bin/xreal_audiod" >> "$B/var/log/xreal-audiod.log" 2>&1 &
+        LD_LIBRARY_PATH=/lib:/usr/lib:/usrdata/pilot/bin "$B/bin/xreal_audiod" >> "$( [ -e "$B/audiod.log.on" ] && echo "$B/var/log/xreal-audiod.log" || echo /dev/null )" 2>&1 &
         log "xreal_audiod запущен"
     fi
 

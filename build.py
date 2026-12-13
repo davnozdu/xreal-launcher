@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent
 
 STUBS = [
     ('libc.so.6', 'GLIBC_2.17', [
-        '__libc_start_main', 'printf', 'puts', 'fflush', 'stdout', 'fopen', 'fclose', 'fgets',
+        'syscall', '__libc_start_main', 'printf', 'puts', 'fflush', 'stdout', 'fopen', 'fclose', 'fgets',
         'snprintf', 'vsnprintf', 'strtol', 'strtod', 'strcmp', 'strncmp', 'strncpy', 'strchr', 'strrchr', 'strtok_r', 'strlen',
         'memcpy', 'memset', 'malloc', 'calloc', 'realloc', 'free', 'setenv', 'getenv', 'ftruncate', '__isoc99_fscanf',
         'open', 'read', 'write', 'close', 'fcntl', 'ioctl', 'mkdir', 'unlink', 'pipe', 'dup', 'dup2', 'access', 'mmap', 'munmap',
@@ -123,6 +123,11 @@ def main():
         if args.target in ('audiod', 'all'):
             out = args.output if (args.output and args.target == 'audiod') else ROOT / 'dist/xreal_audiod'
             build_binary(args.clang, args.sysroot, stubs, crt, AUDIOD_SOURCES, out)
+            subprocess.run([args.clang, '--target=aarch64-linux-gnu', '-shared', '-nostdlib',
+                            '-O2', '-fPIC', '-fuse-ld=lld', '-Wall', '-Wextra', '-Werror',
+                            '-isystem', f'{args.sysroot}/include', '-Wl,-soname,xreal_audio_shim.so',
+                            str(ROOT / 'src/audio/shim.c'), '-o', str(out.with_name('xreal_audio_shim.so'))],
+                           check=True)
         if args.target in ('timesync', 'all'):
             out = args.output if (args.output and args.target == 'timesync') else ROOT / 'dist/xreal_timesync'
             build_binary(args.clang, args.sysroot, stubs, crt, TIMESYNC_SOURCES, out)

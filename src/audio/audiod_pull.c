@@ -1,15 +1,6 @@
-/* xreal_audiod - PCM mixer for the glasses speakers, pulled by audio_service, no files.
- *
- * The firmware has no ALSA playback device: the only card is the UAC1 gadget, and sound
- * reaches the speakers through libaudio.so, whose playback API is a WAV *path*. That
- * forced an endless tmpfs file with a declared size, punch-holes and a skip file to keep
- * a reader in step with the writers.
- *
- * Now the direction is reversed: xreal_audio_shim.so (preloaded into audio_service) opens
- * a path that does not exist, and every read() it makes asks *this* daemon for exactly the
- * bytes audio_service wants (request: u32 little-endian length; answer: that many bytes of
- * s32le stereo 48 kHz PCM). The reader pulls, so there is no pacing to drift, no file and
- * no cleanup of played pages: nothing is stored anywhere.
+/* audio_service clocks the mix in 60 ms blocks via the preload shim.
+ * libaudio validates a path, so we expose a sparse memfd with a WAV header.
+ * All PCM travels over sockets. Never write sample data into the memfd.
  *
  * Producers keep the old interface:
  *   /tmp/xreal-audiod.sock      one player, raw s32le stereo 48 kHz PCM (a reconnect seeks)
@@ -19,6 +10,9 @@
  * No producer -> silence. audio_service never waits longer than its own read loop.
  */
 #define _GNU_SOURCE
+#include <signal.h>
+#include <sys/syscall.h>
+#include <sys/time.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -41,18 +35,11 @@
 #define FRAME 8                     /* stereo s32le */
 #define BPS (RATE * FRAME)          /* 384000 bytes per second */
 #define RING_BYTES (BPS * 2)        /* 2 s cache for the player stream */
-#define RING_HIGH (BPS * 1)         /* the ring *is* the lead now: read up to 1 s ahead */
+#define RING_HIGH (BPS * 120 / 1000)
 #define MIX_RING_HIGH (BPS * 3 / 2) /* each mix channel may run 1.5 s ahead */
 #define MAX_REQ 65536
-/* The vendor player in audio_service only starts reading when libaudio is told to play a
- * path (NRAudioPlayWavFile -> audio2cmd IPC). The path itself need not exist: the shim
- * intercepts the open. One call covers DECLARED (~93 min); after that, or whenever
- * audio_service stops asking for data, we ask again with the next index. */
 #define DECLARED 0x7FFF0000u
-/* The player writes ~460 ms ahead of the video clock and expects the pipeline to hold
- * that much: keep the ring at the same level so A/V sync stays exactly as it was with
- * the old file lead. Until the ring is that full the reader gets silence. */
-#define PREFILL_MS 400
+#define PREFILL_MS 60
 #define PREFILL_BYTES (BPS * PREFILL_MS / 1000)
 
 struct sockaddr_un_ { unsigned short family; char path[108]; };
@@ -110,7 +97,7 @@ static size_t ring_take(uint8_t *out, size_t n) {
 }
 
 static int ring_fill(int fd) {
-    size_t space = RING_BYTES - ring_n;
+    size_t space = ring_n < RING_HIGH ? RING_HIGH - ring_n : 0;
     if (!space) { errno = EAGAIN; return -1; }   /* full is not the end of the stream */
     size_t w = (ring_r + ring_n) % RING_BYTES;
     size_t chunk = RING_BYTES - w;
@@ -175,31 +162,29 @@ static void put_le(uint8_t *p, uint32_t v) { p[0] = v; p[1] = v >> 8; p[2] = v >
  * shim is not loaded), so the name has to exist. It holds nothing but a WAV header that
  * declares ~93 min of PCM: no audio byte is ever written here, audio_service's shim serves
  * every read from memory. */
-static void write_header(const char *path) {
+static int write_header(int fd) {
     uint8_t h[44];
     memcpy(h, "RIFF", 4); put_le(h + 4, DECLARED + 36); memcpy(h + 8, "WAVEfmt ", 8);
     put_le(h + 16, 16); h[20] = 1; h[21] = 0; h[22] = 2; h[23] = 0;      /* PCM, stereo */
     put_le(h + 24, RATE); put_le(h + 28, BPS); h[32] = FRAME; h[33] = 0; h[34] = 32; h[35] = 0;
     memcpy(h + 36, "data", 4); put_le(h + 40, DECLARED);
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) return;
-    write_all(fd, h, sizeof(h));
-    /* the reader stops when its position reaches the file size (it plays by size, not by
-     * EOF of our hook), so the stub is stretched to the declared length. On tmpfs this is
-     * sparse: no page is allocated until something is written, and nothing ever is. */
-    ftruncate(fd, (off_t)(DECLARED + 44));
-    close(fd);
+    if (write_all(fd, h, sizeof(h)) != 0) return -1;
+    return ftruncate(fd, (off_t)(DECLARED + 44));
 }
 
-/* tell audio_service (through libaudio's IPC) to start reading /tmp/xreal-live-<n>.wav;
- * the file is a header only, the shim answers every read */
 static int start_stream(void) {
+    static int current = -1;
     if (!play_wav) return -1;
+    int m = syscall(SYS_memfd_create, "xr-pcm", 1 /* MFD_CLOEXEC */);
+    if (m < 0) return -1;
+    if (write_header(m) != 0) { close(m); return -1; }
     char path[64];
-    snprintf(path, sizeof(path), "/tmp/xreal-live-%d.wav", stream_idx++);
-    write_header(path);
+    snprintf(path, sizeof(path), "/proc/%d/fd/%d", getpid(), m);
     int rc = play_wav(path);
-    say("play_wav index rc", stream_idx - 1, rc);
+    say("play_wav index rc", stream_idx++, rc);
+    if (rc) { close(m); return rc; }
+    if (current >= 0) close(current);
+    current = m;
     served = 0;
     return rc;
 }
@@ -236,30 +221,7 @@ static int send_main(const char *src, const char *sock_path) {
     return 0;
 }
 
-/* one request from the shim: exactly that many bytes, silence where there is no audio -
- * audio_service must always receive a full read. The player's stream is held back until
- * PREFILL_BYTES is buffered, which is the lead the old file-based design kept in front of
- * the reader; UI/mix channels play regardless. */
-/* audio_service reads as fast as we answer, so the daemon has to be the clock: with the
- * growing file the reader was paced by the bytes that existed. A leaky bucket at
- * 48 kHz*8 B lets it read in real time with a 250 ms burst. */
-static void pace(long long bytes) {
-    static int64_t last;
-    static long long tokens;
-    const long long cap = (long long)BPS / 4;
-    int64_t now = now_us();
-    if (!last) last = now;
-    while (bytes > 0) {
-        tokens += (now - last) * (long long)BPS / 1000000;
-        last = now;
-        if (tokens > cap) tokens = cap;
-        long long n = bytes < cap ? bytes : cap;
-        if (tokens >= n) { tokens -= n; bytes -= n; continue; }
-        usleep(2000);
-        now = now_us();
-    }
-}
-
+/* One complete hardware request, with silence for missing frames. */
 static int serve_pull(int fd, size_t count, int producer, int *started, long long *underrun) {
     static uint8_t out[MAX_REQ];
     static uint8_t mix_tmp[MAX_REQ];
@@ -268,9 +230,9 @@ static int serve_pull(int fd, size_t count, int producer, int *started, long lon
     size_t left = count;
     while (left) {
         size_t n = left < sizeof(out) ? left : sizeof(out);
-        pace((long long)n);
+        // hardware paced
         size_t got = 0;
-        if (*started || ring_n >= PREFILL_BYTES) {
+        if (*started || ring_n >= PREFILL_BYTES || (!producer && ring_n)) {
             *started = 1;
             got = ring_take(out, n);
         }
@@ -292,6 +254,7 @@ static int serve_pull(int fd, size_t count, int producer, int *started, long lon
 }
 
 int main(int argc, char **argv) {
+    signal(SIGPIPE,SIG_IGN);
     if (argc > 2 && !strcmp(argv[1], "--send")) return send_main(argv[2], SOCK_PATH);
     if (argc > 2 && !strcmp(argv[1], "--mix")) return send_main(argv[2], MIX_SOCK_PATH);
 
@@ -318,7 +281,10 @@ int main(int argc, char **argv) {
         if (e) { printf("[audiod] %s\n", e); fflush(stdout); }
     }
     last_pull = now_us();
-    start_stream();
+    /* A surviving shim reconnects after a daemon restart. Avoid opening
+     * another 93-minute stream if the old one is still being consumed. */
+    struct pollfd reconnect = {.fd = ls_pull, .events = POLLIN};
+    if (poll(&reconnect, 1, 200) <= 0 && start_stream() != 0) return 1;
 
     int client = -1;
     int pulls[MAX_PULL];
@@ -337,8 +303,8 @@ int main(int argc, char **argv) {
         p[nfds] = (struct pollfd){.fd = ls_push, .events = POLLIN}; i_push = nfds++;
         p[nfds] = (struct pollfd){.fd = ls_mix, .events = POLLIN};  i_mix = nfds++;
         p[nfds] = (struct pollfd){.fd = ls_pull, .events = POLLIN}; i_pull = nfds++;
-        if (client >= 0) {
-            p[nfds] = (struct pollfd){.fd = client, .events = ring_n < RING_HIGH ? POLLIN : 0};
+        if (client >= 0 && ring_n < RING_HIGH) {
+            p[nfds] = (struct pollfd){.fd = client, .events = POLLIN};
             i_cli = nfds++;
         }
         for (int i = 0; i < MAX_MIX; i++) {
@@ -365,8 +331,9 @@ int main(int argc, char **argv) {
             if (c >= 0) {
                 if (client >= 0) close(client);
                 client = c;
+                i_cli = -1; /* poll result belongs to previous producer */
                 ring_r = ring_n = 0;          /* new producer (or a seek) starts fresh */
-                started = 0;                  /* and rebuilds the 400 ms lead first */
+                started = 0;                  /* and rebuilds the 60 ms lead first */
                 say("producer connected", c, 0);
             }
         }
@@ -393,6 +360,8 @@ int main(int argc, char **argv) {
             if (c >= 0) {
                 int slot = -1;
                 for (int i = 0; i < MAX_PULL; i++) if (pulls[i] < 0) { slot = i; break; }
+                struct timeval timeout = {.tv_usec = 20000};
+                setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
                 if (slot < 0) { close(c); say("pull busy, rejected", c, MAX_PULL); }
                 else { pulls[slot] = c; req_have[slot] = 0; last_pull = now_us(); say("pull connected", slot, c); }
             }
@@ -444,10 +413,10 @@ int main(int argc, char **argv) {
             }
         }
         int64_t now = now_us();
-        if (client >= 0) {
+        if (client >= 0 || served > (long long)DECLARED - BPS * 60) {
             /* audio_service stopped asking (its stream ended, or it was restarted):
              * hand it a fresh path so the shim is opened again */
-            if (now - last_pull > 10000000 && served == 0) {
+            if (now - last_pull > 10000000) {
                 say("reader idle, re-arm", (long)((now - last_pull) / 1000), (long)stream_idx);
                 start_stream();
                 last_pull = now;
