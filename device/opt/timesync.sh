@@ -54,5 +54,5 @@ while true; do
         fi
         printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$result" >> "$LOG"
     fi
-    sleep 2
+    if [ -f "$SYNCED" ] && [ "$now" -lt "$next" ]; then sleep 60; else sleep 5; fi
 done

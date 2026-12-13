@@ -14,8 +14,13 @@ jobs:
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
-      - name: Build static nano + mc (Alpine arm64)
-        run: docker run --rm -v "$PWD:/w" -w /w arm64v8/alpine:3.20 sh tools/build-console-tools.sh
+      - name: Reuse the unchanged console bundle from 0.5.2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dist
+          gh release download v0.5.2 -p xreal-console-tools.tar.gz -D dist
+          echo "944db01cc2a0e3201580e43d2dddafbf255ffde34532ccd00aed6d108ff964ce  dist/xreal-console-tools.tar.gz" | sha256sum -c -
       - uses: actions/upload-artifact@v4
         with:
           name: xreal-console-tools

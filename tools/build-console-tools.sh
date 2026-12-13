@@ -14,7 +14,9 @@ apk add --no-cache build-base pkgconf curl xz perl ncurses-dev ncurses-static nc
     linux-headers >/dev/null
 mkdir -p /tmp/src "$STAGE" "$OUT"
 cd /tmp/src
-curl -fsSL "https://www.nano-editor.org/dist/v8/nano-$NANO.tar.xz" | tar xJ
+# GNU mirror first (nano-editor.org did not answer from GitHub runners), upstream second
+{ curl -fsSL --retry 3 --connect-timeout 20 "https://ftpmirror.gnu.org/nano/nano-$NANO.tar.xz" ||
+  curl -fsSL --retry 3 --connect-timeout 20 "https://www.nano-editor.org/dist/v8/nano-$NANO.tar.xz"; } | tar xJ
 curl -fsSL "https://ftp.osuosl.org/pub/midnightcommander/mc-$MC.tar.xz" | tar xJ
 
 cd "/tmp/src/nano-$NANO"
