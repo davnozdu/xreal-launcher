@@ -1,5 +1,7 @@
 # xreal-launcher
 
+[![GitHub Sponsors](https://img.shields.io/badge/GitHub%20Sponsors-%D0%BE%D1%82%20%245-EA4AAA?labelColor=24292f&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/davnozdu) [![PayPal](https://img.shields.io/badge/PayPal-%D0%BF%D0%BE%D0%B4%D0%B4%D0%B5%D1%80%D0%B6%D0%B0%D1%82%D1%8C%20%D0%BF%D1%80%D0%BE%D0%B5%D0%BA%D1%82-00457C?labelColor=0070ba&logo=paypal&logoColor=white)](https://paypal.me/davnozdu) [![ЮMoney](https://davnozdu.github.io/support/badges/yoomoney.svg)](https://yoomoney.ru/to/41001241988579)
+
 Нативный лаунчер приложений для очков **XREAL One Pro** (Artosyn Kuiper-9411, Linux 4.9.38,
 aarch64). Отдельный проект: софт на очках, который по комбинации кнопок поднимает меню и
 запускает программы из каталога на внутренней памяти.
@@ -181,3 +183,11 @@ ssh root@169.254.1.1 'mv -f /usrdata/opt/bin/xreal_launcher.new /usrdata/opt/bin
   замороженным (нужна ротация `current` при каждой отправке); фиксированная пауза 450 мс между
   нажатиями дробит серию (нужен `settle_ms`); привязка ALT в меню к `gesture_key` ломает меню
   при переносе жеста на другую кнопку (нужен отдельный `menu_key`).
+
+## Поддержать проект
+
+Проект делается в свободное время и бесплатно. Если он сэкономил вам время — можно отблагодарить:
+
+[![GitHub Sponsors](https://img.shields.io/badge/GitHub%20Sponsors-%D0%BE%D1%82%20%245-EA4AAA?labelColor=24292f&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/davnozdu) [![PayPal](https://img.shields.io/badge/PayPal-%D0%BF%D0%BE%D0%B4%D0%B4%D0%B5%D1%80%D0%B6%D0%B0%D1%82%D1%8C%20%D0%BF%D1%80%D0%BE%D0%B5%D0%BA%D1%82-00457C?labelColor=0070ba&logo=paypal&logoColor=white)](https://paypal.me/davnozdu) [![ЮMoney](https://davnozdu.github.io/support/badges/yoomoney.svg)](https://yoomoney.ru/to/41001241988579)
+
+Спонсорство по желанию: код и релизы остаются открытыми для всех.
