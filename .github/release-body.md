@@ -1,5 +1,7 @@
-## XREAL Launcher 0.6.1
+## Proximity sensor filtering
 
-- Прямой поток PCM для XREAL One Pro через xreal_audiod и xreal_audio_shim.so. Сэмплы передаются через сокет, для штатного API используется анонимный memfd с заголовком WAV.
-- Для этой версии нужны оба аудиокомпонента и загрузка библиотеки при старте audio_service. Проверенная версия audio_service имеет MD5 0af86b9930f9080a9f0701d09ef2b81b.
-- С MiniPlay 0.4.3 используйте audio-latency-ms 140. Потребуется полная перезагрузка очков. Подробности в docs/direct-pcm.md.
+Require three seconds of continuously sampled removal before auto-pause, OLED power saving and lens clearing. A worn reading, sensor error or polling gap resets the removal timer.
+
+Putting the glasses back on resumes playback paused by the sensor. A manual pause stays paused. The player retains its immediate wake-up response and the launcher retains its 500 ms worn confirmation.
+
+Validated short false removals, sensor errors, missed polls, sustained removal, automatic resume, manual pause and live playback with a simulated sensor sequence.

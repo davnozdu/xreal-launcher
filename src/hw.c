@@ -503,10 +503,15 @@ void hw_proximity_tick(int64_t now_ms, int pilot_unloaded) {
         }
     }
     if (now_ms < g_prox_next_poll) return;
+    /* Missing polls cannot confirm continuous removal. */
+    if (now_ms - g_prox_next_poll > 375) g_prox_off_since = 0;
     g_prox_next_poll = now_ms + 125;
 
     int worn = hw_is_worn();
-    if (worn < 0) return;
+    if (worn < 0) {
+        g_prox_off_since = g_prox_on_since = 0;
+        return;
+    }
 
     if (worn == 1) {
         g_prox_off_since = 0;
@@ -535,7 +540,7 @@ void hw_proximity_tick(int64_t now_ms, int pilot_unloaded) {
         g_prox_on_since = 0;
         g_recenter_at = 0;
         if (g_prox_off_since == 0) g_prox_off_since = now_ms;
-        if (g_prox_state != 0 && now_ms - g_prox_off_since >= 1500) {
+        if (g_prox_state != 0 && now_ms - g_prox_off_since >= 3000) {
             g_prox_state = 0;
             g_als_next_probe = 0; /* stop periodic probes while unworn */
             lens_apply(1);
