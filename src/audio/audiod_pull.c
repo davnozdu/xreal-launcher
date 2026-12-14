@@ -8,6 +8,12 @@
  *   /tmp/xreal-audiod.pull.sock the shim asks for PCM, silence when there is none
  *
  * No producer -> silence. audio_service never waits longer than its own read loop.
+ *
+ * The stream exists only while something plays: audio_service lets just the newest mix
+ * entry through, so a running stream mutes host USB audio (DP from a laptop, a phone).
+ * A producer starts it; LINGER after the last one leaves we close the pull sockets and the
+ * shim ends the stream, and host audio comes back. PCM that arrives before audio_service
+ * pulls is dropped: the player writes against its video clock, a backlog would stay late.
  */
 #define _GNU_SOURCE
 #include <signal.h>
@@ -41,6 +47,9 @@
 #define DECLARED 0x7FFF0000u
 #define PREFILL_MS 60
 #define PREFILL_BYTES (BPS * PREFILL_MS / 1000)
+#define LINGER_PLAYER_US 8000000   /* after a player: covers pause/seek reconnects */
+#define LINGER_MIX_US 1500000      /* after UI sounds / TTS only */
+#define REARM_US 3000000           /* a started stream that is not pulled is asked again */
 
 struct sockaddr_un_ { unsigned short family; char path[108]; };
 
@@ -172,8 +181,12 @@ static int write_header(int fd) {
     return ftruncate(fd, (off_t)(DECLARED + 44));
 }
 
+static int current = -1;
+static void stop_stream(void) {
+    if (current >= 0) close(current);
+    current = -1;
+}
 static int start_stream(void) {
-    static int current = -1;
     if (!play_wav) return -1;
     int m = syscall(SYS_memfd_create, "xr-pcm", 1 /* MFD_CLOEXEC */);
     if (m < 0) return -1;
@@ -222,7 +235,7 @@ static int send_main(const char *src, const char *sock_path) {
 }
 
 /* One complete hardware request, with silence for missing frames. */
-static int serve_pull(int fd, size_t count, int producer, int *started, long long *underrun) {
+static int serve_pull(int fd, size_t count, int real, int producer, int *started, long long *underrun) {
     static uint8_t out[MAX_REQ];
     static uint8_t mix_tmp[MAX_REQ];
     { static int64_t last; if (now_us() - last > 2000000) { last = now_us(); say("serve req bytes", (long)count, 0); } }
@@ -232,6 +245,12 @@ static int serve_pull(int fd, size_t count, int producer, int *started, long lon
         size_t n = left < sizeof(out) ? left : sizeof(out);
         // hardware paced
         size_t got = 0;
+        if (!real) { /* an older stream that is being replaced: it must not eat our PCM */
+            memset(out, 0, n);
+            if (write_all(fd, out, n) != 0) return -1;
+            left -= n;
+            continue;
+        }
         if (*started || ring_n >= PREFILL_BYTES || (!producer && ring_n)) {
             *started = 1;
             got = ring_take(out, n);
@@ -281,10 +300,11 @@ int main(int argc, char **argv) {
         if (e) { printf("[audiod] %s\n", e); fflush(stdout); }
     }
     last_pull = now_us();
-    /* A surviving shim reconnects after a daemon restart. Avoid opening
-     * another 93-minute stream if the old one is still being consumed. */
-    struct pollfd reconnect = {.fd = ls_pull, .events = POLLIN};
-    if (poll(&reconnect, 1, 200) <= 0 && start_stream() != 0) return 1;
+    /* no stream until something plays: a stream left by a previous daemon is ended by
+     * refusing its pull connection below */
+    int streaming = 0;
+    int64_t stream_since = 0, last_player = 0, last_mix = 0;
+    int newest = -1, fed = 0;   /* fed: audio_service has pulled this stream */
 
     int client = -1;
     int pulls[MAX_PULL];
@@ -324,7 +344,7 @@ int main(int argc, char **argv) {
         }
         /* idle: block until somebody needs audio (0 wakeups/s); with a producer attached
          * wake up once a second to keep audio_service reading */
-        poll(p, (nfds_t)nfds, client >= 0 ? 1000 : -1);
+        poll(p, (nfds_t)nfds, streaming ? 500 : client >= 0 ? 1000 : -1);
 
         if (p[i_push].revents & POLLIN) {
             int c = accept4(ls_push, NULL, NULL, SOCK_CLOEXEC);
@@ -362,12 +382,21 @@ int main(int argc, char **argv) {
                 for (int i = 0; i < MAX_PULL; i++) if (pulls[i] < 0) { slot = i; break; }
                 struct timeval timeout = {.tv_usec = 20000};
                 setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-                if (slot < 0) { close(c); say("pull busy, rejected", c, MAX_PULL); }
-                else { pulls[slot] = c; req_have[slot] = 0; last_pull = now_us(); say("pull connected", slot, c); }
+                if (!streaming) { close(c); say("pull without stream, ended", c, 0); }
+                else if (slot < 0) { close(c); say("pull busy, rejected", c, MAX_PULL); }
+                else {
+                    pulls[slot] = c; req_have[slot] = 0; newest = slot; fed = 1; last_pull = now_us();
+                    say("pull connected", slot, c);
+                }
             }
         }
         if (i_cli >= 0 && (p[i_cli].revents & (POLLIN | POLLHUP | POLLERR))) {
             int n = ring_fill(client);
+            int pulled = 0;
+            for (int i = 0; i < MAX_PULL; i++) if (pulls[i] >= 0) pulled = 1;
+            /* not pulled yet (stream starting): do not build a backlog; a shim that only
+             * reconnects after a timeout keeps the ring */
+            if (!pulled && (!fed || now_us() - last_pull > 300000)) ring_r = ring_n = 0;
             if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
                 close(client);
                 client = -1;
@@ -406,25 +435,44 @@ int main(int argc, char **argv) {
             req_have[i] = 0;
             size_t want = (size_t)req[i];
             if (want > MAX_REQ * 4) want = MAX_REQ * 4;
-            if (serve_pull(pulls[i], want, client >= 0, &started, &underrun_bytes) != 0) {
+            if (serve_pull(pulls[i], want, i == newest, client >= 0, &started, &underrun_bytes) != 0) {
                 close(pulls[i]);
                 pulls[i] = -1;
                 say("pull write failed", i, errno);
             }
         }
         int64_t now = now_us();
-        if (client >= 0 || served > (long long)DECLARED - BPS * 60) {
-            /* audio_service stopped asking (its stream ended, or it was restarted):
-             * hand it a fresh path so the shim is opened again */
-            if (now - last_pull > 10000000) {
-                say("reader idle, re-arm", (long)((now - last_pull) / 1000), (long)stream_idx);
-                start_stream();
-                last_pull = now;
-            } else if (served > (long long)DECLARED - BPS * 60) {
-                say("stream almost full, re-arm", (long)stream_idx, (long)served);
-                start_stream();
+        int mixing = 0;
+        for (int i = 0; i < MAX_MIX; i++) if (mix_chans[i].fd >= 0 || mix_chans[i].n) mixing = 1;
+        if (client >= 0 || ring_n) last_player = now;
+        if (mixing) last_mix = now;
+        int need = client >= 0 || ring_n || mixing;
+        if (need && !streaming) {
+            for (int i = 0; i < MAX_PULL; i++)      /* a stale stream: end it */
+                if (pulls[i] >= 0) { close(pulls[i]); pulls[i] = -1; req_have[i] = 0; }
+            newest = -1;
+            ring_r = ring_n = 0;
+            started = 0;
+            if (start_stream() == 0) {
+                streaming = 1;
+                fed = 0;
+                stream_since = last_pull = now;
+                say("stream started", client >= 0, mixing);
             }
-        }
+        } else if (streaming && !need &&
+                   now - last_player > LINGER_PLAYER_US && now - last_mix > LINGER_MIX_US) {
+            for (int i = 0; i < MAX_PULL; i++)      /* the shim ends the stream on EOF */
+                if (pulls[i] >= 0) { close(pulls[i]); pulls[i] = -1; req_have[i] = 0; }
+            newest = -1;
+            stop_stream();
+            streaming = 0;
+            say("stream ended, host audio back", (long)((now - stream_since) / 1000), 0);
+        } else if (streaming && now - last_pull > REARM_US) {
+            /* audio_service is not asking (the open failed, or it was restarted) */
+            say("reader idle, re-arm", (long)((now - last_pull) / 1000), (long)stream_idx);
+            start_stream();
+            last_pull = now;
+        }   /* no re-arm by length: the shim keeps a served stream from running out */
         if (now >= underrun_report) {
             underrun_report = now + 5000000;
             static long long last_served;

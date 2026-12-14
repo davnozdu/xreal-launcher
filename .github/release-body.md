@@ -1,9 +1,11 @@
-## DP link off in the portal
+## Звук хоста снова работает рядом с прямым PCM
 
-In the Pilot-free DP host mode the launcher now drops the DisplayPort hot-plug line (HPD) while its menu or an app from the menu is on screen. The host removes the display and stops sending video, the glasses' DP video clock stops, and the CPU policy sees no DP signal. The USB-C alt mode and USB2 stay connected.
+Прямой вывод PCM из 0.6.x держал поток WAV в `audio_service` открытым с момента загрузки. Прошивка пропускает только самый новый поток микшера, поэтому звук с USB от хоста был заглушён всё время, в том числе звук ноутбука в режиме DP и звук телефона.
 
-Enter to DP and AirMouse raise HPD again and wait up to 8 s for the picture; on a Mac it returns in about 2 s, without a reboot.
+Теперь `xreal_audiod` открывает поток, когда подключается плеер или звук интерфейса. Через 8 с после выхода плеера (через 1,5 с после звуков интерфейса) поток закрывается, и звук хоста возвращается. Библиотека завершает цикл чтения `audio_service`, когда демон закрывает сокет.
 
-While HPD is low, the receiver's `fps` attribute is covered by a RAM file reading 0, because reading it with the video clock stopped is unsafe. Set `dp_link_off=0` in `/usrdata/xreal_launcher.conf` to keep the link up.
+- Ограничения длины потока в 93 минуты больше нет: пока звук играет, поток не перезапускается.
+- Если после перезапуска демона остался старый поток, он завершается, а не держит динамики.
+- PCM, пришедший до того, как `audio_service` начал читать, отбрасывается, чтобы не накопилась задержка.
 
-Tested with a Mac host. Phone hosts are not tested yet.
+`xreal_audiod` и `xreal_audio_shim.so` нужно заменить вместе и полностью перезагрузить очки.
