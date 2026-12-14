@@ -672,6 +672,13 @@ static void vsync_pose_update(int eye) {
 #define HDR_ABL_START 0.20f
 #define HDR_ABL_FULL 0.50f
 #define HDR_ABL_MIN (20.0f / 26.0f)
+/* 2026-12-14: 46 made saturated colours (a red logo, skin) look "super saturated": the boost
+ * lifts every channel near full scale, and a saturated red is low luma, so it is never a
+ * highlight but its red subpixel sits in the uncompensated top knot. Cap lower, rise slower,
+ * and halve the boost at most on very colourful scenes (gentle: saturation stays). */
+#define HDR_MAX_DUTY 40
+#define HDR_RISE 0.10f
+#define HDR_SAT_CUT 0.5f
 static int64_t now_ms_dp(void);
 static int64_t now_us_dp(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000; }
 static volatile int g_hdr_want = 0;          /* main loop: HDR on + content that may use it */
@@ -707,17 +714,36 @@ static void *hdr_scene_thread(void *arg) {
         const volatile uint8_t *y = hdr_map_y(pa, sy * h);
         if (!y) { g_hdr_scene_duty = DP_FACTORY_DUTY; continue; }
         enum { GX = 64, GY = 36 };
-        int hist[64] = {0}, nbright = 0;
+        int hist[64] = {0}, nbright = 0, nsat = 0;
         double sum = 0;
+        /* chroma planes (planar YUV420 only): count bright saturated samples */
+        const volatile uint8_t *cu = NULL, *cv = NULL;
+        uint32_t sc = g_dims[3], pu = g_cur[1], pv = g_cur[2];
+        if (g_fmt == 2 && pu && pv && sc >= w / 2 && sc <= 4096) {
+            cu = hdr_map_y(pu, sc * (h / 2));
+            cv = cu ? hdr_map_y(pv, sc * (h / 2)) : NULL;
+            if (!cv) cu = NULL;
+        }
         for (int gy = 0; gy < GY; gy++) {
-            const volatile uint8_t *row = y + (size_t)((h * (2 * gy + 1)) / (2 * GY)) * sy;
+            int yy = (h * (2 * gy + 1)) / (2 * GY);
+            const volatile uint8_t *row = y + (size_t)yy * sy;
             for (int gx = 0; gx < GX; gx++) {
-                uint8_t v = row[(w * (2 * gx + 1)) / (2 * GX)];
+                int xx = (w * (2 * gx + 1)) / (2 * GX);
+                uint8_t v = row[xx];
                 sum += lin[v];
                 hist[v >> 2]++;
                 if (v >= 191) nbright++;   /* >= 80 % of the video range: a highlight */
+                if (cu) {
+                    size_t ci = (size_t)(yy / 2) * sc + xx / 2;
+                    int du = cu[ci] - 128, dv = cv[ci] - 128;
+                    /* BT.709: the strongest channel of this sample */
+                    int r = v + (1575 * dv) / 1000, g = v - (187 * du + 468 * dv) / 1000, bl = v + (1856 * du) / 1000;
+                    int mx = r > g ? (r > bl ? r : bl) : (g > bl ? g : bl);
+                    if (mx >= 170 && du * du + dv * dv >= 40 * 40) nsat++;
+                }
             }
         }
+        float satf = (float)nsat / (GX * GY);
         float apl = (float)(sum / (GX * GY));
         int top = GX * GY / 100, acc = 0, b = 63;   /* 99th percentile */
         for (; b > 0; b--) { acc += hist[b]; if (acc > top) break; }
@@ -728,10 +754,15 @@ static void *hdr_scene_thread(void *arg) {
         float hl = (nbright - 2) / 8.0f;
         if (hl < 0) hl = 0; if (hl > 1) hl = 1;
         hl = hl * hl * (3 - 2 * hl);
-        float gmax = (float)DP_BOOST_DUTY / DP_FACTORY_DUTY;
+        float gmax = (float)HDR_MAX_DUTY / DP_FACTORY_DUTY;
         float budget = (float)(HDR_APL_REF / (apl > 0.005f ? apl : 0.005f));
         if (budget < 1) budget = 1; if (budget > gmax) budget = gmax;
         float target = 1 + (budget - 1) * hl;
+        /* saturated colour on 2..15 % of the frame takes up to HDR_SAT_CUT of the boost */
+        float sk = (satf - 0.02f) / 0.13f;
+        if (sk < 0) sk = 0; if (sk > 1) sk = 1;
+        sk = sk * sk * (3 - 2 * sk);
+        target = 1 + (target - 1) * (1 - HDR_SAT_CUT * sk);
         /* Battery first: bright scenes are where an OLED burns its power. Above APL 0.20 lower
          * the duty like a TV's ABL (eyes adapt to a bright scene): 26 -> 20 at APL >= 0.50. */
         if (apl > HDR_ABL_START) {
@@ -741,10 +772,10 @@ static void *hdr_scene_thread(void *arg) {
             if (abl < target) target = abl;
         }
         if (apl > 2 * last_apl + 0.02f && target < gain) gain = target;   /* cut to a bright scene: drop now */
-        else gain += (target - gain) * (target > gain ? 0.25f : 0.5f);
+        else gain += (target - gain) * (target > gain ? HDR_RISE : 0.5f);
         last_apl = apl;
         int duty = (int)(DP_FACTORY_DUTY * gain + 0.5f);
-        if (duty > DP_BOOST_DUTY) duty = DP_BOOST_DUTY;
+        if (duty > HDR_MAX_DUTY) duty = HDR_MAX_DUTY;
         if (duty < 20) duty = 20;
         g_hdr_scene_duty = duty;
         int64_t ms = now_ms_dp();
@@ -752,7 +783,8 @@ static void *hdr_scene_thread(void *arg) {
         if (ms - log_ms >= 10000 || (duty != logged_duty && ms - log_ms >= 1000)) {
             log_ms = ms;
             logged_duty = duty;
-            printf("hdr: apl %.3f p99 %.2f bright %d hl %.2f -> duty %d (%lld us)\n", apl, p99, nbright, hl, duty,
+            printf("hdr: apl %.3f p99 %.2f bright %d hl %.2f sat %.3f%s -> duty %d (%lld us)\n", apl, p99, nbright, hl,
+                   satf, cu ? "" : "(n/a)", duty,
                    (long long)(now_us_dp() - t0));
         }
     }
@@ -1469,6 +1501,7 @@ int main(void) {
             static int64_t boost_check_ms;
             static int boost_on = 0;
             static int ct_lum = -1;
+            static int ct_eff_applied = -1;   /* luminance the current CT baseline was taken at */
             int64_t tnow = now_ms_dp();
             if (tnow - boost_check_ms >= 2000) {
                 boost_check_ms = tnow;
@@ -1499,7 +1532,19 @@ int main(void) {
                 double up = 0;
                 FILE *uf = fopen("/proc/uptime", "r");
                 if (uf) { if (fscanf(uf, "%lf", &up) != 1) up = 0; fclose(uf); }
-                if (up >= 60.0) { settled = 1; g_dp_profile_dirty = 1; printf("dp: boot settled, applying profile\n"); }
+                if (up >= 60.0) {
+                    settled = 1; g_dp_profile_dirty = 1; printf("dp: boot settled, applying profile\n");
+                    if (get_ct_base) {   /* diagnostics: factory white point vs luminance */
+                        for (int e = 0; e < 2; e++) {
+                            printf("ct baseline eye%d:", e);
+                            for (int l = 80; l <= 600; l += 40) {
+                                int bx = 0, by = 0;
+                                if (get_ct_base((uint8_t)e, (uint16_t)l, 0, 0, &bx, &by) == 0) printf(" %d=(%d,%d)", l, bx, by);
+                            }
+                            printf("\n");
+                        }
+                    }
+                }
             }
             g_hdr_want = settled && boost_on;
             {   /* follow the scene: duty only, ~4 Hz at most, the rest of the profile stays */
@@ -1556,10 +1601,18 @@ int main(void) {
                      * them bare, losing the calibration and leaving the eyes ~10 apart. */
                     /* fallback = baseline at luminance 500 measured on this unit */
                     int base[2][2] = {{-35, -37}, {-25, -32}};
+                    /* The factory baseline is flat from 120 to 480 (+-1) but garbage above
+                     * ~500 (measured 2026-12-14: 520=(-47,-15), 560=(-59,+16), 600=(-36,0)); the
+                     * launcher drives 0..500, so bright rooms (ALS -> 500) turned the white
+                     * yellow/green and back as the light changed. Cap at 480 (80 -> (-45,-48)
+                     * looks like a real low-light calibration and stays). */
+                    int ct_eff = ct_lum;
+                    if (ct_eff > 480) ct_eff = 480;
+                    ct_eff_applied = ct_eff;
                     for (int e = 0; e < 2; e++) {
                         int bx = 0, by = 0;
-                        if (get_ct_base && ct_lum > 0 &&
-                            get_ct_base((uint8_t)e, (uint16_t)ct_lum, 0, 0, &bx, &by) == 0 &&
+                        if (get_ct_base && ct_eff > 0 &&
+                            get_ct_base((uint8_t)e, (uint16_t)ct_eff, 0, 0, &bx, &by) == 0 &&
                             bx > -100 && bx < 100 && by > -100 && by < 100) {
                             base[e][0] = bx; base[e][1] = by;
                         }
@@ -1569,8 +1622,8 @@ int main(void) {
                 if (set_gamma) (void)set_gamma(gam);
                 /* CT rewrote the knots: compensate again for the duty just set */
                 if (g_hdr_gamma_f100 || duty_v > DP_FACTORY_DUTY) hdr_gamma_apply(duty_v);
-                printf("dp: applied %s (tone=%d prof=%d hdr=%d boost=%d duty=%d ct=%+d,%+d lum=%d gamma=%d)\n",
-                       active_disp ? "profile" : "neutral", g_color_tone, g_dp_profile, g_dp_hdr, boost_on, duty_v, ct1, ct2, ct_lum, gam);
+                printf("dp: applied %s (tone=%d prof=%d hdr=%d boost=%d duty=%d ct=%+d,%+d lum=%d ct_lum=%d gamma=%d)\n",
+                       active_disp ? "profile" : "neutral", g_color_tone, g_dp_profile, g_dp_hdr, boost_on, duty_v, ct1, ct2, ct_lum, ct_eff_applied, gam);
             }
         }
         if (!screen_done && g_app && !getenv("NOSCREEN")) {
