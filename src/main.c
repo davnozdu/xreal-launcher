@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -33,6 +34,7 @@
 #include <unistd.h>
 
 #include "keys.h"
+#include "link_request.h"
 #include "menu.h"
 #include "osd.h"
 #include "keyboard.h"
@@ -45,7 +47,7 @@
 #define KB_REQ "/usrdata/opt/var/kb.req"
 #define MENU_MARK "/tmp/menu.open"
 #define SCAN_SCRIPT "/usrdata/opt/lib/scan_apps.sh"
-#define BUILD_TAG "dp-host 2026-12-07"
+#define BUILD_TAG "dp-host 2026-12-14 hpd"
 #define LOG_PATH "/tmp/launcher.log"  /* RAM only: /tmp is tmpfs, the eMMC stays idle */
 #define PLAYER_BIN "/usrdata/opt/packages/player/xreal_miniplay"
 #define PLAYER_ENV "LD_LIBRARY_PATH=/lib:/usr/lib:/usrdata/pilot/bin"
@@ -67,6 +69,7 @@ struct config {
     int menu_lock;
     int dp_at_boot;
     int clicks_menu_dp;
+    int dp_link_off;
 };
 
 static struct config g_cfg = {
@@ -80,6 +83,7 @@ static struct config g_cfg = {
     .menu_lock = 0,       /* 1 = once opened, menu cannot be closed and auto-reopens */
     .dp_at_boot = 0,      /* Pilot-free mode: show the DP input (dpgdc) after boot */
     .clicks_menu_dp = 3,  /* Pilot-free mode: X clicks that open the menu over DP */
+    .dp_link_off = 1,     /* Pilot-free mode: drop HPD while the menu/portal is up */
 };
 
 static volatile sig_atomic_t g_stop = 0;
@@ -97,6 +101,8 @@ static int g_dp_on = 0;          /* DP wanted while no menu/app is on screen */
 #define PILOT_SV_CTL "/etc/services/pilot/supervise/control"
 #define PILOT_OFF_MARK "/tmp/pilot-off"
 #define DP_FPS_PATH "/sys/devices/platform/soc/a0a0000.dp/dprx_video_attrs/fps"
+#define DP_HPD_PATH "/sys/devices/platform/soc/a0a0000.dp/dprx_config_attrs/hpd"
+#define DP_FPS_MASK "/tmp/xr-dp-fps.0"
 
 static int64_t now_ms(void) {
     struct timespec ts;
@@ -160,6 +166,14 @@ static pid_t find_pilot(void) {
     return found;
 }
 
+static void request_transport(enum link_choice choice) {
+    if (!g_dp_host) return;
+    if (link_request(choice) != 0)
+        log_msg("link: cannot publish request");
+    else
+        log_msg("link: requested %s (hardware unchanged)", choice == LINK_DP ? "DP" : "portal");
+}
+
 static void dp_show(int on) {
     if (!g_dp_host) return;
     int fd = open(DP_MODE_PATH ".new", O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -186,6 +200,76 @@ static int dp_fps_active(void) {
     ssize_t n = read(fd, buf, sizeof(buf) - 1);
     close(fd);
     return (n > 0 && strtol(buf, NULL, 10) > 0) ? 1 : 0;
+}
+
+/* DP link off while the portal is up. Writing 0 to the receiver's hpd tells the
+ * host the display is gone: it stops the video and the receiver's video clock
+ * (cgu_dp_vid_clk) stops; the alt mode, USB2 and the menu stay as they are.
+ * hpd=1 brings the picture back in ~2 s without a reboot (Mac, 2026-12-14).
+ * While hpd is low the fps attribute is covered with a 0 file: fps_show reads
+ * the receiver registers directly and that must not happen with the clock off
+ * (cpufreqd and this launcher poll it). */
+static int g_dp_link_down = 0;
+
+static int dp_fps_masked(void) {
+    FILE *f = fopen("/proc/mounts", "r");
+    if (!f) return 0;
+    char line[512];
+    int hit = 0;
+    while (fgets(line, sizeof(line), f))
+        if (strstr(line, " " DP_FPS_PATH " ")) { hit = 1; break; }
+    fclose(f);
+    return hit;
+}
+
+static int write_str(const char *path, const char *v) {
+    int fd = open(path, O_WRONLY);
+    if (fd < 0) return -1;
+    ssize_t n = write(fd, v, strlen(v));
+    close(fd);
+    return n == (ssize_t)strlen(v) ? 0 : -1;
+}
+
+static void dp_link_down(void) {
+    if (!g_dp_host || !g_cfg.dp_link_off || g_dp_link_down) return;
+    if (!dp_fps_masked()) {
+        int fd = open(DP_FPS_MASK, O_WRONLY | O_CREAT | O_TRUNC, 0444);
+        if (fd < 0 || write(fd, "0\n", 2) != 2) {
+            if (fd >= 0) close(fd);
+            log_msg("dp link: cannot create %s, link left up", DP_FPS_MASK);
+            return;
+        }
+        close(fd);
+        if (mount(DP_FPS_MASK, DP_FPS_PATH, NULL, MS_BIND, NULL) != 0) {
+            log_msg("dp link: fps mask failed (%s), link left up", strerror(errno));
+            return;
+        }
+    }
+    if (write_str(DP_HPD_PATH, "0") != 0) {
+        log_msg("dp link: hpd=0 failed (%s)", strerror(errno));
+        umount(DP_FPS_PATH);
+        return;
+    }
+    g_dp_link_down = 1;
+    log_msg("dp link: off (hpd=0) for the portal");
+}
+
+/* Raise hpd and wait for the host's picture; returns 1 when fps > 0. */
+static int dp_link_up(int wait_ms) {
+    if (!g_dp_host) return dp_fps_active();
+    if (g_dp_link_down || dp_fps_masked()) {
+        int64_t t0 = now_ms();
+        if (write_str(DP_HPD_PATH, "1") != 0)
+            log_msg("dp link: hpd=1 failed (%s)", strerror(errno));
+        usleep(300000);   /* video clock is back right after the edge */
+        while (dp_fps_masked() && umount(DP_FPS_PATH) == 0) {}
+        unlink(DP_FPS_MASK);
+        g_dp_link_down = 0;
+        while (!dp_fps_active() && now_ms() - t0 < wait_ms) usleep(100000);
+        log_msg("dp link: on (hpd=1), fps %s after %lld ms", dp_fps_active() ? "up" : "absent",
+                (long long)(now_ms() - t0));
+    }
+    return dp_fps_active();
 }
 
 static void resume_pilot(void) {
@@ -259,6 +343,7 @@ static void load_config(void) {
         else if (!strcmp(line, "pilot_autostart")) g_cfg.pilot_autostart = value ? 1 : 0;
         else if (!strcmp(line, "menu_lock")) g_cfg.menu_lock = value ? 1 : 0;
         else if (!strcmp(line, "dp_at_boot")) g_cfg.dp_at_boot = value ? 1 : 0;
+        else if (!strcmp(line, "dp_link_off")) g_cfg.dp_link_off = value ? 1 : 0;
         else if (!strcmp(line, "clicks_menu_dp") && value >= 2) g_cfg.clicks_menu_dp = value;
     }
     fclose(f);
@@ -905,7 +990,7 @@ static int load_menu_entries(struct app_entry *apps) {
     return count;
 }
 
-static int open_menu(int kfd, struct app_entry *apps, int *selected) {
+static int open_menu(int kfd, struct app_entry *apps, int *selected, int exit_dp) {
     struct osd display;
     run_scan();
     int count = load_menu_entries(apps);
@@ -926,6 +1011,11 @@ static int open_menu(int kfd, struct app_entry *apps, int *selected) {
         dp_show(g_dp_on);
         return -1;
     }
+    if (exit_dp) {
+        g_dp_on = 0;
+        request_transport(LINK_PORTAL);
+    }
+    dp_link_down();
     mark_menu_open();
     /* Drain stale button presses buffered while the menu was loading */
     {
@@ -943,12 +1033,14 @@ static int open_menu(int kfd, struct app_entry *apps, int *selected) {
              * already hold. Handing the display back and reopening it cost the
              * picture on some boots - the second osd_open came up black. */
             if (!strcmp(chosen.exec, "@dp")) {
-                if (dp_fps_active()) {
+                request_transport(LINK_DP);
+                if (dp_link_up(8000)) {
                     g_dp_on = 1;
                     log_msg("menu: enter to DP");
                     break;   /* close the menu: the picture comes up */
                 }
                 log_msg("menu: enter to DP ignored (no DP signal)");
+                dp_link_down();
             } else if (!strcmp(chosen.exec, "@portal")) {
                 portal_sync();
                 char action[256] = {0};
@@ -991,6 +1083,8 @@ static int open_menu(int kfd, struct app_entry *apps, int *selected) {
                 if (pf) { (void)fscanf(pf, "%d", &apid); fclose(pf); }
                 if (apid > 0 && kill((pid_t)apid, 0) == 0) {
                     g_dp_on = 1;
+                    request_transport(LINK_DP);
+                    dp_link_up(8000);
                     log_msg("airmouse active (pid %d): switching to DP", apid);
                     break;
                 }
@@ -1005,6 +1099,7 @@ static int open_menu(int kfd, struct app_entry *apps, int *selected) {
     osd_close(&display);
     resume_pilot();
     log_msg("menu closed");
+    if (g_dp_on) dp_link_up(8000);
     dp_show(g_dp_on);
     return 0;
 }
@@ -1268,6 +1363,7 @@ int main(int argc, char **argv) {
     sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
     unlink("/tmp/anchor_lock");
+    unlink(XR_LINK_PATH); /* stale intent from a previous launcher process */
 
     load_config();
     /* Menu lock (menu_lock=1 or pilot_autostart=0): once the menu is open,
@@ -1388,7 +1484,7 @@ int main(int argc, char **argv) {
         if (auto_menu_at && now >= auto_menu_at) {
             if (g_pilot_unloaded || find_pilot() > 0) {
                 log_msg("auto menu: opening (try %d, pilot_unloaded=%d)", auto_menu_tries + 1, g_pilot_unloaded);
-                if (open_menu(fd, apps, &selected) == 0) {
+                if (open_menu(fd, apps, &selected, 0) == 0) {
                     /* Locked mode: the menu is what keeps the panel alive, so a
                      * return means something closed it under us - bring it back. */
                     auto_menu_tries = 0;
@@ -1446,11 +1542,10 @@ int main(int argc, char **argv) {
                 } else if (tside == 'R' && tcnt == 3 && !stream.player) {
                     if (g_dp_host && g_dp_on) {
                         if (dp_menu_screen(fd, g_cfg.menu_key)) {
-                            g_dp_on = 0;
-                            open_menu(fd, apps, &selected);
+                            open_menu(fd, apps, &selected, 1);
                         }
                     } else {
-                        open_menu(fd, apps, &selected);
+                        open_menu(fd, apps, &selected, 0);
                     }
                 } else if (tside == 'L' && tcnt == 2 && stream.player) {
                     /* MiniPlay handles 2x left itself (see-through peek) */
@@ -1550,18 +1645,17 @@ int main(int argc, char **argv) {
                 if (g_dp_on) {
                     log_msg("3xX in DP -> DP overlay menu");
                     if (dp_menu_screen(fd, g_cfg.menu_key)) {
-                        g_dp_on = 0;
-                        open_menu(fd, apps, &selected);
+                        open_menu(fd, apps, &selected, 1);
                     }
                 } else {
-                    open_menu(fd, apps, &selected);
+                    open_menu(fd, apps, &selected, 0);
                 }
             } else if (stream.player) {
                 /* The player owns the temple keys while it streams (clicks, AirMouse, menu):
                  * a burst of presses there must not reboot the glasses or start AirMouse. */
                 log_msg("series of %d ignored: stream player running", series);
             } else if (series == g_cfg.clicks_menu && !stream.player) {
-                open_menu(fd, apps, &selected);
+                open_menu(fd, apps, &selected, 0);
                 if (g_menu_lock) {
                     auto_menu_tries = 0;
                     auto_menu_at = now_ms() + 800;
@@ -1581,6 +1675,7 @@ int main(int argc, char **argv) {
         usleep(12000);
     }
 
+    unlink(XR_LINK_PATH);
     stream_close(&stream);
     resume_pilot();
     close(fd);
