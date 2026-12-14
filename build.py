@@ -124,7 +124,7 @@ def main():
             out = args.output if (args.output and args.target == 'audiod') else ROOT / 'dist/xreal_audiod'
             build_binary(args.clang, args.sysroot, stubs, crt, AUDIOD_SOURCES, out)
             subprocess.run([args.clang, '--target=aarch64-linux-gnu', '-shared', '-nostdlib',
-                            '-O2', '-fPIC', '-fuse-ld=lld', '-Wall', '-Wextra', '-Werror',
+                            '-O2', '-fPIC', '-fno-omit-frame-pointer', '-fuse-ld=lld', '-Wall', '-Wextra', '-Werror',
                             '-isystem', f'{args.sysroot}/include', '-Wl,-soname,xreal_audio_shim.so',
                             str(ROOT / 'src/audio/shim.c'), '-o', str(out.with_name('xreal_audio_shim.so'))],
                            check=True)
