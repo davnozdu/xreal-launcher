@@ -731,6 +731,32 @@ static void toggle_key(const char *key, int def) {
     conf_set(key, conf_get(key, def) != 0 ? "0" : "1");
 }
 
+/* DP Refresh (dp_hz): which refresh rates the glasses offer the host over DP. 120/90/60 = an
+ * EDID with only that rate (macOS otherwise always takes 60), 0 = AUTO = the boot EDID
+ * (90/60/120, the host picks). Applied at boot by S47-dp and live from the menus through
+ * dp-edid.sh, which falls back to the boot EDID if the host does not come back. */
+static void run_detached(const char *script, const char *arg);
+static const int k_hz_cycle[4] = {120, 90, 60, 0};
+static int dp_hz_get(void) {
+    int v = (int)conf_get("dp_hz", 120);
+    return (v == 120 || v == 90 || v == 60 || v == 0) ? v : 120;
+}
+static const char *dp_hz_edid(int hz) { return hz == 120 ? "4" : hz == 90 ? "3" : hz == 60 ? "1" : "9"; }
+static void dp_hz_cycle(void) {
+    int cur = dp_hz_get(), i = 0;
+    while (i < 4 && k_hz_cycle[i] != cur) i++;
+    int next = k_hz_cycle[(i + 1) % 4];
+    char v[8];
+    snprintf(v, sizeof(v), "%d", next);
+    conf_set("dp_hz", v);
+    run_detached("/usrdata/opt/bin/dp-edid.sh", dp_hz_edid(next));
+}
+static void dp_hz_label(char *out, size_t n) {
+    int hz = dp_hz_get();
+    if (hz) snprintf(out, n, "%d Hz", hz);
+    else snprintf(out, n, "AUTO");
+}
+
 int hw_dp3d_get(void) {
     int m = (int)conf_get("dp_3d", 0);
     return (m < 0 || m > 2) ? 0 : m;
@@ -785,8 +811,11 @@ void hw_tunnel_apply(void) {
 /* settings rows: 0-2 bars (hw), 3-5 switches, 6-7 bars (DP 3DoF), 8-11 switches (DP Profile / HDR /
  * Auto Brightness / Color Tone), 12-13 switches (USB Tunnel / Internet via Tunnel);
  * id 14 = DP-menu-only +/- keys switch */
-#define SET_ROWS 14
+#define SET_ROWS 15
 #define ROW_IS_SWITCH(r) (((r) >= 3 && (r) <= 5) || ((r) >= 8 && (r) <= 13))
+/* Settings screen rows -> row ids (the last row is the DP Refresh switch, id 17) */
+static const int k_set_map[SET_ROWS] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 17};
+#define SET_IS_SWITCH(id) ((id) == 17 || ROW_IS_SWITCH(id))
 static const char *const k_tone_names[3] = {"FACTORY", "COOL", "COLD"};
 #define TAU_MIN 0.3
 #define TAU_MAX 3.0
@@ -835,12 +864,7 @@ static void row_toggle(int row) {
     } else if (row == 15) {
         hw_dp3d_cycle();
     } else if (row == 17) {
-        /* DP 120 Hz: remembered for the next boot (S47-dp) and applied now. The switch
-         * takes the DP picture away for 2-4 s; dp-edid.sh falls back to the boot EDID if
-         * the host does not come back at 120 Hz. */
-        int on = conf_get("dp_120hz", 0) == 0;
-        conf_set("dp_120hz", on ? "1" : "0");
-        run_detached("/usrdata/opt/bin/dp-edid.sh", on ? "4" : "9");
+        dp_hz_cycle();   /* the DP picture goes away for 2-4 s while the host re-reads the EDID */
     }
 }
 
@@ -864,7 +888,7 @@ static void draw_settings(struct osd *d, int row, int editing) {
     const char *labels[SET_ROWS] = {"Brightness", "Lens Dimming", "Global Volume", "Pilot Autostart",
                                     "DP at Boot", "3DoF Mode", "Follow Smooth", "Screen Distance",
                                     "Display Profile", "HDR Boost", "Auto Brightness", "Color Tone",
-                                    "USB Tunnel", "Internet via Tunnel"};
+                                    "USB Tunnel", "Internet via Tunnel", "DP Refresh"};
     char val_str[SET_ROWS][24];
     int pct[SET_ROWS] = {0};
 
@@ -903,6 +927,7 @@ static void draw_settings(struct osd *d, int row, int editing) {
     }
     snprintf(val_str[12], sizeof(val_str[12]), "%s", conf_get("usb_tunnel", 0) != 0 ? "ON" : "OFF");
     snprintf(val_str[13], sizeof(val_str[13]), "%s", conf_get("internet_tunnel", 0) != 0 ? "ON" : "OFF");
+    dp_hz_label(val_str[14], sizeof(val_str[14]));
 
     int top = py + title_h + 20;
     for (int i = 0; i < SET_ROWS; i++) {
@@ -912,7 +937,7 @@ static void draw_settings(struct osd *d, int row, int editing) {
             else osd_fill(d, px + 16, y, pw - 32, row_h - 8, 56);
         }
         osd_text(d, px + 36, y + 16, labels[i], 2, 18);
-        if (!ROW_IS_SWITCH(i)) draw_bar(d, px + 360, y + 14, 340, 26, clamp_int(pct[i], 0, 100), i == row && editing);
+        if (!SET_IS_SWITCH(k_set_map[i])) draw_bar(d, px + 360, y + 14, 340, 26, clamp_int(pct[i], 0, 100), i == row && editing);
         osd_text(d, px + 725, y + 16, val_str[i], 2, 12);
     }
 
@@ -996,7 +1021,7 @@ void settings_screen(struct osd *d, int kfd, int menu_key) {
                         mode_down_at = hw_now_ms();
                     } else if (ev.value == 0) {
                         if (mode_down_at && hw_now_ms() - mode_down_at < HOLD_REBOOT_MS) {
-                            if (ROW_IS_SWITCH(row)) row_toggle(row);
+                            if (SET_IS_SWITCH(k_set_map[row])) row_toggle(k_set_map[row]);
                             else editing = !editing;
                             dirty = 1;
                         }
@@ -1012,11 +1037,11 @@ void settings_screen(struct osd *d, int kfd, int menu_key) {
                         alt_deadline = hw_now_ms() + 380;
                     }
                 } else if (ev.code == KEY_CODE_UP && ev.value == 1) {
-                    if (editing && !ROW_IS_SWITCH(row)) adjust_row(row, +1);
+                    if (editing && !SET_IS_SWITCH(k_set_map[row])) adjust_row(k_set_map[row], +1);
                     else row = (row + SET_ROWS - 1) % SET_ROWS;
                     dirty = 1;
                 } else if (ev.code == KEY_CODE_DOWN && ev.value == 1) {
-                    if (editing && !ROW_IS_SWITCH(row)) adjust_row(row, -1);
+                    if (editing && !SET_IS_SWITCH(k_set_map[row])) adjust_row(k_set_map[row], -1);
                     else row = (row + 1) % SET_ROWS;
                     dirty = 1;
                 }
@@ -1035,7 +1060,7 @@ void settings_screen(struct osd *d, int kfd, int menu_key) {
                 hw_save();
                 return;
             }
-            if (ROW_IS_SWITCH(row)) row_toggle(row);
+            if (SET_IS_SWITCH(k_set_map[row])) row_toggle(k_set_map[row]);
             else editing = !editing;
             dirty = 1;
         }
@@ -1046,7 +1071,7 @@ void settings_screen(struct osd *d, int kfd, int menu_key) {
 
 #define DP_ROWS 14
 /* Maps DP quick menu rows -> settings row indices (-1 = Exit to Launcher, 14 = +/- Keys, 15 = 3D Mode,
- * 16 = 3D Depth (bar), 17 = DP 120 Hz, 11 = Color Tone) */
+ * 16 = 3D Depth (bar), 17 = DP Refresh, 11 = Color Tone) */
 static const int k_dp_map[DP_ROWS] = {15, 16, 17, 8, 9, 5, 6, 7, 14, 0, 10, 1, 11, -1};
 #define DP_ROW_IS_SWITCH(sr) ((sr) == 14 || (sr) == 15 || (sr) == 17 || ROW_IS_SWITCH(sr))
 
@@ -1064,7 +1089,7 @@ static void draw_dp_menu(struct osd *d, int row, int editing) {
     osd_fill(d, px, py, pw, title_h, 20);
     osd_text(d, px + 30, py + 14, "DP MENU", 3, 20);
 
-    const char *labels[DP_ROWS] = {"3D Mode", "3D Depth", "DP 120 Hz", "Display Profile", "HDR Boost", "3DoF Mode",
+    const char *labels[DP_ROWS] = {"3D Mode", "3D Depth", "DP Refresh", "Display Profile", "HDR Boost", "3DoF Mode",
                                    "Follow Smooth", "Screen Distance", "+/- Keys",
                                    "Brightness", "Auto Brightness", "Lens Dimming", "Color Tone",
                                    "Exit to Launcher"};
@@ -1077,7 +1102,7 @@ static void draw_dp_menu(struct osd *d, int row, int editing) {
         pct[1] = (dp3 + DEPTH_MAX) * 100 / (2 * DEPTH_MAX);
         snprintf(val_str[1], sizeof(val_str[1]), "%+d px", dp3);
     }
-    snprintf(val_str[2], sizeof(val_str[2]), "%s", conf_get("dp_120hz", 0) != 0 ? "ON" : "OFF");
+    dp_hz_label(val_str[2], sizeof(val_str[2]));
     static const char *const k_prof_names[6] = {"OFF", "WORK", "READING", "E-INK", "CINEMA", "GAMING"};
     int prof = (int)conf_get("dp_profile", 0);
     if (prof < 0 || prof > 5) prof = 0;
