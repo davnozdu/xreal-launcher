@@ -32,6 +32,7 @@
 #define FPS_PATH "/sys/devices/platform/soc/a0a0000.dp/dprx_video_attrs/fps"
 #define CLK_PATH "/sys/kernel/debug/clk/cgu_dp_vid_clk/clk_enable_count"
 #define MASK_PATH "/tmp/xr-dp-fps"
+#define REAL_PATH "/tmp/xr-dp-fps.real"   /* bind of the real attribute, read fresh each tick */
 #define HOLD_PATH "/tmp/dp-fps.hold"
 #define LOG_PATH "/usrdata/opt/var/log/fpsguard.log"
 #define TICK_MS 300
@@ -74,10 +75,15 @@ static int parse_int(const char *s) {
     return seen ? v : -1;
 }
 
-/* Read an integer attribute through an already-open fd (offset 0 each time). */
-static int read_int_fd(int fd) {
+/* Read an attribute by path. A kept descriptor does not work: these attributes are
+ * seq_file based, so a second read on the same open file returns EOF - the first version of
+ * this daemon published 0 forever because of exactly that. */
+static int read_int_path(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
     char buf[32];
-    ssize_t n = pread(fd, buf, sizeof buf - 1, 0);
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
     if (n <= 0) return -1;
     buf[n] = 0;
     return parse_int(buf);
@@ -104,6 +110,35 @@ static int publish(int value) {
     return w == (ssize_t)len ? 0 : -1;
 }
 
+static int is_mounted_at(const char *path) {
+    FILE *f = fopen("/proc/mounts", "r");
+    if (!f) return 0;
+    char line[512];
+    int hit = 0;
+    while (fgets(line, sizeof line, f))
+        if (strstr(line, " ")) {
+            char *p = strstr(line, path);
+            if (p && (p[strlen(path)] == ' ')) { hit = 1; break; }
+        }
+    fclose(f);
+    return hit;
+}
+
+/* Bind the real attribute somewhere readable first: once MASK_PATH sits on top of it, the
+ * only way to the register is a separate mount of the same file. */
+static int ensure_real(void) {
+    if (is_mounted_at(REAL_PATH)) return 0;
+    int fd = open(REAL_PATH, O_WRONLY | O_CREAT, 0644);
+    if (fd < 0) { logline("real: cannot create %s (%s)", REAL_PATH, strerror(errno)); return -1; }
+    close(fd);
+    if (mount(FPS_PATH, REAL_PATH, NULL, MS_BIND, NULL) != 0) {
+        logline("real: bind %s -> %s failed (%s)", FPS_PATH, REAL_PATH, strerror(errno));
+        return -1;
+    }
+    logline("real: %s bound to %s", FPS_PATH, REAL_PATH);
+    return 0;
+}
+
 static int ensure_mask(void) {
     if (is_mounted()) return 0;
     int fd = open(MASK_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -119,27 +154,22 @@ static int ensure_mask(void) {
 }
 
 int main(void) {
-    int fd_real = open(FPS_PATH, O_RDONLY);   /* stays open: sysfs is re-readable via pread */
-    if (fd_real < 0) {
-        logline("fatal: cannot open %s (%s) - no mask, readers stay exposed", FPS_PATH, strerror(errno));
+    if (read_int_path(CLK_PATH) < 0) {
+        logline("fatal: cannot read %s - no mask, readers stay exposed", CLK_PATH);
         return 1;
     }
-    int fd_clk = open(CLK_PATH, O_RDONLY);
-    if (fd_clk < 0) {
-        logline("fatal: cannot open %s (%s)", CLK_PATH, strerror(errno));
-        return 1;
-    }
+    ensure_real();
     ensure_mask();
     logline("start: publishing fps, hold file %s, tick %d ms", HOLD_PATH, TICK_MS);
 
     int published = -1, last_hold = -1;
     long long next_mount = now_ms() + REMOUNT_EVERY_MS;
     for (;;) {
-        int clk = read_int_fd(fd_clk);
+        int clk = read_int_path(CLK_PATH);
         int hold = access(HOLD_PATH, F_OK) == 0;
         int value = 0;
         if (clk > 0 && !hold) {
-            int fps = read_int_fd(fd_real);
+            int fps = read_int_path(REAL_PATH);
             if (fps > 0) value = fps;
         }
         if (value != published) {
@@ -155,6 +185,7 @@ int main(void) {
         }
         if (now_ms() >= next_mount) {
             next_mount = now_ms() + REMOUNT_EVERY_MS;
+            ensure_real();   /* the whole chain has to be re-established if it was torn down */
             ensure_mask();   /* someone (a stale launcher, an old dp-edid.sh) may umount it */
         }
         usleep(TICK_MS * 1000);
