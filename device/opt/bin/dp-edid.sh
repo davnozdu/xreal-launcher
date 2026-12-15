@@ -1,7 +1,7 @@
 #!/bin/sh
 # dp-edid.sh <id> [fallback_id] - switch the DP EDID the glasses offer the host, safely.
-#  4 = 1920x1080 @ 120 Hz only (macOS then runs the glasses at 120 Hz), 9 = boot default
-#  (90/60/120 multirefresh; macOS picks 60). See dp/edidtool.c for the id list.
+#  4 = 1920x1080 @ 120 Hz only (macOS then runs the glasses at 120 Hz), 5 = 3840x1080 @ 60 Hz
+#  (Full-SBS 3D), 9 = boot default (90/60/120 multirefresh; macOS picks 60). See dp/edidtool.c.
 # A switch drops HPD and the DP video clock for 1-4 s. Reading the RX video registers
 # (dprx_video_attrs: fps, hres, ...) without that clock hangs the SoC, and cpufreqd reads fps
 # every few seconds: fps is masked with 0 until the clock is back. The clock is watched via
@@ -20,6 +20,8 @@ cur=$("$T" get 2>/dev/null | tail -1)
 [ "$cur" = "$ID" ] && { log "edid already $ID"; exit 0; }
 exec 9>/tmp/dp-edid.lock
 flock -n 9 || { log "busy"; exit 1; }
+touch /tmp/dp-edid.busy
+trap 'rm -f /tmp/dp-edid.busy' EXIT
 wait_clk() { n=0; while [ $n -lt $(($1 * 4)) ]; do [ "$(cat $CK 2>/dev/null)" -gt 0 ] 2>/dev/null && return 0; usleep 250000; n=$((n + 1)); done; return 1; }
 
 mode=$(cat /tmp/dp.mode 2>/dev/null)
@@ -38,8 +40,9 @@ else
     usleep 1500000
     if wait_clk 15; then rc=1; else log "no link with $FB either: fps stays masked"; mounted=0; rc=2; fi
 fi
-usleep 500000
+usleep 800000
 [ "$mounted" = 1 ] && umount $V/fps
 [ -n "$mode" ] && echo "$mode" > /tmp/dp.mode
+rm -f /tmp/dp-edid.busy
 log "done rc=$rc"
 exit $rc

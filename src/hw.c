@@ -759,15 +759,19 @@ static void dp_hz_label(char *out, size_t n) {
 
 int hw_dp3d_get(void) {
     int m = (int)conf_get("dp_3d", 0);
-    return (m < 0 || m > 2) ? 0 : m;
+    return (m < 0 || m > 3) ? 0 : m;
 }
 void hw_dp3d_cycle(void) {
+    int cur = hw_dp3d_get();
+    int next = (cur + 1) % 4;
     char v[8];
-    snprintf(v, sizeof(v), "%d", (hw_dp3d_get() + 1) % 3);
+    snprintf(v, sizeof(v), "%d", next);
     conf_set("dp_3d", v);
+    if (next == 3) run_detached("/usrdata/opt/bin/dp-edid.sh", "5");
+    else if (cur == 3) run_detached("/usrdata/opt/bin/dp-edid.sh", dp_hz_edid(dp_hz_get()));
 }
 const char *hw_dp3d_name(int mode) {
-    return mode == 1 ? "SBS" : mode == 2 ? "TOP-BOTTOM" : "OFF";
+    return mode == 1 ? "SBS" : mode == 2 ? "TOP-BOTTOM" : mode == 3 ? "FULL-SBS" : "OFF";
 }
 
 /* USB Tunnel (xreal-xbulk): an extra raw USB bulk interface that XREAL Stream uses instead of

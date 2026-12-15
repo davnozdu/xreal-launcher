@@ -313,6 +313,7 @@ static volatile int g_dp_3d = 0, g_dp_3d_swap = 0, g_dp_3d_method = 0;
 static volatile int g_dp_3d_depth = 0;
 static int g_s3d_cur = 0;   /* stereo layout baked into g_vsync_TT */
 static int stereo_now(void) {
+    if (!g_app && g_dims[0] >= 3000 && g_dims[1] >= 360) return 3; /* Full-SBS (3840x1080 -> 2x1920x1080) */
     return (!g_app && g_dims[0] >= 640 && g_dims[1] >= 360) ? g_dp_3d : 0;
 }
 static int eye_is_right(int e) { return (e == 1) != (g_dp_3d_swap != 0); }
@@ -329,8 +330,9 @@ static void compute_stereo_T(const double T[9], double TT[2][9]) {
         double sh = e == 0 ? -d + hit : d - hit;
         for (int j = 0; j < 9; j++) TT[e][j] = T[j];
         for (int j = 0; j < 3; j++) TT[e][j] += sh * T[6 + j];
-        if (g_s3d_cur) {
-            /* source' = S * source: halve one axis, method 1 also adds the half's offset */
+        if (g_s3d_cur == 1 || g_s3d_cur == 2) {
+            /* source' = S * source: halve one axis, method 1 also adds the half's offset.
+             * Full-SBS (3) already has full 1920x1080 per eye, so scale stays 1.0. */
             int r = g_s3d_cur == 1 ? 0 : 1;
             double off = 0;
             if (g_dp_3d_method == 1 && eye_is_right(e)) off = r == 0 ? g_dims[0] / 2.0 : g_dims[1] / 2.0;
@@ -1140,8 +1142,14 @@ static int vo_cb(int is_vo0, int event, void *info, int size) {
     uint32_t sw = sn.d[0], shh = sn.d[1];
     uint32_t pa_y = sn.pa[0], pa_u = sn.pa[1], pa_v = sn.pa[2];
     int s3d = g_s3d_cur;
-    int s_now = (!g_app && sn.d[0] >= 640 && sn.d[1] >= 360) ? g_dp_3d : 0;
-    if (s3d && g_dp_3d_method == 0 && s3d == s_now) {
+    int s_now = (!g_app && sn.d[0] >= 3000 && sn.d[1] >= 360) ? 3
+              : (!g_app && sn.d[0] >= 640 && sn.d[1] >= 360) ? g_dp_3d : 0;
+    if (s_now == 3) {
+        /* Full-SBS (3840x1080): always split into two 1920x1080 eyes (GDC max input width is 1920) */
+        int right = eye_is_right(eye);
+        sw /= 2;
+        if (right) { pa_y += sw; pa_u += sw / 2; pa_v += sw / 2; }
+    } else if (s3d && g_dp_3d_method == 0 && s3d == s_now) {
         /* this eye's half of the frame (YUV420P: chroma is half width, half height) */
         int right = eye_is_right(eye);
         if (s3d == 1) {

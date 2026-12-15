@@ -1471,7 +1471,7 @@ int main(int argc, char **argv) {
             }
         }
         if (g_dp_host && g_dp_on && !stream.player) {
-            if (dp_fps_active()) {
+            if (dp_fps_active() || access("/tmp/dp-edid.busy", F_OK) == 0) {
                 dp_lost_since = 0;
             } else {
                 if (dp_lost_since == 0) dp_lost_since = now;
