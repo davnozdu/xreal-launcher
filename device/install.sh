@@ -52,7 +52,7 @@ for f in net.sh udhcpc.script net-event.sh timesync.sh; do
     cp -f "$HERE/opt/$f" "$B/$f" && chmod +x "$B/$f" || exit 1
 done
 # menu entries and the launcher call these from /usrdata/opt/bin
-for f in airmouse.sh sensors.sh sensors-follow.sh portal-sync.sh portal-browser.sh portal-demo.sh kb-ask.sh pilot-off.sh cloud-open.sh dp-edid.sh; do
+for f in airmouse.sh sensors.sh sensors-follow.sh portal-sync.sh portal-browser.sh portal-demo.sh kb-ask.sh pilot-off.sh cloud-open.sh dp-edid.sh dp-fps.sh boot-guard.sh early-telnet.sh; do
     cp -f "$HERE/opt/bin/$f" "$B/bin/$f" && chmod +x "$B/bin/$f" || exit 1
 done
 cp -f "$HERE/opt/lib/scan_apps.sh" "$B/lib/scan_apps.sh" && chmod +x "$B/lib/scan_apps.sh"
@@ -60,6 +60,13 @@ cp -f "$HERE/opt/init.d/S45-net" "$B/init.d/S45-net" && chmod +x "$B/init.d/S45-
 cp -f "$HERE/opt/init.d/S46-timesync" "$B/init.d/S46-timesync" && chmod +x "$B/init.d/S46-timesync"
 cp -f "$HERE/opt/init.d/S50-launcher" "$B/init.d/S50-launcher" && chmod +x "$B/init.d/S50-launcher"
 cp -f "$HERE/opt/init.d/S47-dp" "$B/init.d/S47-dp" && chmod +x "$B/init.d/S47-dp"
+# boot guard: counts boots that never came up, drops to the plain boot EDID after two,
+# and puts telnetd on 2223 as early as userland allows (see docs/boot-recovery.md)
+cp -f "$HERE/opt/init.d/S41-boot-guard" "$B/init.d/S41-boot-guard" && chmod +x "$B/init.d/S41-boot-guard"
+if ! grep -q 'early-telnet' /usrdata/run.sh 2>/dev/null; then
+    sed -i '1a # rescue: telnetd before anything that can hang the DP path\n[ -x /usrdata/opt/bin/early-telnet.sh ] && /usrdata/opt/bin/early-telnet.sh 2>/dev/null' /usrdata/run.sh 2>/dev/null \
+        && say "early telnetd hook added to /usrdata/run.sh"
+fi
 # звук для режима обычной USB-гарнитуры: усилитель очков сам не включается
 cp -f "$HERE/opt/audiod.sh" "$B/audiod.sh" && chmod +x "$B/audiod.sh" || exit 1
 cp -f "$HERE/opt/audio_on.sh" "$B/audio_on.sh" && chmod +x "$B/audio_on.sh" || exit 1

@@ -1,0 +1,9 @@
+#!/bin/sh
+# S41-boot-guard - first unit of the opt tree: count this boot and make the device
+# reachable before anything that has ever hung it (DP EDID switch, dpgdc, launcher).
+G=/usrdata/opt/bin/boot-guard.sh
+[ -x "$G" ] && "$G" mark >/dev/null 2>&1
+[ -x /usrdata/opt/bin/early-telnet.sh ] && /usrdata/opt/bin/early-telnet.sh
+# The counter is cleared by S47-dp's survive check (a watcher forked from here does not
+# outlive rc.unslung).
+exit 0
