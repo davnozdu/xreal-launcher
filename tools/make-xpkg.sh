@@ -1,7 +1,8 @@
 #!/bin/sh
 # make-xpkg.sh VERSION DIST OUT.tar.gz - пакет launcher для xreal-pkg (раскладка от /usrdata).
 # DIST: собранные CI бинарники (xreal_launcher, xrealmouse, vbtool, audq, xreal_audiod,
-# xreal_timesync, xreal_als, xrealkbd, setlo, dpgdc, edidtool, phost, *.so, xreal-console-tools.tar.gz).
+# xreal_timesync, xreal_als, xrealkbd, setlo, dpgdc, edidtool, phost, xreal_fpsguard, *.so,
+# xreal-console-tools.tar.gz).
 set -eu
 VER=$1; D=$(cd "$2" && pwd); OUT=$3
 HERE=$(cd "$(dirname "$0")/.." && pwd)
@@ -18,7 +19,7 @@ mkdir -p "$P/opt/share/launcher"; cp "$HERE/device/etc/mdev.conf.append" "$P/opt
 echo "dp_max=504000" > "$P/opt/cpufreq.conf"
 
 mkdir -p "$P/opt/bin" "$P/opt/lib" "$P/opt/var" "$P/opt/phost"
-for b in xreal_launcher xrealmouse vbtool audq xreal_audiod xreal_timesync xreal_als xrealkbd setlo; do
+for b in xreal_launcher xrealmouse vbtool audq xreal_audiod xreal_timesync xreal_als xrealkbd setlo xreal_fpsguard; do
     install -m 755 "$D/$b" "$P/opt/bin/$b"
 done
 install -m 755 "$D/dpgdc" "$P/opt/var/dpgdc"
