@@ -101,6 +101,7 @@ static int g_dp_on = 0;          /* DP wanted while no menu/app is on screen */
 #define PILOT_SV_CTL "/etc/services/pilot/supervise/control"
 #define PILOT_OFF_MARK "/tmp/pilot-off"
 #define DP_FPS_PATH "/sys/devices/platform/soc/a0a0000.dp/dprx_video_attrs/fps"
+#define DP_CLK_PATH "/sys/kernel/debug/clk/cgu_dp_vid_clk/clk_enable_count"
 #define DP_HPD_PATH "/sys/devices/platform/soc/a0a0000.dp/dprx_config_attrs/hpd"
 #define DP_FPS_MASK "/tmp/xr-dp-fps.0"
 #define DP_FPS_HOLD "/tmp/dp-fps.hold"     /* read by xreal_fpsguard */
@@ -194,7 +195,18 @@ static int pilot_sv_send(const char *cmd) {
     return n == (ssize_t)strlen(cmd) ? 0 : -1;
 }
 
+/* Reading the fps register with the video clock stopped hangs the SoC (dw_wdt then resets
+ * the glasses). xreal_fpsguard normally masks the attribute so this read is a plain file,
+ * but the guard is a RAM-only daemon: check the clock as well, so the launcher stays safe
+ * when the mask is missing (before S42, or if the guard died). */
 static int dp_fps_active(void) {
+    int cfd = open(DP_CLK_PATH, O_RDONLY);
+    if (cfd >= 0) {
+        char clk[16] = {0};
+        ssize_t cn = read(cfd, clk, sizeof(clk) - 1);
+        close(cfd);
+        if (cn <= 0 || strtol(clk, NULL, 10) <= 0) return 0;
+    }
     int fd = open(DP_FPS_PATH, O_RDONLY);
     if (fd < 0) return 0;
     char buf[16] = {0};
