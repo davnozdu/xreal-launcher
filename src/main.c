@@ -1459,6 +1459,7 @@ int main(int argc, char **argv) {
     int64_t auto_menu_at = g_cfg.pilot_autostart ? 0 : now_ms() + 2000;
     int64_t dp_boot_wait_at = 0;
     int64_t dp_boot_next_poll = 0;
+    int64_t dp_boot_hard_stop = 0;
     int64_t dp_lost_since = 0;
     if (g_dp_host && g_dp_on) {
         if (dp_fps_active()) {
@@ -1469,6 +1470,7 @@ int main(int argc, char **argv) {
             g_dp_on = 0;
             auto_menu_at = 0;
             dp_boot_wait_at = now_ms() + 2500;
+            dp_boot_hard_stop = now_ms() + 12000;   /* cap for waiting out an EDID switch */
             dp_boot_next_poll = now_ms() + 100;
         }
     }
@@ -1486,11 +1488,18 @@ int main(int argc, char **argv) {
         int64_t now = now_ms();
         if (dp_boot_wait_at && now >= dp_boot_next_poll) {
             dp_boot_next_poll = now + 100;
+            int switching = access("/tmp/dp-edid.busy", F_OK) == 0 ||
+                            access(DP_FPS_HOLD, F_OK) == 0;
             if (dp_fps_active()) {
                 dp_boot_wait_at = 0;
                 log_msg("dp_at_boot: DP signal active -> showing DP");
                 g_dp_on = 1;
                 dp_show(1);
+            } else if (switching && now < dp_boot_hard_stop) {
+                /* The boot EDID switch is still running (dp-edid.sh holds fps at 0 on
+                 * purpose), so 0 here means "not yet", not "no host". Keep waiting, but
+                 * never past the hard cap: a switch that never finishes is a real failure. */
+                dp_boot_wait_at = now + 100;
             } else if (now >= dp_boot_wait_at) {
                 dp_boot_wait_at = 0;
                 log_msg("dp_at_boot: no DP signal -> opening menu instead of rainbow");

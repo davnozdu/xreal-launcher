@@ -73,8 +73,16 @@ case "${hz:-120}" in 120) edid=4 ;; 90) edid=3 ;; 60) edid=1 ;; *) edid=9 ;; esa
     # dpgdc must start as early as before (the launcher switches VO to DPRX right after it;
     # a delayed start made the two fight and left the lenses black), so no extra wait here.
     # If frames do arrive after dpgdc has started paused, the one-shot watcher below rescues it.
-    dpfps=$(/usrdata/opt/bin/dp-fps.sh 2>/dev/null)
-    [ "$dpb" = "1" ] && [ "${dpfps:-0}" != "0" ] && DP0=on || DP0=off
+    # dpgdc's own default. With a host on the cable it must start unpaused: a single fps read
+    # right after the switch is not reliable (the guard publishes on its own tick, and the
+    # switch holds 0), and DP0=off closes a loop - paused dpgdc -> clock down -> fps 0 -> stays
+    # paused -> no picture at boot.
+    if [ "$dp_host" = "1" ] && [ "$dpb" = "1" ]; then
+        DP0=on
+    else
+        dpfps=$(/usrdata/opt/bin/dp-fps.sh 2>/dev/null)
+        [ "$dpb" = "1" ] && [ "${dpfps:-0}" != "0" ] && DP0=on || DP0=off
+    fi
     ( n=0; while [ "$n" -lt 150 ]; do
           [ -f /tmp/dp.mode ] && exit 0
           if [ "$(/usrdata/opt/bin/dp-fps.sh 2>/dev/null)" != "0" ]; then
