@@ -53,23 +53,22 @@ case "${hz:-120}" in 120) edid=4 ;; 90) edid=3 ;; 60) edid=1 ;; *) edid=9 ;; esa
     # not use DP), and there the EDID switch would only burn its 10 s + 15 s clock waits and
     # leave the wrong EDID behind, so skip it - a boot without DP is still a healthy boot
     # (the survive check counts dpgdc, not frames).
+    # Zero wait here: the switch has to stay in front of dpgdc, so nothing in this path may
+    # sleep. If the alt mode is not up yet the switch is deferred to a watcher that runs after
+    # dpgdc is already alive (same result as switching from the menu, at no cost to boot).
     dp_host=0
-    n=0
-    while [ "$n" -lt 8 ]; do
-        for a in /sys/class/typec/port0/port0.*/active; do
-            [ -e "$a" ] || continue
-            [ "$(cat "$a" 2>/dev/null)" = "yes" ] && { dp_host=1; break; }
-        done
-        [ "$dp_host" = "1" ] && break
-        sleep 0.25; n=$((n + 1))
+    for a in /sys/class/typec/port0/port0.*/active; do
+        [ -e "$a" ] || continue
+        [ "$(cat "$a" 2>/dev/null)" = "yes" ] && { dp_host=1; break; }
     done
+    echo "$(cut -d' ' -f1 /proc/uptime) dp host on cable: $dp_host" >> "$V/log/s47.log"
     if [ "$dp_host" = "1" ]; then
         # DP Refresh (dp_hz, default 120; 0 = AUTO): the boot EDID offers 90/60/120 and macOS
         # takes 60. Offer only the chosen rate (EDID 4/3/1) before dpgdc starts; dp-edid.sh
         # falls back to the boot EDID if the host does not bring the link up with it.
         [ "$edid" != "9" ] && [ -x /usrdata/opt/bin/dp-edid.sh ] && /usrdata/opt/bin/dp-edid.sh "$edid" 9
     else
-        echo "$(cut -d' ' -f1 /proc/uptime) no DP host on the cable: EDID left as it is" >> "$V/log/s47.log"
+        echo "$(cut -d' ' -f1 /proc/uptime) no DP host yet: EDID switch deferred" >> "$V/log/s47.log"
     fi
     # dpgdc must start as early as before (the launcher switches VO to DPRX right after it;
     # a delayed start made the two fight and left the lenses black), so no extra wait here.
@@ -85,6 +84,22 @@ case "${hz:-120}" in 120) edid=4 ;; 90) edid=3 ;; 60) edid=1 ;; *) edid=9 ;; esa
           fi
           sleep 0.1; n=$((n + 1))
       done ) &
+    # A host that negotiates the alt mode a moment after us: switch then, from the background.
+    if [ "$dp_host" != "1" ] && [ "$edid" != "9" ] && [ -x /usrdata/opt/bin/dp-edid.sh ]; then
+        ( n=0
+          while [ "$n" -lt 24 ]; do
+              for a in /sys/class/typec/port0/port0.*/active; do
+                  [ -e "$a" ] || continue
+                  if [ "$(cat "$a" 2>/dev/null)" = "yes" ]; then
+                      echo "$(cut -d' ' -f1 /proc/uptime) dp host appeared: switching EDID to $edid" >> "$V/log/s47.log"
+                      /usrdata/opt/bin/dp-edid.sh "$edid" 9
+                      exit 0
+                  fi
+              done
+              sleep 0.25; n=$((n + 1))
+          done
+          echo "$(cut -d' ' -f1 /proc/uptime) no dp host after 6 s: EDID left alone" >> "$V/log/s47.log" ) &
+    fi
     # Survive check: dpgdc alive for 25 s means this boot is good -> clear both counters.
     # It must be a child of THIS subshell (which becomes dpgdc): a watcher forked by an
     # init.d script is killed when rc.unslung finishes, which is why "wait" there never ran.
