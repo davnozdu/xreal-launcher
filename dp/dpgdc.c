@@ -61,12 +61,18 @@ static uint32_t g_dummy_pa;
 static uint32_t g_gray_uv_pa; /* 1024x540 0x80 chroma plane for 0-CPU E-Ink READING mode (no text rainbow) */
 static volatile int g_app, g_app_gone;
 static volatile uint32_t g_fmt = 2;   /* an app frame (launcher menu, player) is on screen */
+/* Seqlock over g_cur/g_dims/g_fmt (odd while a writer updates them): the VO callbacks never
+ * feed the GDC a torn frame (Y of the new frame with U/V or size of the old one). */
+static volatile uint32_t g_fseq;
+static void frame_wbegin(void) { g_fseq++; __sync_synchronize(); }
+static void frame_wend(void) { __sync_synchronize(); g_fseq++; }
 static void set_dummy(void) {
     if (!g_dummy_pa) return;
+    frame_wbegin();
     g_fmt = 2;
     g_dims[0] = 64; g_dims[1] = 36; g_dims[2] = 64; g_dims[3] = 32; g_dims[4] = 32;
     g_cur[0] = g_dummy_pa; g_cur[1] = g_dummy_pa + 2304; g_cur[2] = g_dummy_pa + 2880;
-    __sync_synchronize();
+    frame_wend();
     g_have_frame = 1;
 }
 /* Live GDC control: /tmp/gdc_h lines "eye mode m00 m01 m02 m10 m11 m12 m20 m21 m22"
@@ -300,6 +306,11 @@ static double g_loupe_cur = 1.0;
  * an unaligned chroma address). The warp table then stretches the half back to 16:9.
  * Only for live DP frames: the launcher menu and app frames stay 2D. */
 static volatile int g_dp_3d = 0, g_dp_3d_swap = 0, g_dp_3d_method = 0;
+/* 3D Depth (dp_3d_depth, display px, + = whole scene further away): horizontal image
+ * translation of the two halves, the usual comfort control. It moves the scene in depth
+ * without changing the amount of depth: fixes scenes that pop out too far, or a background
+ * that makes the eyes diverge. */
+static volatile int g_dp_3d_depth = 0;
 static int g_s3d_cur = 0;   /* stereo layout baked into g_vsync_TT */
 static int stereo_now(void) {
     return (!g_app && g_dims[0] >= 640 && g_dims[1] >= 360) ? g_dp_3d : 0;
@@ -307,9 +318,15 @@ static int stereo_now(void) {
 static int eye_is_right(int e) { return (e == 1) != (g_dp_3d_swap != 0); }
 
 static void compute_stereo_T(const double T[9], double TT[2][9]) {
-    double d = g_disp_sign * (80.06 / g_dist_m - 80.06 / 4.0);
+    /* 2D: the screen distance moves the screen's stereo plane. 3D: the film's zero-parallax
+     * plane stays at 4 m (the captured optics; where the eyes focus) so the film's own depth
+     * does not fight the lens focus; Screen Distance then only changes the screen size. */
+    double d = g_s3d_cur ? 0.0 : g_disp_sign * (80.06 / g_dist_m - 80.06 / 4.0);
+    double hit = g_s3d_cur ? g_dp_3d_depth / 2.0 : 0.0;
     for (int e = 0; e < 2; e++) {
-        double sh = e == 0 ? -d : d;   /* content right for the left eye: source x - d */
+        /* content right for the left eye: source x - d; depth > 0 moves the left eye's
+         * picture left and the right eye's right (uncrossed = further) */
+        double sh = e == 0 ? -d + hit : d - hit;
         for (int j = 0; j < 9; j++) TT[e][j] = T[j];
         for (int j = 0; j < 3; j++) TT[e][j] += sh * T[6 + j];
         if (g_s3d_cur) {
@@ -868,11 +885,12 @@ static void *pose_thread(void *arg) {
                     FILE *cf = fopen("/usrdata/xreal_launcher.conf", "r");
                     if (cf) {
                         char l[128]; int mode = 1, prof = 0, hdr = 0, tone = 0; double tau = 1.2, dist = 400;
-                        int s3d = 0, s3swap = 0, s3m = 0;
+                        int s3d = 0, s3swap = 0, s3m = 0, s3depth = 0;
                         while (fgets(l, sizeof l, cf)) {
                             if (!strncmp(l, "dp_3d=", 6)) s3d = atoi(l + 6);
                             else if (!strncmp(l, "dp_3d_swap=", 11)) s3swap = atoi(l + 11);
                             else if (!strncmp(l, "dp_3d_method=", 13)) s3m = atoi(l + 13);
+                            else if (!strncmp(l, "dp_3d_depth=", 12)) s3depth = atoi(l + 12);
                             else if (!strncmp(l, "follow_mode=", 12)) mode = atoi(l + 12);
                             else if (!strncmp(l, "follow_tau=", 11)) tau = atof(l + 11);
                             else if (!strncmp(l, "dp_distance_cm=", 15)) dist = atof(l + 15);
@@ -887,6 +905,10 @@ static void *pose_thread(void *arg) {
                         g_dp_3d_swap = s3swap != 0;
                         g_dp_3d_method = s3m == 1;
                         g_dp_3d = s3d;
+                        if (s3depth < -80) s3depth = -80;
+                        if (s3depth > 80) s3depth = 80;
+                        if (s3depth != g_dp_3d_depth) printf("dp: 3d depth %+d px\n", s3depth);
+                        g_dp_3d_depth = s3depth;
                         if (prof < 0 || prof > 5) prof = 0;
                         hdr = hdr ? 1 : 0;
                         if (tone < 0 || tone > 2) tone = 0;
@@ -1039,6 +1061,60 @@ static void *warp_thread(void *arg) {
     }
     return NULL;
 }
+/* Both eyes show the SAME source frame. Each eye's GDC is fed from its own VO callback; a DP
+ * frame published between the two callbacks of one refresh used to reach one eye a refresh
+ * (8.3 ms) before the other: harmless in 2D, but in 3D moving objects then get a false
+ * disparity (depth shimmer on motion). The first callback of a refresh takes a consistent
+ * snapshot (seqlock) and the other eye reuses it if it comes within EYESYNC_US. */
+struct fsnap { uint32_t pa[3], d[5], fmt; };
+static struct fsnap g_snap;
+static int64_t g_snap_us;
+static int g_snap_eye = -1;
+static volatile int g_snap_lock;
+static int64_t g_eyesync_us = 4000;   /* half a 120 Hz refresh; env EYESYNC_US, 0 = off */
+static int64_t g_eye_last_us[2];
+/* stats for the 5 s line: offset eye0 -> eye1 callback, shared / own snapshots */
+static volatile int64_t g_eoff_min = 1 << 30, g_eoff_max, g_eoff_sum;
+static volatile int g_eoff_n, g_sync_shared, g_sync_own;
+static void frame_read(struct fsnap *s) {
+    for (int i = 0; i < 100; i++) {
+        uint32_t q = g_fseq;
+        if (q & 1) continue;
+        __sync_synchronize();
+        for (int k = 0; k < 3; k++) s->pa[k] = g_cur[k];
+        for (int k = 0; k < 5; k++) s->d[k] = g_dims[k];
+        s->fmt = g_fmt;
+        __sync_synchronize();
+        if (g_fseq == q) return;
+    }
+}
+static void frame_for_eye(int eye, struct fsnap *out) {
+    int64_t now = now_us_dp();
+    while (__sync_lock_test_and_set(&g_snap_lock, 1)) { }
+    int other = 1 - eye;
+    if (g_eye_last_us[other]) {
+        int64_t dt = now - g_eye_last_us[other];
+        if (eye == 1 && dt >= 0 && dt < 8400) {
+            if (dt < g_eoff_min) g_eoff_min = dt;
+            if (dt > g_eoff_max) g_eoff_max = dt;
+            g_eoff_sum += dt; g_eoff_n++;
+        }
+    }
+    g_eye_last_us[eye] = now;
+    if (g_eyesync_us > 0 && g_snap_eye == other && now - g_snap_us < g_eyesync_us) {
+        *out = g_snap;          /* second eye of this refresh: same frame as the first */
+        g_snap_eye = -1;
+        g_sync_shared++;
+    } else {
+        frame_read(&g_snap);
+        g_snap_us = now;
+        g_snap_eye = eye;
+        *out = g_snap;
+        g_sync_own++;
+    }
+    __sync_lock_release(&g_snap_lock);
+}
+
 static int vo_cb(int is_vo0, int event, void *info, int size) {
     (void)info; (void)size;
     int vo = is_vo0 ? 0 : 1;
@@ -1059,10 +1135,13 @@ static int vo_cb(int is_vo0, int event, void *info, int size) {
     int eye = vo;  /* VO0 = eye0 (gdc1), VO1 = eye1 (gdc0) */
     if (g_warp_phase == 0) vsync_pose_update(eye);
     uint8_t *p = g_proc_tpl[eye];
-    uint32_t sw = g_dims[0], shh = g_dims[1];
-    uint32_t pa_y = g_cur[0], pa_u = g_cur[1], pa_v = g_cur[2];
+    struct fsnap sn;
+    frame_for_eye(eye, &sn);
+    uint32_t sw = sn.d[0], shh = sn.d[1];
+    uint32_t pa_y = sn.pa[0], pa_u = sn.pa[1], pa_v = sn.pa[2];
     int s3d = g_s3d_cur;
-    if (s3d && g_dp_3d_method == 0 && s3d == stereo_now()) {
+    int s_now = (!g_app && sn.d[0] >= 640 && sn.d[1] >= 360) ? g_dp_3d : 0;
+    if (s3d && g_dp_3d_method == 0 && s3d == s_now) {
         /* this eye's half of the frame (YUV420P: chroma is half width, half height) */
         int right = eye_is_right(eye);
         if (s3d == 1) {
@@ -1070,18 +1149,18 @@ static int vo_cb(int is_vo0, int event, void *info, int size) {
             if (right) { pa_y += sw; pa_u += sw / 2; pa_v += sw / 2; }
         } else {
             shh /= 2;
-            if (right) { pa_y += shh * g_dims[2]; pa_u += (shh / 2) * g_dims[3]; pa_v += (shh / 2) * g_dims[4]; }
+            if (right) { pa_y += shh * sn.d[2]; pa_u += (shh / 2) * sn.d[3]; pa_v += (shh / 2) * sn.d[4]; }
         }
     }
     w32(p, 0x0c, sw); w32(p, 0x10, shh);
-    w32(p, 0x14, g_dims[2]); w32(p, 0x18, g_dims[3]); w32(p, 0x1c, g_dims[4]);
+    w32(p, 0x14, sn.d[2]); w32(p, 0x18, sn.d[3]); w32(p, 0x1c, sn.d[4]);
     if (g_dp_active_display && g_dp_profile == 3 && g_gray_uv_pa) {
         /* E-INK mode (profile 3): feed neutral 0x80 U/V plane -> pure 1920x1080 luma, 0% CPU, 0 text rainbow */
         pa_u = g_gray_uv_pa;
         pa_v = g_gray_uv_pa;
     }
     w32(p, 0x44, pa_y); w32(p, 0x48, pa_u); w32(p, 0x4c, pa_v);
-    w32(p, 0x08, g_fmt);
+    w32(p, 0x08, sn.fmt);
     if (g_hmode[eye] >= 0) { w32(p, 0x85, (uint32_t)g_hmode[eye]); memcpy(p + 0x89, (const void *)g_h[eye], 36); p[0x84] = (uint8_t)g_hupd[eye]; }
     if (g_proc(p, 0)) cb_proc_err++;
     return 0;
@@ -1224,10 +1303,11 @@ static void *app_thread(void *arg) {
         if (fs->seq != s1) continue;
         last = s1;
         if (!w || !h || !y || !fs->active) continue;
+        frame_wbegin();
         g_dims[0] = w; g_dims[1] = h; g_dims[2] = sy; g_dims[3] = sc; g_dims[4] = sc;
         g_fmt = fs->fmt ? fs->fmt : 2;
         g_cur[0] = y; g_cur[1] = u; g_cur[2] = v;
-        __sync_synchronize();
+        frame_wend();
         g_have_frame = 1;
         g_app_pid = (int)fs->pid;
         if (!g_app) { g_app = 1; printf("app frame: pid %d %ux%u\n", (int)fs->pid, w, h); }
@@ -1465,6 +1545,7 @@ int main(void) {
         }
     }
     { pthread_t th; pthread_create(&th, NULL, warp_thread, NULL); pthread_detach(th); }
+    if (getenv("EYESYNC_US")) g_eyesync_us = atoll(getenv("EYESYNC_US"));
     g_3dof = getenv("NO3DOF") == NULL; g_conv = getenv("CONV") ? atoi(getenv("CONV")) : 28; if (getenv("TAU")) g_tau = atof(getenv("TAU"));
     { pthread_t th; pthread_create(&th, NULL, pose_thread, NULL);
     { pthread_t at; pthread_create(&at, NULL, app_thread, NULL); } pthread_detach(th); }
@@ -1711,10 +1792,11 @@ int main(void) {
         }
         consec = 0;
         if (g_cb_mode && !g_app) {
+            frame_wbegin();
             g_dims[0] = r32(f, 4); g_dims[1] = r32(f, 8); g_dims[2] = r32(f, 0x70); g_dims[3] = r32(f, 0x74); g_dims[4] = r32(f, 0x78);
             g_fmt = 2;
             g_cur[0] = (uint32_t)r64(f, 0x28); g_cur[1] = (uint32_t)r64(f, 0x30); g_cur[2] = (uint32_t)r64(f, 0x38);
-            __sync_synchronize();
+            frame_wend();
             g_have_frame = 1;
         }
         dp_shm_publish(r32(f, 4), r32(f, 8), r32(f, 0x70), r32(f, 0x74),
@@ -1753,6 +1835,11 @@ int main(void) {
         if (t - last >= 5000) {
             printf("t=%.0fs %.1f fps, fails %d, proc errors %d, cb vo0 e1/2/4 %d/%d/%d vo1 %d/%d/%d cberr %d\n", (t - t0) / 1000, window * 1000.0 / (t - last), fails, perr,
                    cb_count[0][1], cb_count[0][2], cb_count[0][4], cb_count[1][1], cb_count[1][2], cb_count[1][4], cb_proc_err);
+            if (g_eoff_n)
+                printf("eyesync: eye0->eye1 cb offset min/avg/max %lld/%lld/%lld us, shared %d own %d (window %lld us)\n",
+                       (long long)g_eoff_min, (long long)(g_eoff_sum / g_eoff_n), (long long)g_eoff_max,
+                       g_sync_shared, g_sync_own, (long long)g_eyesync_us);
+            g_eoff_min = 1 << 30; g_eoff_max = 0; g_eoff_sum = 0; g_eoff_n = 0; g_sync_shared = 0; g_sync_own = 0;
             last = t;
             window = 0;
         }
