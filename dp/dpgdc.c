@@ -252,6 +252,11 @@ static void build_T(const double *Mt /* M^T or NULL */, double T[9]) {
 /* phost (stock 3DoF over libimu) runs only while head follow is on: with follow off the
  * IMU is not used at all and stopping phost lets the sensors power down. */
 static int g_follow = 1;
+/* VR head tracking for a player on the host (mpv-xreal-vr-player): while a client keeps
+ * subscribing over UDP (posecast_thread), the IMU runs whatever follow_mode says and the
+ * picture stays head-locked - the host renders the head rotation itself. */
+static volatile int g_vr_cast = 0;
+static volatile uint32_t g_recenter_count = 0; /* user recenters (/tmp/pose_recenter), sent to the VR client */
 static pid_t g_phost = 0;
 static void phost_start(void) {
     if (g_phost > 0) return;
@@ -347,7 +352,7 @@ static void vsync_pose_update(int eye) {
         int s = stereo_now();
         if (s != g_s3d_cur) { g_s3d_cur = s; g_static_dirty = 1; }
     }
-    if (!g_follow) {
+    if (!g_follow || g_vr_cast) {
         if (g_static_dirty) {
             double T[9];
             build_T(NULL, T);
@@ -938,7 +943,7 @@ static void *pose_thread(void *arg) {
                 }
             }
         }
-        if (!g_follow) {
+        if (!g_follow && !g_vr_cast) {
             if (g_phost > 0 || sh) {
                 g_pose_shm = NULL;
                 usleep(20000);
@@ -974,6 +979,7 @@ static void *pose_thread(void *arg) {
         if (access("/tmp/pose_recenter", F_OK) == 0) {
             unlink("/tmp/pose_recenter");
             g_pose_recenter_req = 1;
+            g_recenter_count++;
             printf("3dof: recentered\n");
         }
         {   /* Live virtual loupe zoom (1.0..2.5) via /tmp/dp_zoom (tmpfs, <40 ms response) */
@@ -1040,6 +1046,64 @@ static void *pose_thread(void *arg) {
                 continue;
             }
         }
+    }
+    return NULL;
+}
+/* Pose to the host over UDP 8768. A client sends "XRP1SUB" (at least every 3 s); dpgdc
+ * then streams every new phost pose to it, at most one packet per 2 ms:
+ *   "XRP1", u32 seq, u64 pose CLOCK_MONOTONIC ns, f32 q[4] (x y z w, Pilot head frame:
+ *   X right, Y up, Z back), u64 send CLOCK_MONOTONIC ns, u32 recenter count  (44 bytes,
+ *   little endian). Rotation only: the client takes the pose at a new recenter count (the
+ *   glasses' usual recenter gesture) as its new "straight ahead". */
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <poll.h>
+struct __attribute__((packed)) posecast_pkt { char magic[4]; uint32_t seq; uint64_t t_ns; float q[4]; uint64_t send_ns; uint32_t recenter; };
+static uint64_t now_ns(void) {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+static void *posecast_thread(void *arg) {
+    (void)arg;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a = {0};
+    a.sin_family = AF_INET; a.sin_port = htons(8768); a.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof a) < 0) { printf("vr: posecast bind failed\n"); return NULL; }
+    struct sockaddr_in cli = {0};
+    uint64_t last_sub = 0, last_send = 0;
+    uint32_t last_seq = 0, out_seq = 0;
+    for (;;) {
+        struct pollfd pf = {fd, POLLIN, 0};
+        if (poll(&pf, 1, g_vr_cast ? 1 : 500) > 0) {
+            char b[16]; struct sockaddr_in from; socklen_t fl = sizeof from;
+            ssize_t n = recvfrom(fd, b, sizeof b, 0, (struct sockaddr *)&from, &fl);
+            if (n >= 7 && !memcmp(b, "XRP1SUB", 7)) {
+                if (!g_vr_cast || cli.sin_addr.s_addr != from.sin_addr.s_addr || cli.sin_port != from.sin_port)
+                    printf("vr: head tracking client %s:%d\n", inet_ntoa(from.sin_addr), ntohs(from.sin_port));
+                cli = from; last_sub = now_ns();
+                if (!g_vr_cast) { g_vr_cast = 1; g_static_dirty = 1; }
+            }
+        }
+        uint64_t t = now_ns();
+        if (g_vr_cast && t - last_sub > 3000000000ull) {
+            g_vr_cast = 0; g_static_dirty = 1; g_pose_recenter_req = 1;
+            printf("vr: head tracking client gone\n");
+        }
+        struct xreal_pose_shm *sh = g_pose_shm;
+        if (!g_vr_cast || !sh || t - last_send < 2000000ull) continue;
+        struct posecast_pkt p; uint32_t s1, s2; int tries = 0;
+        do {
+            s1 = sh->seq; __sync_synchronize();
+            for (int i = 0; i < 4; i++) p.q[i] = sh->q[i];
+            p.t_ns = sh->mono_ns;
+            __sync_synchronize(); s2 = sh->seq;
+        } while ((s1 != s2 || (s1 & 1)) && ++tries < 8);
+        if (tries >= 8 || !sh->valid || s1 == last_seq) continue;
+        last_seq = s1;
+        memcpy(p.magic, "XRP1", 4); p.seq = ++out_seq; p.send_ns = now_ns(); p.recenter = g_recenter_count;
+        sendto(fd, &p, sizeof p, MSG_DONTWAIT, (struct sockaddr *)&cli, sizeof cli);
+        last_send = t;
     }
     return NULL;
 }
@@ -1555,6 +1619,7 @@ int main(void) {
     { pthread_t th; pthread_create(&th, NULL, warp_thread, NULL); pthread_detach(th); }
     if (getenv("EYESYNC_US")) g_eyesync_us = atoll(getenv("EYESYNC_US"));
     g_3dof = getenv("NO3DOF") == NULL; g_conv = getenv("CONV") ? atoi(getenv("CONV")) : 28; if (getenv("TAU")) g_tau = atof(getenv("TAU"));
+    { pthread_t th; pthread_create(&th, NULL, posecast_thread, NULL); pthread_detach(th); }
     { pthread_t th; pthread_create(&th, NULL, pose_thread, NULL);
     { pthread_t at; pthread_create(&at, NULL, app_thread, NULL); } pthread_detach(th); }
     if (getenv("CFGTEST")) {
