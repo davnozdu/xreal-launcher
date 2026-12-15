@@ -18,7 +18,7 @@ STUBS = [
         'syscall', '__libc_start_main', 'printf', 'puts', 'fflush', 'stdout', 'fopen', 'fclose', 'fgets',
         'snprintf', 'vsnprintf', 'strtol', 'strtod', 'strcmp', 'strncmp', 'strncpy', 'strchr', 'strrchr', 'strtok_r', 'strlen',
         'memcpy', 'memset', 'malloc', 'calloc', 'realloc', 'free', 'setenv', 'getenv', 'ftruncate', '__isoc99_fscanf',
-        'open', 'read', 'write', 'close', 'fcntl', 'ioctl', 'mkdir', 'unlink', 'pipe', 'dup', 'dup2', 'access', 'mmap', 'munmap',
+        'open', 'read', 'write', 'close', 'fcntl', 'pread', 'lseek', 'ioctl', 'mkdir', 'unlink', 'pipe', 'dup', 'dup2', 'access', 'mmap', 'munmap',
         'fork', 'execv', 'execl', 'setsid', 'waitpid', 'kill', 'poll', 'usleep', 'sync', 'pipe2', 'setpgid',
         'readlink', 'strtoll', 'rename', 'socket', 'recv', 'getaddrinfo', 'freeaddrinfo', 'settimeofday', 'alarm', 'strpbrk', 'strstr', 'connect', 'bind', 'listen', 'accept', 'accept4', 'send', 'sendto', 'setsockopt', 'inet_pton', 'inet_ntop',
         'mount', 'umount', 'strerror', 'clock_gettime', 'sigaction', 'signal', 'opendir', 'readdir', 'closedir',
@@ -58,6 +58,7 @@ VBTOOL_SOURCES = ['vbtool.c']
 AUDIOD_SOURCES = ['audio/audiod_pull.c']
 TIMESYNC_SOURCES = ['timesync.c']
 ALS_SOURCES = ['xreal_als.c']
+FPSGUARD_SOURCES = ['fpsguard.c']
 
 
 def make_stub(clang, out_dir, soname, version, symbols):
@@ -102,7 +103,7 @@ def main():
     p.add_argument('--clang', default='clang')
     p.add_argument('--sysroot', default='/usr/aarch64-linux-gnu')
     p.add_argument('--output', type=Path)
-    p.add_argument('--target', choices=['launcher', 'mouse', 'vbtool', 'audiod', 'timesync', 'als', 'all'], default='all')
+    p.add_argument('--target', choices=['launcher', 'mouse', 'vbtool', 'audiod', 'timesync', 'als', 'fpsguard', 'all'], default='all')
     args = p.parse_args()
 
     with tempfile.TemporaryDirectory() as td:
@@ -134,6 +135,9 @@ def main():
         if args.target in ('vbtool', 'all'):
             out = args.output if (args.output and args.target == 'vbtool') else ROOT / 'dist/vbtool'
             build_binary(args.clang, args.sysroot, stubs, crt, VBTOOL_SOURCES, out)
+        if args.target in ('fpsguard', 'all'):
+            out = args.output if (args.output and args.target == 'fpsguard') else ROOT / 'dist/xreal_fpsguard'
+            build_binary(args.clang, args.sysroot, stubs, crt, FPSGUARD_SOURCES, out)
         if args.target in ('als', 'all'):
             out = args.output if (args.output and args.target == 'als') else ROOT / 'dist/xreal_als'
             build_binary(args.clang, args.sysroot, stubs, crt, ALS_SOURCES, out)

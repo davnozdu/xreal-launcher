@@ -103,6 +103,7 @@ static int g_dp_on = 0;          /* DP wanted while no menu/app is on screen */
 #define DP_FPS_PATH "/sys/devices/platform/soc/a0a0000.dp/dprx_video_attrs/fps"
 #define DP_HPD_PATH "/sys/devices/platform/soc/a0a0000.dp/dprx_config_attrs/hpd"
 #define DP_FPS_MASK "/tmp/xr-dp-fps.0"
+#define DP_FPS_HOLD "/tmp/dp-fps.hold"     /* read by xreal_fpsguard */
 
 static int64_t now_ms(void) {
     struct timespec ts;
@@ -230,9 +231,19 @@ static int write_str(const char *path, const char *v) {
     return n == (ssize_t)strlen(v) ? 0 : -1;
 }
 
+/* xreal_fpsguard keeps a RAM file bound over the fps attribute for the whole boot and
+ * publishes the real value only while the video clock runs; while it owns the attribute,
+ * "link down" is a hold file instead of our own temporary mask. */
+static int fps_guard_running(void) {
+    return access("/tmp/xr-dp-fps", F_OK) == 0 && dp_fps_masked();
+}
+
 static void dp_link_down(void) {
     if (!g_dp_host || !g_cfg.dp_link_off || g_dp_link_down) return;
-    if (!dp_fps_masked()) {
+    if (fps_guard_running()) {
+        int hf = open(DP_FPS_HOLD, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (hf >= 0) close(hf);
+    } else if (!dp_fps_masked()) {
         int fd = open(DP_FPS_MASK, O_WRONLY | O_CREAT | O_TRUNC, 0444);
         if (fd < 0 || write(fd, "0\n", 2) != 2) {
             if (fd >= 0) close(fd);
@@ -247,6 +258,7 @@ static void dp_link_down(void) {
     }
     if (write_str(DP_HPD_PATH, "0") != 0) {
         log_msg("dp link: hpd=0 failed (%s)", strerror(errno));
+        unlink(DP_FPS_HOLD);
         umount(DP_FPS_PATH);
         return;
     }
@@ -257,13 +269,18 @@ static void dp_link_down(void) {
 /* Raise hpd and wait for the host's picture; returns 1 when fps > 0. */
 static int dp_link_up(int wait_ms) {
     if (!g_dp_host) return dp_fps_active();
-    if (g_dp_link_down || dp_fps_masked()) {
+    if (g_dp_link_down || access(DP_FPS_HOLD, F_OK) == 0 || (!fps_guard_running() && dp_fps_masked())) {
         int64_t t0 = now_ms();
+        int guard = fps_guard_running();
         if (write_str(DP_HPD_PATH, "1") != 0)
             log_msg("dp link: hpd=1 failed (%s)", strerror(errno));
         usleep(300000);   /* video clock is back right after the edge */
-        while (dp_fps_masked() && umount(DP_FPS_PATH) == 0) {}
-        unlink(DP_FPS_MASK);
+        if (guard) {
+            unlink(DP_FPS_HOLD);   /* the guard republishes within a tick */
+        } else {
+            while (dp_fps_masked() && umount(DP_FPS_PATH) == 0) {}
+            unlink(DP_FPS_MASK);
+        }
         g_dp_link_down = 0;
         while (!dp_fps_active() && now_ms() - t0 < wait_ms) usleep(100000);
         log_msg("dp link: on (hpd=1), fps %s after %lld ms", dp_fps_active() ? "up" : "absent",

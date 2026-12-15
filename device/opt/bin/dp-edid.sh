@@ -26,9 +26,17 @@ wait_clk() { n=0; while [ $n -lt $(($1 * 4)) ]; do [ "$(cat $CK 2>/dev/null)" -g
 
 mode=$(cat /tmp/dp.mode 2>/dev/null)
 pidof dpgdc >/dev/null 2>&1 && { echo off > /tmp/dp.mode; usleep 600000; }
-echo 0 > /tmp/xr-dp-fps.0
+# xreal_fpsguard (S42) keeps the attribute masked for the whole boot: ask it for 0 with a
+# hold instead of stacking our own bind mount. Without the guard, mask it ourselves.
+guard=0
 mounted=0
-mountpoint -q $V/fps || { mount --bind /tmp/xr-dp-fps.0 $V/fps && mounted=1; }
+if pidof xreal_fpsguard >/dev/null 2>&1; then
+    guard=1
+    : > /tmp/dp-fps.hold
+else
+    echo 0 > /tmp/xr-dp-fps.0
+    mountpoint -q $V/fps || { mount --bind /tmp/xr-dp-fps.0 $V/fps && mounted=1; }
+fi
 log "edid $cur -> $ID"
 "$T" set "$ID" >> "$LOG" 2>&1
 usleep 1500000            # HPD/clock go down right after the set; do not catch the old clock
@@ -41,6 +49,7 @@ else
     if wait_clk 15; then rc=1; else log "no link with $FB either: fps stays masked"; mounted=0; rc=2; fi
 fi
 usleep 800000
+[ "$guard" = 1 ] && rm -f /tmp/dp-fps.hold
 [ "$mounted" = 1 ] && umount $V/fps
 [ -n "$mode" ] && echo "$mode" > /tmp/dp.mode
 rm -f /tmp/dp-edid.busy

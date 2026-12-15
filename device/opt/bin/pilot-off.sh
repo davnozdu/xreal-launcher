@@ -13,7 +13,7 @@ MARK=/tmp/pilot-off
 [ -e "$MARK" ] && exit 0
 # With a DP picture coming in (a laptop on the cable) media_service uses pool 6: released,
 # it spins on the freed blocks (115% CPU) and floods the kernel log. Keep it then.
-fps=$(cat /sys/devices/platform/soc/a0a0000.dp/dprx_video_attrs/fps 2>/dev/null)
+fps=$(/usrdata/opt/bin/dp-fps.sh 2>/dev/null)   # clock-guarded: a raw read hangs the SoC
 case "$fps" in
     0) ;;
     *) echo "pilot-off: DP state ($fps), pool 6 kept"; exit 0 ;;

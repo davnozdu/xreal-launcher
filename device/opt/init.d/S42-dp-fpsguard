@@ -1,0 +1,18 @@
+#!/bin/sh
+# S42-dp-fpsguard - one choke point for dprx_video_attrs/fps.
+#
+# Reading that attribute while cgu_dp_vid_clk is stopped hangs the SoC (nmi_watchdog=panic
+# plus dw_wdt turn it into a reset loop). The guard keeps a RAM file bind-mounted over the
+# attribute and publishes the real value only while the clock runs, so launcher, player,
+# plex, cpufreqd and any script read a plain file (see docs/boot-recovery.md).
+G=/usrdata/opt/bin/xreal_fpsguard
+[ -x "$G" ] || exit 0
+[ -n "$(pidof xreal_fpsguard)" ] && exit 0
+mkdir -p /usrdata/opt/var/log
+(
+    # The mask must exist before anything polls fps; the daemon re-mounts it every 5 s
+    # anyway, but the first readers come earlier than that.
+    [ -e /tmp/xr-dp-fps ] || printf '0\n' > /tmp/xr-dp-fps
+    "$G" >> /usrdata/opt/var/log/fpsguard.log 2>&1
+) &
+exit 0

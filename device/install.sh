@@ -16,6 +16,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 LAUNCHER=""
 PLAYER=""
 AUDQ=""
+FPSGUARD=""
 VBTOOL=""
 NO_PLAYER=0
 RESTART=1
@@ -36,6 +37,7 @@ while [ $# -gt 0 ]; do
         --launcher) LAUNCHER=$2; shift 2 ;;
         --player) PLAYER=$2; shift 2 ;;
         --mouse) MOUSE=$2; shift 2 ;;
+        --fpsguard) FPSGUARD=$2; shift 2 ;;
         --audq) AUDQ=$2; shift 2 ;;
         --vbtool) VBTOOL=$2; shift 2 ;;
         --no-player) NO_PLAYER=1; shift ;;
@@ -63,6 +65,8 @@ cp -f "$HERE/opt/init.d/S47-dp" "$B/init.d/S47-dp" && chmod +x "$B/init.d/S47-dp
 # boot guard: counts boots that never came up, drops to the plain boot EDID after two,
 # and puts telnetd on 2223 as early as userland allows (see docs/boot-recovery.md)
 cp -f "$HERE/opt/init.d/S41-boot-guard" "$B/init.d/S41-boot-guard" && chmod +x "$B/init.d/S41-boot-guard"
+# one choke point for dprx_video_attrs/fps: a stopped video clock makes that read hang the SoC
+cp -f "$HERE/opt/init.d/S42-dp-fpsguard" "$B/init.d/S42-dp-fpsguard" && chmod +x "$B/init.d/S42-dp-fpsguard"
 if ! grep -q 'early-telnet' /usrdata/run.sh 2>/dev/null; then
     sed -i '1a # rescue: telnetd before anything that can hang the DP path\n[ -x /usrdata/opt/bin/early-telnet.sh ] && /usrdata/opt/bin/early-telnet.sh 2>/dev/null' /usrdata/run.sh 2>/dev/null \
         && say "early telnetd hook added to /usrdata/run.sh"
@@ -85,6 +89,16 @@ elif [ -x "$B/bin/audq" ]; then
     say "audq kept from the previous install"
 else
     say "NOTE: no audq binary (--audq) — звук в режиме гарнитуры сам не включится"
+fi
+
+if [ -n "$FPSGUARD" ] && [ -f "$FPSGUARD" ]; then
+    cp -f "$FPSGUARD" "$B/bin/xreal_fpsguard.new" && chmod +x "$B/bin/xreal_fpsguard.new" || exit 1
+    [ -f "$B/bin/xreal_fpsguard" ] && killall -q -9 xreal_fpsguard 2>/dev/null
+    mv -f "$B/bin/xreal_fpsguard.new" "$B/bin/xreal_fpsguard" && say "xreal_fpsguard installed"
+elif [ -x "$B/bin/xreal_fpsguard" ]; then
+    say "xreal_fpsguard kept from the previous install"
+else
+    say "NOTE: no xreal_fpsguard binary (--fpsguard) — fps reads stay unguarded"
 fi
 
 # 1080p from the phone: pilot-off.sh unloads Pilot and vbtool frees its MMZ pools
