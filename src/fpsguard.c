@@ -18,7 +18,6 @@
  * The real value is read through a descriptor opened before the bind mount: sysfs attrs are
  * re-readable at offset 0 via pread, so the mount can stay forever.
  */
-#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -65,13 +64,23 @@ static long long now_ms(void) {
     return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+/* Parse the leading digits of an attribute by hand: glibc >= 2.38 redirects strtol to
+ * __isoc23_strtol, which an older target libc does not export, and the value here is always
+ * a plain decimal. */
+static int parse_int(const char *s) {
+    int v = 0, seen = 0;
+    while (*s == ' ' || *s == '\t') s++;
+    while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); s++; seen = 1; }
+    return seen ? v : -1;
+}
+
 /* Read an integer attribute through an already-open fd (offset 0 each time). */
 static int read_int_fd(int fd) {
     char buf[32];
     ssize_t n = pread(fd, buf, sizeof buf - 1, 0);
     if (n <= 0) return -1;
     buf[n] = 0;
-    return (int)strtol(buf, NULL, 10);
+    return parse_int(buf);
 }
 
 static int is_mounted(void) {
