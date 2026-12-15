@@ -29,38 +29,26 @@ if [ "$BOOT_ID" = "$(cat $DONE 2>/dev/null)" ]; then
 fi
 echo "$BOOT_ID" > "$DONE"
 
-BOOTS=$(cat "$OPT/var/boot-count" 2>/dev/null)
-BOOTS=$((${BOOTS:-0} + 1))
-echo "$BOOTS" > "$OPT/var/boot-count"; sync   # durable even if a phone browns the glasses out seconds later
-
-{
-    echo "--- boot #$BOOTS  uptime=$(cut -d' ' -f1 /proc/uptime)  pid=$$  ppid=$PPID  uid=$(id -u)"
-    echo "    pilot=$(pidof pilot || echo not-running)  media=$(ps w | grep -c "[m]edia_service")  usrdata_free=$(df -m /usrdata | tail -1 | awk '{print $4}')MB  boot_id=$BOOT_ID"
-} >> "$LOG" 2>&1
-
 [ -x $OPT/bin/sensors.sh ] && $OPT/bin/sensors.sh off
 # Boot state: sensors off so Pilot meets a clean IMU FIFO; Pilot enables them itself at start.
-# The old "sensors.sh off" 25 s after boot is gone: it killed 3DoF head tracking
-# (dmesg: WARNING __free_irq, Comm: sensors.sh). Mode switching is sensors-follow.sh.
-# ( sleep 25; $OPT/bin/sensors.sh off ) >/dev/null 2>&1 &
+# Mode switching is sensors-follow.sh.
 [ -x $OPT/bin/sensors-follow.sh ] && ( setsid $OPT/bin/sensors-follow.sh >>/tmp/sensors-follow.log 2>&1 & )
 if [ -x "$OPT/rc.unslung" ]; then
     "$OPT/rc.unslung" >> "$LOG" 2>&1
 fi
 
-# Lens dimming: the EC tool blocks while the film ramps and serialises on /dev/ec.
-# A 2 s call raced the launcher's first osd_open and left the panel dark with the
-# EC driver wedged, so the two eyes are driven well after the menu is up.
-DIM=$(sed -n 's/^dimming=//p' "$OPT/var/glasses.conf" 2>/dev/null)
-[ -n "$DIM" ] || DIM=253
+# Boot counter & diagnostics in the background so sync/df/ps never block launcher/dpgdc startup.
+# Lens EC dimming is handled synchronously (<1 ms for both eyes) by xreal_launcher via /dev/ec.
 (
-    /usrdata/opt/bin/boot-ready.sh 8   # lens EC after the USB handshake (phone OTG)
-    for p in $(pidof electrochromism); do kill -9 $p; done 2>/dev/null
-    (echo "$DIM" | /usr/usrdata/bin/electrochromism left >/dev/null 2>&1) & ec=$!; sleep 5; killall -9 electrochromism 2>/dev/null || true
-    sleep 3
-    (echo "$DIM" | /usr/usrdata/bin/electrochromism right >/dev/null 2>&1) & ec=$!; sleep 5; killall -9 electrochromism 2>/dev/null || true
+    BOOTS=$(cat "$OPT/var/boot-count" 2>/dev/null)
+    BOOTS=$((${BOOTS:-0} + 1))
+    echo "$BOOTS" > "$OPT/var/boot-count"; sync
+    {
+        echo "--- boot #$BOOTS  uptime=$(cut -d' ' -f1 /proc/uptime)  pid=$$  ppid=$PPID  uid=$(id -u)"
+        echo "    pilot=$(pidof pilot || echo not-running)  media=$(ps w | grep -c "[m]edia_service")  usrdata_free=$(df -m /usrdata | tail -1 | awk '{print $4}')MB  boot_id=$BOOT_ID"
+    } >> "$LOG" 2>&1
 ) &
-#
+
 # Watchdog for the auto-menu mode: the launcher uses Pilot only to bring the video
 # path up, then releases it. If the launcher never appears, hand the display back
 # to Pilot so the glasses do not end up dark and deaf.
@@ -73,4 +61,4 @@ DIM=$(sed -n 's/^dimming=//p' "$OPT/var/glasses.conf" 2>/dev/null)
     fi
 ) &
 
-echo "    hook done (no EC at boot, watchdog armed)" >> "$LOG" 2>&1
+echo "    hook done (fast boot, EC via launcher, watchdog armed)" >> "$LOG" 2>&1

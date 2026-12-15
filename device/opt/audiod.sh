@@ -24,7 +24,7 @@ if [ -f "$PIDFILE" ]; then
     OLD=$(cat "$PIDFILE" 2>/dev/null)
     # the pidfile survives reboots: only kill OLD if it really is audiod.sh (a reused pid
     # can be the launcher or any other service started earlier in this boot)
-    if [ -n "$OLD" ] && [ "$OLD" != "$$" ] && tr "\\0" "\\n" < "/proc/$OLD/cmdline" 2>/dev/null | grep -q audiod.sh; then
+    if [ -n "$OLD" ] && [ "$OLD" != "$$" ] && [ -r "/proc/$OLD/cmdline" ] && tr "\\0" "\\n" < "/proc/$OLD/cmdline" 2>/dev/null | grep -q audiod.sh; then
         kill -9 "$OLD" 2>/dev/null
     fi
 fi

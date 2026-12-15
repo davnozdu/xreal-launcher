@@ -37,18 +37,33 @@ int osd_use_compositor = 0;
 #define COMP_Y (OSD_WIDTH * OSD_HEIGHT)
 #define COMP_BYTES (COMP_Y * 3 / 2)
 
+static int mpi_sys_init_retry(int (*init)(void)) {
+    if (!init) return -1;
+    for (int attempt = 0; attempt < 15; attempt++) {
+        if (init() == 0) return 0;
+        usleep(50000);
+    }
+    return -1;
+}
+
 static int comp_open(struct osd *d) {
     memset(d, 0, sizeof(*d));
     d->pool = -1;
-    void *lib = dlopen("/usr/lib/libmpi_sys.so", RTLD_NOW | RTLD_GLOBAL);
+    /* Load libdisplayservice.so FIRST with RTLD_GLOBAL: libmpi_sys.so depends on
+     * symbols brought in by libdisplayservice.so, so opening libmpi_sys.so first
+     * failed with NULL on the very first menu open after boot. */
     void *ds = dlopen("/lib/libdisplayservice.so", RTLD_NOW | RTLD_GLOBAL);
+    void *lib = dlopen("/usr/lib/libmpi_sys.so", RTLD_NOW | RTLD_GLOBAL);
+    void *sym_src = lib ? lib : ds;
     int (*init)(void) = ds ? dlsym(ds, "AR_MPI_SYS_Init") : NULL;
     int (*alloc)(uint64_t *, void **, const char *, const char *, uint32_t) =
-        lib ? dlsym(lib, "AR_MPI_SYS_MmzAlloc_Cached") : NULL;
-    d->mmz_free = lib ? dlsym(lib, "AR_MPI_SYS_MmzFree") : NULL;
-    d->mmz_flush = lib ? dlsym(lib, "AR_MPI_SYS_MmzFlushCache") : NULL;
-    if (!init || !alloc || !d->mmz_free || !d->mmz_flush || init() != 0) {
-        puts("osd: compositor API unavailable");
+        sym_src ? dlsym(sym_src, "AR_MPI_SYS_MmzAlloc_Cached") : NULL;
+    d->mmz_free = sym_src ? dlsym(sym_src, "AR_MPI_SYS_MmzFree") : NULL;
+    d->mmz_flush = sym_src ? dlsym(sym_src, "AR_MPI_SYS_MmzFlushCache") : NULL;
+    if (!init || !alloc || !d->mmz_free || !d->mmz_flush || mpi_sys_init_retry(init) != 0) {
+        printf("osd: compositor API unavailable (ds=%p lib=%p init=%p alloc=%p)\n",
+               ds, lib, (void *)init, (void *)alloc);
+        fflush(stdout);
         return -1;
     }
     d->compositor = 1;
@@ -61,9 +76,18 @@ static int comp_open(struct osd *d) {
     if (!d->cached_pixels[0]) return -1;
     memset(d->cached_pixels[0], 0, d->frame_bytes);
     /* 3 YUV buffers (9 MB MMZ, less than the 3 x 4 MB RGB565 OSD pool): dpgdc scans one,
-     * may still hold the previous one, we write the third */
+     * may still hold the previous one, we write the third. Retry briefly while dpgdc
+     * releases pool 6 after dp_show(0). */
     for (int i = 0; i < 3; i++) {
-        if (alloc(&d->comp_pa[i], &d->comp_va[i], "LauncherYUV", NULL, COMP_BYTES) != 0 || !d->comp_va[i]) {
+        int aok = 0;
+        for (int attempt = 0; attempt < 10; attempt++) {
+            if (alloc(&d->comp_pa[i], &d->comp_va[i], "LauncherYUV", NULL, COMP_BYTES) == 0 && d->comp_va[i]) {
+                aok = 1;
+                break;
+            }
+            usleep(30000);
+        }
+        if (!aok) {
             puts("osd: compositor MMZ alloc failed");
             osd_close(d);
             return -1;
@@ -169,7 +193,7 @@ int osd_open(struct osd *d, int rgb565) {
     d->disable_layer = dlsym(lib, "AR_MPI_VO_DisableVideoLayer");
     d->send = dlsym(lib, "send_frame_to_osd");
     if (!init || !create_pool || !allocate || !enable || !d->destroy_pool || !d->free_frame ||
-        !d->disable_channel || !d->disable_layer || !d->send || init() != 0) {
+        !d->disable_channel || !d->disable_layer || !d->send || mpi_sys_init_retry(init) != 0) {
         puts("osd: display API unavailable");
         return -1;
     }

@@ -24,13 +24,29 @@ LTMP=$LIST.tmp
 PKG=$OPT/packages
 APPS=$OPT/apps
 LOG=$OPT/var/log/scan.log
+SIG=/tmp/scan_apps.sig
 
-esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+# Fast path: skip full rescan when package/app directories and app.conf mtimes are unchanged.
+if [ "$1" != "--force" ] && [ -s "$OUT" ] && [ -s "$LIST" ]; then
+    cur_sig=$(ls -la "$PKG" "$PKG"/*/app.conf "$APPS" 2>/dev/null)
+    if [ -r "$SIG" ] && [ "$cur_sig" = "$(cat "$SIG" 2>/dev/null)" ]; then
+        [ -t 1 ] && echo "menu.json: cached -> $OUT"
+        cat "$OUT"
+        exit 0
+    fi
+else
+    cur_sig=$(ls -la "$PKG" "$PKG"/*/app.conf "$APPS" 2>/dev/null)
+fi
 
-mtime() { date -r "$1" '+%Y-%m-%dT%H:%M:%S' 2>/dev/null || echo ""; }
+esc_var() {
+    case "$2" in
+        *\\*|*\"*) eval "$1=\$(printf '%s' \"\$2\" | sed 's/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g')" ;;
+        *) eval "$1=\$2" ;;
+    esac
+}
 
 reserved() {
-    case "$(basename "$1")" in
+    case "$1" in
         menu|optctl|scan_apps.sh|keytrigger.sh) return 0 ;;
     esac
     return 1
@@ -43,13 +59,15 @@ first=1
 count=0
 
 emit() {   # emit id name exec args env kind dir ext source path
-    _id=$(esc "$1"); _name=$(esc "$2"); _exec=$(esc "$3"); _args=$(esc "$4")
-    _env=$(esc "$5"); _kind=$(esc "$6"); _dir=$(esc "$7"); _ext=$(esc "$8")
-    _src=$(esc "$9"); _path=$(esc "${10}")
+    esc_var _id "$1"; esc_var _name "$2"; esc_var _exec "$3"; esc_var _args "$4"
+    esc_var _env "$5"; esc_var _kind "$6"; esc_var _dir "$7"; esc_var _ext "$8"
+    esc_var _src "$9"; esc_var _path "${10}"
+    _mt=""
+    [ -e "$_path" ] && _mt=$(date -r "$_path" '+%Y-%m-%dT%H:%M:%S' 2>/dev/null)
     [ $first -eq 1 ] || printf ',\n' >> "$TMP"
     first=0
     printf '    {"id": "%s", "name": "%s", "exec": "%s", "args": "%s", "env": "%s", "kind": "%s", "dir": "%s", "ext": "%s", "source": "%s", "path": "%s", "mtime": "%s"}' \
-        "$_id" "$_name" "$_exec" "$_args" "$_env" "$_kind" "$_dir" "$_ext" "$_src" "$_path" "$(mtime "$_path")" >> "$TMP"
+        "$_id" "$_name" "$_exec" "$_args" "$_env" "$_kind" "$_dir" "$_ext" "$_src" "$_path" "$_mt" >> "$TMP"
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
         "$_id" "$_name" "$_exec" "$_args" "$_env" "$_kind" "$_dir" "$_ext" >> "$LTMP"
     count=$((count + 1))
@@ -58,8 +76,8 @@ emit() {   # emit id name exec args env kind dir ext source path
 # 1/2. packages: directory with app.conf, or a bare executable
 for item in "$PKG"/* "$PKG"/.[!.]*; do
     [ -e "$item" ] || continue
-    base=$(basename "$item")
-    reserved "$item" && continue
+    base=${item##*/}
+    reserved "$base" && continue
 
     if [ -d "$item" ]; then
         conf=$item/app.conf
@@ -98,8 +116,8 @@ done
 if [ -d "$APPS" ]; then
     for f in "$APPS"/*; do
         [ -f "$f" ] && [ -x "$f" ] || continue
-        base=$(basename "$f")
-        reserved "$f" && continue
+        base=${f##*/}
+        reserved "$base" && continue
         name=$base; case "$name" in *.sh) name=${name%.sh} ;; esac
         emit "$base" "$name" "$f" "" "" "exec" "" "" "file" "$f"
     done
@@ -108,6 +126,7 @@ fi
 printf '\n  ],\n  "count": %s\n}\n' "$count" >> "$TMP"
 mv -f "$TMP" "$OUT"
 mv -f "$LTMP" "$LIST"
+printf '%s\n' "$cur_sig" > "$SIG"
 echo "$(date '+%H:%M:%S') scan: $count app(s)" >> "$LOG"
 [ -t 1 ] && echo "menu.json: $count app(s) -> $OUT"
 cat "$OUT"

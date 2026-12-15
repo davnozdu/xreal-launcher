@@ -73,7 +73,7 @@ struct config {
 };
 
 static struct config g_cfg = {
-    .clicks_menu = 4, .clicks_airmouse = 5, .settle_ms = 900,
+    .clicks_menu = 3, .clicks_airmouse = 5, .settle_ms = 900,
     .pause_pilot = 1, .auto_unload_no_dp = 0, .rgb565 = 1, .window_percent = 50,
     .gesture_key = 373,   /* center button opens the menu */
     .menu_key = 431,      /* inside the menu: 1 tap = OK, 2 taps = close */
@@ -1409,6 +1409,7 @@ int main(int argc, char **argv) {
     };
     g_stream = &stream;
     hw_tunnel_apply();   /* USB Tunnel setting (off by default): bring xbulk up after a restart */
+    if (g_dp_host) hw_boot_ec(); /* darken both lenses synchronously at boot (<1 ms) */
     int64_t first_tap = 0;
     int64_t last_tap = 0;
     int64_t alt_held_at = 0;   /* X or ALT pressed and not released: 6 s = reboot */
@@ -1416,16 +1417,18 @@ int main(int argc, char **argv) {
     int auto_menu_tries = 0;
     int64_t auto_menu_at = g_cfg.pilot_autostart ? 0 : now_ms() + 2000;
     int64_t dp_boot_wait_at = 0;
+    int64_t dp_boot_next_poll = 0;
     int64_t dp_lost_since = 0;
     if (g_dp_host && g_dp_on) {
         if (dp_fps_active()) {
             auto_menu_at = 0;   /* real DP signal present: straight to the picture */
         } else {
-            /* No DP signal yet: keep DP paused (no rainbow) and re-check in 2.5s;
-             * if still no DP signal, fall back straight to the launcher menu. */
+            /* No DP signal yet: keep DP paused (no rainbow) and poll every 100ms up to 2.5s;
+             * if DP arrives early, show it right away; otherwise fall back to the launcher menu. */
             g_dp_on = 0;
             auto_menu_at = 0;
             dp_boot_wait_at = now_ms() + 2500;
+            dp_boot_next_poll = now_ms() + 100;
         }
     }
     if (g_dp_host) dp_show(g_dp_on);
@@ -1440,13 +1443,15 @@ int main(int argc, char **argv) {
     while (!g_stop) {
         int down = keys_is_down(fd, g_cfg.gesture_key);
         int64_t now = now_ms();
-        if (dp_boot_wait_at && now >= dp_boot_wait_at) {
-            dp_boot_wait_at = 0;
+        if (dp_boot_wait_at && now >= dp_boot_next_poll) {
+            dp_boot_next_poll = now + 100;
             if (dp_fps_active()) {
+                dp_boot_wait_at = 0;
                 log_msg("dp_at_boot: DP signal active -> showing DP");
                 g_dp_on = 1;
                 dp_show(1);
-            } else {
+            } else if (now >= dp_boot_wait_at) {
+                dp_boot_wait_at = 0;
                 log_msg("dp_at_boot: no DP signal -> opening menu instead of rainbow");
                 g_dp_on = 0;
                 dp_show(0);
@@ -1641,9 +1646,9 @@ int main(int argc, char **argv) {
         if (taps > 0 && (now - last_tap >= g_cfg.settle_ms || now - first_tap > 6000)) {
             int series = taps;
             taps = 0;
-            if (g_dp_host && series == g_cfg.clicks_menu_dp && !stream.player) {
+            if (g_dp_host && (series == g_cfg.clicks_menu_dp || (g_dp_on && series == g_cfg.clicks_menu)) && !stream.player) {
                 if (g_dp_on) {
-                    log_msg("3xX in DP -> DP overlay menu");
+                    log_msg("%dxX in DP -> DP overlay menu", series);
                     if (dp_menu_screen(fd, g_cfg.menu_key)) {
                         open_menu(fd, apps, &selected, 1);
                     }

@@ -27,6 +27,8 @@ int  hw_is_worn(void);  /* 1 = worn/near, 0 = off/far, -1 = error */
 /* Apply full active state (max dark EC + max brightness + OLED on + volume)
  * or power-save state if glasses are currently taken off. */
 void hw_apply_active(void);
+/* Synchronously apply saved EC dimming to both lenses at boot (<1 ms via /dev/ec). */
+void hw_boot_ec(void);
 
 /* Hold either temple button this long and the launcher reboots the glasses. */
 #define HOLD_REBOOT_MS 3000

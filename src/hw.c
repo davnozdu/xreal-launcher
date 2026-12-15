@@ -452,6 +452,16 @@ static void als_tick(int64_t now_ms) {
     }
 }
 
+void hw_boot_ec(void) {
+    hw_load();
+    int worn = hw_is_worn();
+    int duty = (worn == 0) ? 1 : g_hw.dimming;
+    if (hw_set_ec(duty) == 0) {
+        g_lens_ec_written = duty;
+        lens_log("boot ec %d (worn %d)", duty, worn);
+    }
+}
+
 void hw_apply_active(void) {
     hw_load();
     int64_t now = hw_now_ms();
