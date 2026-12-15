@@ -1052,14 +1052,15 @@ static void *pose_thread(void *arg) {
 /* Pose to the host over UDP 8768. A client sends "XRP1SUB" (at least every 3 s); dpgdc
  * then streams every new phost pose to it, at most one packet per 2 ms:
  *   "XRP1", u32 seq, u64 pose CLOCK_MONOTONIC ns, f32 q[4] (x y z w, Pilot head frame:
- *   X right, Y up, Z back), u64 send CLOCK_MONOTONIC ns, u32 recenter count  (44 bytes,
- *   little endian). Rotation only: the client takes the pose at a new recenter count (the
+ *   X right, Y up, Z back), u64 send CLOCK_MONOTONIC ns, u32 recenter count, f32 horizontal
+ *   field of view of the DP frame as shown, degrees (48 bytes, little endian). The client
+ *   must render with exactly that angle, or the world swims with the head. Rotation only: the client takes the pose at a new recenter count (the
  *   glasses' usual recenter gesture) as its new "straight ahead". */
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <poll.h>
-struct __attribute__((packed)) posecast_pkt { char magic[4]; uint32_t seq; uint64_t t_ns; float q[4]; uint64_t send_ns; uint32_t recenter; };
+struct __attribute__((packed)) posecast_pkt { char magic[4]; uint32_t seq; uint64_t t_ns; float q[4]; uint64_t send_ns; uint32_t recenter; float hfov; };
 static uint64_t now_ns(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
@@ -1101,7 +1102,40 @@ static void *posecast_thread(void *arg) {
         } while ((s1 != s2 || (s1 & 1)) && ++tries < 8);
         if (tries >= 8 || !sh->valid || s1 == last_seq) continue;
         last_seq = s1;
+        if (getenv("POSECAST_VISDRIFT")) {   /* off by default: the correction turns about
+             * phost's world Y, which is not vertical, so it slowly tilted the VR view.
+             * Same camera-confirmed gyro yaw bias as the DP picture (xreal_als): integrated
+             * continuously, never reset, so the VR view does not slowly turn during a long
+             * film and the correction itself never jumps (a few hundredths of a degree per
+             * packet at most). */
+            static double corr = 0.0;
+            static uint64_t prev_t = 0;
+            struct xreal_vis_drift_shm *vd = g_vis_drift_shm;
+            double rate = 0.0;
+            if (vd && vd->magic == XREAL_VIS_DRIFT_MAGIC) {
+                uint32_t v1, v2, valid = 0; uint64_t acc = 0; int vt = 0;
+                do {
+                    v1 = vd->seq; __sync_synchronize();
+                    valid = vd->valid; rate = vd->yaw_bias_rate; acc = vd->accept_mono_ns;
+                    __sync_synchronize(); v2 = vd->seq;
+                } while ((v1 != v2 || (v1 & 1)) && ++vt < 4);
+                if (vt >= 4 || !valid || fabs(rate) > 0.005 || !acc || t < acc ||
+                    (double)(t - acc) * 1e-9 > VIS_STALE_S)
+                    rate = 0.0;
+            }
+            if (prev_t && p.t_ns > prev_t && p.t_ns - prev_t < 50000000ull)
+                corr = remainder(corr + rate * (double)(p.t_ns - prev_t) * 1e-9, 2.0 * M_PI);
+            prev_t = p.t_ns;
+            if (fabs(corr) > 1e-7) { /* same rotation as vsync_pose_update: q' = yaw(-corr) * q */
+                double sy = sin(-0.5 * corr), cy = cos(-0.5 * corr);
+                double q0 = p.q[0], q1 = p.q[1], q2 = p.q[2], q3 = p.q[3];
+                p.q[0] = cy * q0 + sy * q2; p.q[1] = cy * q1 + sy * q3;
+                p.q[2] = cy * q2 - sy * q0; p.q[3] = cy * q3 - sy * q1;
+            }
+        }
         memcpy(p.magic, "XRP1", 4); p.seq = ++out_seq; p.send_ns = now_ns(); p.recenter = g_recenter_count;
+        /* source px s shows at display px s * zoom; display px d is at atan(d / f) */
+        p.hfov = (float)(2.0 * atan(960.0 * g_zoom / g_f) * 180.0 / M_PI);
         sendto(fd, &p, sizeof p, MSG_DONTWAIT, (struct sockaddr *)&cli, sizeof cli);
         last_send = t;
     }

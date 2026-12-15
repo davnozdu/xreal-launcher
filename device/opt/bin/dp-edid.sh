@@ -52,6 +52,17 @@ usleep 800000
 [ "$guard" = 1 ] && rm -f /tmp/dp-fps.hold
 [ "$mounted" = 1 ] && umount $V/fps
 [ -n "$mode" ] && echo "$mode" > /tmp/dp.mode
+# Keep "switch running" until the guard has published the new link's fps: between the
+# hold going away and the guard's next 300 ms tick fps still reads 0, and the launcher's
+# boot wait took that gap for "no host" and opened the menu (HPD down).
+if [ "$rc" != 2 ]; then
+    n=0
+    while [ $n -lt 15 ]; do
+        f=$(/usrdata/opt/bin/dp-fps.sh 2>/dev/null)
+        [ "${f:-0}" -gt 0 ] 2>/dev/null && break
+        usleep 100000; n=$((n + 1))
+    done
+fi
 rm -f /tmp/dp-edid.busy
 log "done rc=$rc"
 exit $rc
