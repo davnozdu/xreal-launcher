@@ -509,6 +509,23 @@ static void vsync_pose_update(int eye) {
 
         q[0] *= g_sgn[0]; q[1] *= g_sgn[1]; q[2] *= g_sgn[2];
         double R[9]; qmat(q, R);
+        {   /* The IMU sits pitched in the One Pro frame: sitting upright and looking straight
+             * its +Y points ~58 deg below the horizon (measured: a head turn is a rotation
+             * about IMU (0, 0.86, -0.51)). Turn the IMU frame up by that angle about +X so
+             * +Y is the gaze and +Z the head's up; without it half of every head turn was
+             * read as roll (dropped) and the anchored screen followed the head by half.
+             * MOUNT_DEG overrides it (0 = the old behaviour). */
+            static double mc = -2, ms;
+            if (mc < -1) {
+                double md = getenv("MOUNT_DEG") ? atof(getenv("MOUNT_DEG")) : 58.0;
+                mc = cos(md * M_PI / 180.0); ms = sin(md * M_PI / 180.0);
+            }
+            for (int i = 0; i < 3; i++) {
+                double y = R[i * 3 + 1], z = R[i * 3 + 2];
+                R[i * 3 + 1] = mc * y + ms * z;
+                R[i * 3 + 2] = -ms * y + mc * z;
+            }
+        }
         if (!have_ref || g_pose_recenter_req) {
             memcpy(Rref, R, sizeof R);
             have_ref = 1;
