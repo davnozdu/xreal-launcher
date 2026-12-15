@@ -1,7 +1,7 @@
 #!/bin/sh
 # make-xpkg.sh VERSION DIST OUT.tar.gz - пакет launcher для xreal-pkg (раскладка от /usrdata).
 # DIST: собранные CI бинарники (xreal_launcher, xrealmouse, vbtool, audq, xreal_audiod,
-# xreal_timesync, xreal_als, xrealkbd, setlo, dpgdc, phost, *.so, xreal-console-tools.tar.gz).
+# xreal_timesync, xreal_als, xrealkbd, setlo, dpgdc, edidtool, phost, *.so, xreal-console-tools.tar.gz).
 set -eu
 VER=$1; D=$(cd "$2" && pwd); OUT=$3
 HERE=$(cd "$(dirname "$0")/.." && pwd)
@@ -22,6 +22,7 @@ for b in xreal_launcher xrealmouse vbtool audq xreal_audiod xreal_timesync xreal
     install -m 755 "$D/$b" "$P/opt/bin/$b"
 done
 install -m 755 "$D/dpgdc" "$P/opt/var/dpgdc"
+install -m 755 "$D/edidtool" "$P/opt/var/edidtool"
 install -m 755 "$D/phost" "$P/opt/phost/phost"
 for l in xreal_audio_shim.so libxrealcomp.so libgdchook.so; do install -m 644 "$D/$l" "$P/opt/lib/$l"; done
 

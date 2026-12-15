@@ -834,6 +834,13 @@ static void row_toggle(int row) {
         toggle_key("dp_keys_zoom", 1);
     } else if (row == 15) {
         hw_dp3d_cycle();
+    } else if (row == 17) {
+        /* DP 120 Hz: remembered for the next boot (S47-dp) and applied now. The switch
+         * takes the DP picture away for 2-4 s; dp-edid.sh falls back to the boot EDID if
+         * the host does not come back at 120 Hz. */
+        int on = conf_get("dp_120hz", 0) == 0;
+        conf_set("dp_120hz", on ? "1" : "0");
+        run_detached("/usrdata/opt/bin/dp-edid.sh", on ? "4" : "9");
     }
 }
 
@@ -1037,11 +1044,11 @@ void settings_screen(struct osd *d, int kfd, int menu_key) {
 
 /* ----------------------------------------------------- DP overlay quick menu */
 
-#define DP_ROWS 13
+#define DP_ROWS 14
 /* Maps DP quick menu rows -> settings row indices (-1 = Exit to Launcher, 14 = +/- Keys, 15 = 3D Mode,
- * 16 = 3D Depth (bar), 11 = Color Tone) */
-static const int k_dp_map[DP_ROWS] = {15, 16, 8, 9, 5, 6, 7, 14, 0, 10, 1, 11, -1};
-#define DP_ROW_IS_SWITCH(sr) ((sr) == 14 || (sr) == 15 || ROW_IS_SWITCH(sr))
+ * 16 = 3D Depth (bar), 17 = DP 120 Hz, 11 = Color Tone) */
+static const int k_dp_map[DP_ROWS] = {15, 16, 17, 8, 9, 5, 6, 7, 14, 0, 10, 1, 11, -1};
+#define DP_ROW_IS_SWITCH(sr) ((sr) == 14 || (sr) == 15 || (sr) == 17 || ROW_IS_SWITCH(sr))
 
 static void draw_dp_menu(struct osd *d, int row, int editing) {
     osd_dim_alpha(d, 0x98); /* smooth dark veil over live DP so the menu blends cleanly */
@@ -1057,7 +1064,7 @@ static void draw_dp_menu(struct osd *d, int row, int editing) {
     osd_fill(d, px, py, pw, title_h, 20);
     osd_text(d, px + 30, py + 14, "DP MENU", 3, 20);
 
-    const char *labels[DP_ROWS] = {"3D Mode", "3D Depth", "Display Profile", "HDR Boost", "3DoF Mode",
+    const char *labels[DP_ROWS] = {"3D Mode", "3D Depth", "DP 120 Hz", "Display Profile", "HDR Boost", "3DoF Mode",
                                    "Follow Smooth", "Screen Distance", "+/- Keys",
                                    "Brightness", "Auto Brightness", "Lens Dimming", "Color Tone",
                                    "Exit to Launcher"};
@@ -1070,38 +1077,39 @@ static void draw_dp_menu(struct osd *d, int row, int editing) {
         pct[1] = (dp3 + DEPTH_MAX) * 100 / (2 * DEPTH_MAX);
         snprintf(val_str[1], sizeof(val_str[1]), "%+d px", dp3);
     }
+    snprintf(val_str[2], sizeof(val_str[2]), "%s", conf_get("dp_120hz", 0) != 0 ? "ON" : "OFF");
     static const char *const k_prof_names[6] = {"OFF", "WORK", "READING", "E-INK", "CINEMA", "GAMING"};
     int prof = (int)conf_get("dp_profile", 0);
     if (prof < 0 || prof > 5) prof = 0;
-    snprintf(val_str[2], sizeof(val_str[2]), "%s", k_prof_names[prof]);
-    snprintf(val_str[3], sizeof(val_str[3]), "%s", conf_get("dp_hdr", 0) != 0 ? "ON" : "OFF");
+    snprintf(val_str[3], sizeof(val_str[3]), "%s", k_prof_names[prof]);
+    snprintf(val_str[4], sizeof(val_str[4]), "%s", conf_get("dp_hdr", 0) != 0 ? "ON" : "OFF");
     int fm = (int)conf_get("follow_mode", 1);
-    snprintf(val_str[4], sizeof(val_str[4]), "%s", fm == 2 ? "ANCHOR" : fm == 1 ? "FOLLOW" : "OFF");
+    snprintf(val_str[5], sizeof(val_str[5]), "%s", fm == 2 ? "ANCHOR" : fm == 1 ? "FOLLOW" : "OFF");
 
     double tau = conf_get("follow_tau", 1.2);
-    pct[5] = (int)((tau - TAU_MIN) * 100 / (TAU_MAX - TAU_MIN) + 0.5);
-    snprintf(val_str[5], sizeof(val_str[5]), "%.1f s", tau);
+    pct[6] = (int)((tau - TAU_MIN) * 100 / (TAU_MAX - TAU_MIN) + 0.5);
+    snprintf(val_str[6], sizeof(val_str[6]), "%.1f s", tau);
 
     double dist = conf_get("dp_distance_cm", 400) / 100.0;
-    pct[6] = (int)((dist - DIST_MIN) * 100 / (DIST_MAX - DIST_MIN) + 0.5);
-    snprintf(val_str[6], sizeof(val_str[6]), "%.1f m", dist);
+    pct[7] = (int)((dist - DIST_MIN) * 100 / (DIST_MAX - DIST_MIN) + 0.5);
+    snprintf(val_str[7], sizeof(val_str[7]), "%.1f m", dist);
 
-    snprintf(val_str[7], sizeof(val_str[7]), "%s", conf_get("dp_keys_zoom", 1) != 0 ? "ZOOM" : "VOLUME");
+    snprintf(val_str[8], sizeof(val_str[8]), "%s", conf_get("dp_keys_zoom", 1) != 0 ? "ZOOM" : "VOLUME");
 
-    pct[8] = g_hw.brightness * 100 / 500;
-    snprintf(val_str[8], sizeof(val_str[8]), "%d%%", pct[8]);
+    pct[9] = g_hw.brightness * 100 / 500;
+    snprintf(val_str[9], sizeof(val_str[9]), "%d%%", pct[9]);
 
-    snprintf(val_str[9], sizeof(val_str[9]), "%s", g_hw.auto_brightness ? "ON" : "OFF");
+    snprintf(val_str[10], sizeof(val_str[10]), "%s", g_hw.auto_brightness ? "ON" : "OFF");
 
     int eci = ec_index_of(g_hw.dimming);
-    pct[10] = eci * 100 / (EC_LEVEL_COUNT - 1);
-    snprintf(val_str[10], sizeof(val_str[10]), "%s", k_ec_names[eci]);
+    pct[11] = eci * 100 / (EC_LEVEL_COUNT - 1);
+    snprintf(val_str[11], sizeof(val_str[11]), "%s", k_ec_names[eci]);
     {
         int t = (int)conf_get("color_tone", 0);
         if (t < 0 || t > 2) t = 0;
-        snprintf(val_str[11], sizeof(val_str[11]), "%s", k_tone_names[t]);
+        snprintf(val_str[12], sizeof(val_str[12]), "%s", k_tone_names[t]);
     }
-    snprintf(val_str[12], sizeof(val_str[12]), ">");
+    snprintf(val_str[13], sizeof(val_str[13]), ">");
 
     int top = py + title_h + 14;
     for (int i = 0; i < DP_ROWS; i++) {
