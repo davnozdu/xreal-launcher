@@ -48,10 +48,29 @@ case "${hz:-120}" in 120) edid=4 ;; 90) edid=3 ;; 60) edid=1 ;; *) edid=9 ;; esa
         edid=9
         echo "$(cut -d' ' -f1 /proc/uptime) attempt $tries: EDID switch skipped (fallback boot)" >> "$V/log/s47.log"
     fi
-    # DP Refresh (dp_hz, default 120; 0 = AUTO): the boot EDID offers 90/60/120 and macOS
-    # takes 60. Offer only the chosen rate (EDID 4/3/1) before dpgdc starts; dp-edid.sh
-    # falls back to the boot EDID if the host does not bring the link up with it.
-    [ "$edid" != "9" ] && [ -x /usrdata/opt/bin/dp-edid.sh ] && /usrdata/opt/bin/dp-edid.sh "$edid" 9
+    # Is a DP host on the cable at all? The typec port tells us: a DisplayPort alt mode shows
+    # up as /sys/class/typec/port0/port0.N with active=yes. A phone has none (the tunnel does
+    # not use DP), and there the EDID switch would only burn its 10 s + 15 s clock waits and
+    # leave the wrong EDID behind, so skip it - a boot without DP is still a healthy boot
+    # (the survive check counts dpgdc, not frames).
+    dp_host=0
+    n=0
+    while [ "$n" -lt 8 ]; do
+        for a in /sys/class/typec/port0/port0.*/active; do
+            [ -e "$a" ] || continue
+            [ "$(cat "$a" 2>/dev/null)" = "yes" ] && { dp_host=1; break; }
+        done
+        [ "$dp_host" = "1" ] && break
+        sleep 0.25; n=$((n + 1))
+    done
+    if [ "$dp_host" = "1" ]; then
+        # DP Refresh (dp_hz, default 120; 0 = AUTO): the boot EDID offers 90/60/120 and macOS
+        # takes 60. Offer only the chosen rate (EDID 4/3/1) before dpgdc starts; dp-edid.sh
+        # falls back to the boot EDID if the host does not bring the link up with it.
+        [ "$edid" != "9" ] && [ -x /usrdata/opt/bin/dp-edid.sh ] && /usrdata/opt/bin/dp-edid.sh "$edid" 9
+    else
+        echo "$(cut -d' ' -f1 /proc/uptime) no DP host on the cable: EDID left as it is" >> "$V/log/s47.log"
+    fi
     # dpgdc must start as early as before (the launcher switches VO to DPRX right after it;
     # a delayed start made the two fight and left the lenses black), so no extra wait here.
     # If frames do arrive after dpgdc has started paused, the one-shot watcher below rescues it.
