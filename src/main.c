@@ -976,9 +976,18 @@ out:
 
 /* menu.list plus, on the Pilot-free DP host, a last entry that switches the DP picture */
 static int load_menu_entries(struct app_entry *apps) {
-    int max_apps = g_dp_host ? (MENU_MAX_APPS - 1) : MENU_MAX_APPS;
+    int max_apps = g_dp_host ? (MENU_MAX_APPS - 2) : MENU_MAX_APPS;
     int count = menu_load(MENU_LIST, apps, max_apps);
     if (count < 0) count = 0;
+    if (g_dp_host && count < MENU_MAX_APPS) {
+        /* 3D films over DP: ALT cycles OFF -> SBS -> TOP-BOTTOM, the menu stays open */
+        memset(&apps[count], 0, sizeof(apps[count]));
+        snprintf(apps[count].id, sizeof(apps[count].id), "zz-3d");
+        snprintf(apps[count].name, sizeof(apps[count].name), "3D Mode: %s", hw_dp3d_name(hw_dp3d_get()));
+        snprintf(apps[count].exec, sizeof(apps[count].exec), "@3d");
+        snprintf(apps[count].kind, sizeof(apps[count].kind), "tool");
+        count++;
+    }
     if (g_dp_host && count < MENU_MAX_APPS) {
         memset(&apps[count], 0, sizeof(apps[count]));
         snprintf(apps[count].id, sizeof(apps[count].id), "zz-dp");
@@ -1032,7 +1041,10 @@ static int open_menu(int kfd, struct app_entry *apps, int *selected, int exit_dp
             /* Builtin page: keep the OSD handle we already own and the buttons we
              * already hold. Handing the display back and reopening it cost the
              * picture on some boots - the second osd_open came up black. */
-            if (!strcmp(chosen.exec, "@dp")) {
+            if (!strcmp(chosen.exec, "@3d")) {
+                hw_dp3d_cycle();
+                log_msg("menu: 3D mode -> %s", hw_dp3d_name(hw_dp3d_get()));
+            } else if (!strcmp(chosen.exec, "@dp")) {
                 request_transport(LINK_DP);
                 if (dp_link_up(8000)) {
                     g_dp_on = 1;

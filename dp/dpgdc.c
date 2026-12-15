@@ -292,17 +292,42 @@ static volatile int g_dp_active_display = 0; /* 1 only when DP is live on screen
 static volatile double g_loupe_target = 1.0; /* 1.0..2.5 via /tmp/dp_zoom */
 static double g_loupe_cur = 1.0;
 
+/* 3D films (dp_3d in the launcher config): 0 = off, 1 = side-by-side, 2 = top-bottom
+ * (half resolution per eye, the usual "Half-SBS" / "Half-OU" files). Each eye gets its
+ * own half of the DP frame, zero copy: method 0 points the GDC input at the half
+ * (address offset + half width/height, out of range stays black), method 1 keeps the
+ * whole frame and moves the half inside the warp table (fallback if the GDC refuses
+ * an unaligned chroma address). The warp table then stretches the half back to 16:9.
+ * Only for live DP frames: the launcher menu and app frames stay 2D. */
+static volatile int g_dp_3d = 0, g_dp_3d_swap = 0, g_dp_3d_method = 0;
+static int g_s3d_cur = 0;   /* stereo layout baked into g_vsync_TT */
+static int stereo_now(void) {
+    return (!g_app && g_dims[0] >= 640 && g_dims[1] >= 360) ? g_dp_3d : 0;
+}
+static int eye_is_right(int e) { return (e == 1) != (g_dp_3d_swap != 0); }
+
 static void compute_stereo_T(const double T[9], double TT[2][9]) {
     double d = g_disp_sign * (80.06 / g_dist_m - 80.06 / 4.0);
     for (int e = 0; e < 2; e++) {
         double sh = e == 0 ? -d : d;   /* content right for the left eye: source x - d */
         for (int j = 0; j < 9; j++) TT[e][j] = T[j];
         for (int j = 0; j < 3; j++) TT[e][j] += sh * T[6 + j];
+        if (g_s3d_cur) {
+            /* source' = S * source: halve one axis, method 1 also adds the half's offset */
+            int r = g_s3d_cur == 1 ? 0 : 1;
+            double off = 0;
+            if (g_dp_3d_method == 1 && eye_is_right(e)) off = r == 0 ? g_dims[0] / 2.0 : g_dims[1] / 2.0;
+            for (int j = 0; j < 3; j++) TT[e][r * 3 + j] = 0.5 * TT[e][r * 3 + j] + off * TT[e][6 + j];
+        }
     }
 }
 
 static void vsync_pose_update(int eye) {
     if (!g_3dof) return;
+    {
+        int s = stereo_now();
+        if (s != g_s3d_cur) { g_s3d_cur = s; g_static_dirty = 1; }
+    }
     if (!g_follow) {
         if (g_static_dirty) {
             double T[9];
@@ -834,22 +859,34 @@ static void *pose_thread(void *arg) {
         if (!g_3dof) continue;
         if (g_phost > 0 && waitpid(g_phost, NULL, WNOHANG) == g_phost) { printf("3dof: phost died\n"); g_phost = 0; }
         { /* follow speed from the launcher config, re-read every ~0.5 s */
-            static unsigned tick; static time_t mt;
+            static unsigned tick; static time_t mt; static ino_t mino;
             if ((tick++ % 12) == 0) {
                 struct stat st;
-                if (!stat("/usrdata/xreal_launcher.conf", &st) && st.st_mtime != mt) {
-                    mt = st.st_mtime;
+                /* the launcher rewrites the file via rename: a new inode even within the same second */
+                if (!stat("/usrdata/xreal_launcher.conf", &st) && (st.st_mtime != mt || st.st_ino != mino)) {
+                    mt = st.st_mtime; mino = st.st_ino;
                     FILE *cf = fopen("/usrdata/xreal_launcher.conf", "r");
                     if (cf) {
                         char l[128]; int mode = 1, prof = 0, hdr = 0, tone = 0; double tau = 1.2, dist = 400;
+                        int s3d = 0, s3swap = 0, s3m = 0;
                         while (fgets(l, sizeof l, cf)) {
-                            if (!strncmp(l, "follow_mode=", 12)) mode = atoi(l + 12);
+                            if (!strncmp(l, "dp_3d=", 6)) s3d = atoi(l + 6);
+                            else if (!strncmp(l, "dp_3d_swap=", 11)) s3swap = atoi(l + 11);
+                            else if (!strncmp(l, "dp_3d_method=", 13)) s3m = atoi(l + 13);
+                            else if (!strncmp(l, "follow_mode=", 12)) mode = atoi(l + 12);
                             else if (!strncmp(l, "follow_tau=", 11)) tau = atof(l + 11);
                             else if (!strncmp(l, "dp_distance_cm=", 15)) dist = atof(l + 15);
                             else if (!strncmp(l, "dp_profile=", 11)) prof = atoi(l + 11);
                             else if (!strncmp(l, "dp_hdr=", 7)) hdr = atoi(l + 7);
                             else if (!strncmp(l, "color_tone=", 11)) tone = atoi(l + 11);
                         }
+                        if (s3d < 0 || s3d > 2) s3d = 0;
+                        if (s3d != g_dp_3d || (s3swap != 0) != g_dp_3d_swap || (s3m == 1) != g_dp_3d_method)
+                            printf("dp: 3d=%s swap=%d method=%s\n", s3d == 1 ? "SBS" : s3d == 2 ? "TB" : "off",
+                                   s3swap != 0, s3m == 1 ? "table" : "address");
+                        g_dp_3d_swap = s3swap != 0;
+                        g_dp_3d_method = s3m == 1;
+                        g_dp_3d = s3d;
                         if (prof < 0 || prof > 5) prof = 0;
                         hdr = hdr ? 1 : 0;
                         if (tone < 0 || tone > 2) tone = 0;
@@ -1022,15 +1059,28 @@ static int vo_cb(int is_vo0, int event, void *info, int size) {
     int eye = vo;  /* VO0 = eye0 (gdc1), VO1 = eye1 (gdc0) */
     if (g_warp_phase == 0) vsync_pose_update(eye);
     uint8_t *p = g_proc_tpl[eye];
-    w32(p, 0x0c, g_dims[0]); w32(p, 0x10, g_dims[1]);
+    uint32_t sw = g_dims[0], shh = g_dims[1];
+    uint32_t pa_y = g_cur[0], pa_u = g_cur[1], pa_v = g_cur[2];
+    int s3d = g_s3d_cur;
+    if (s3d && g_dp_3d_method == 0 && s3d == stereo_now()) {
+        /* this eye's half of the frame (YUV420P: chroma is half width, half height) */
+        int right = eye_is_right(eye);
+        if (s3d == 1) {
+            sw /= 2;
+            if (right) { pa_y += sw; pa_u += sw / 2; pa_v += sw / 2; }
+        } else {
+            shh /= 2;
+            if (right) { pa_y += shh * g_dims[2]; pa_u += (shh / 2) * g_dims[3]; pa_v += (shh / 2) * g_dims[4]; }
+        }
+    }
+    w32(p, 0x0c, sw); w32(p, 0x10, shh);
     w32(p, 0x14, g_dims[2]); w32(p, 0x18, g_dims[3]); w32(p, 0x1c, g_dims[4]);
-    uint32_t pa_u = g_cur[1], pa_v = g_cur[2];
     if (g_dp_active_display && g_dp_profile == 3 && g_gray_uv_pa) {
         /* E-INK mode (profile 3): feed neutral 0x80 U/V plane -> pure 1920x1080 luma, 0% CPU, 0 text rainbow */
         pa_u = g_gray_uv_pa;
         pa_v = g_gray_uv_pa;
     }
-    w32(p, 0x44, g_cur[0]); w32(p, 0x48, pa_u); w32(p, 0x4c, pa_v);
+    w32(p, 0x44, pa_y); w32(p, 0x48, pa_u); w32(p, 0x4c, pa_v);
     w32(p, 0x08, g_fmt);
     if (g_hmode[eye] >= 0) { w32(p, 0x85, (uint32_t)g_hmode[eye]); memcpy(p + 0x89, (const void *)g_h[eye], 36); p[0x84] = (uint8_t)g_hupd[eye]; }
     if (g_proc(p, 0)) cb_proc_err++;

@@ -57,5 +57,9 @@ void hw_tunnel_apply(void);
 int hw_internet_tunnel(void);
 /* Returns 1 if the user chose "Exit to Launcher", 0 if closed back to live DP. */
 int dp_menu_screen(int kfd, int menu_key);
+/* 3D films over DP (dpgdc reads dp_3d from the config): 0 = off, 1 = SBS, 2 = TB */
+int hw_dp3d_get(void);
+void hw_dp3d_cycle(void);
+const char *hw_dp3d_name(int mode);
 
 #endif

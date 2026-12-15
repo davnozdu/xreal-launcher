@@ -731,6 +731,19 @@ static void toggle_key(const char *key, int def) {
     conf_set(key, conf_get(key, def) != 0 ? "0" : "1");
 }
 
+int hw_dp3d_get(void) {
+    int m = (int)conf_get("dp_3d", 0);
+    return (m < 0 || m > 2) ? 0 : m;
+}
+void hw_dp3d_cycle(void) {
+    char v[8];
+    snprintf(v, sizeof(v), "%d", (hw_dp3d_get() + 1) % 3);
+    conf_set("dp_3d", v);
+}
+const char *hw_dp3d_name(int mode) {
+    return mode == 1 ? "SBS" : mode == 2 ? "TOP-BOTTOM" : "OFF";
+}
+
 /* USB Tunnel (xreal-xbulk): an extra raw USB bulk interface that XREAL Stream uses instead of
  * the USB network when it is there. Off by default; the stock network path is always kept.
  * Switching re-binds the USB gadget (a 1-2 s reconnect); the scripts roll back on failure. */
@@ -817,6 +830,8 @@ static void row_toggle(int row) {
         hw_preload_apply();
     } else if (row == 14) {
         toggle_key("dp_keys_zoom", 1);
+    } else if (row == 15) {
+        hw_dp3d_cycle();
     }
 }
 
@@ -1012,9 +1027,11 @@ void settings_screen(struct osd *d, int kfd, int menu_key) {
 
 /* ----------------------------------------------------- DP overlay quick menu */
 
-#define DP_ROWS 11
-/* Maps DP quick menu rows -> settings row indices (-1 = Exit to Launcher, 14 = +/- Keys, 11 = Color Tone) */
-static const int k_dp_map[DP_ROWS] = {8, 9, 5, 6, 7, 14, 0, 10, 1, 11, -1};
+#define DP_ROWS 12
+/* Maps DP quick menu rows -> settings row indices (-1 = Exit to Launcher, 14 = +/- Keys, 15 = 3D Mode,
+ * 11 = Color Tone) */
+static const int k_dp_map[DP_ROWS] = {15, 8, 9, 5, 6, 7, 14, 0, 10, 1, 11, -1};
+#define DP_ROW_IS_SWITCH(sr) ((sr) == 14 || (sr) == 15 || ROW_IS_SWITCH(sr))
 
 static void draw_dp_menu(struct osd *d, int row, int editing) {
     osd_dim_alpha(d, 0x98); /* smooth dark veil over live DP so the menu blends cleanly */
@@ -1030,51 +1047,52 @@ static void draw_dp_menu(struct osd *d, int row, int editing) {
     osd_fill(d, px, py, pw, title_h, 20);
     osd_text(d, px + 30, py + 14, "DP MENU", 3, 20);
 
-    const char *labels[DP_ROWS] = {"Display Profile", "HDR Boost", "3DoF Mode",
+    const char *labels[DP_ROWS] = {"3D Mode", "Display Profile", "HDR Boost", "3DoF Mode",
                                    "Follow Smooth", "Screen Distance", "+/- Keys",
                                    "Brightness", "Auto Brightness", "Lens Dimming", "Color Tone",
                                    "Exit to Launcher"};
     char val_str[DP_ROWS][24];
     int pct[DP_ROWS] = {0};
 
+    snprintf(val_str[0], sizeof(val_str[0]), "%s", hw_dp3d_name(hw_dp3d_get()));
     static const char *const k_prof_names[6] = {"OFF", "WORK", "READING", "E-INK", "CINEMA", "GAMING"};
     int prof = (int)conf_get("dp_profile", 0);
     if (prof < 0 || prof > 5) prof = 0;
-    snprintf(val_str[0], sizeof(val_str[0]), "%s", k_prof_names[prof]);
-    snprintf(val_str[1], sizeof(val_str[1]), "%s", conf_get("dp_hdr", 0) != 0 ? "ON" : "OFF");
+    snprintf(val_str[1], sizeof(val_str[1]), "%s", k_prof_names[prof]);
+    snprintf(val_str[2], sizeof(val_str[2]), "%s", conf_get("dp_hdr", 0) != 0 ? "ON" : "OFF");
     int fm = (int)conf_get("follow_mode", 1);
-    snprintf(val_str[2], sizeof(val_str[2]), "%s", fm == 2 ? "ANCHOR" : fm == 1 ? "FOLLOW" : "OFF");
+    snprintf(val_str[3], sizeof(val_str[3]), "%s", fm == 2 ? "ANCHOR" : fm == 1 ? "FOLLOW" : "OFF");
 
     double tau = conf_get("follow_tau", 1.2);
-    pct[3] = (int)((tau - TAU_MIN) * 100 / (TAU_MAX - TAU_MIN) + 0.5);
-    snprintf(val_str[3], sizeof(val_str[3]), "%.1f s", tau);
+    pct[4] = (int)((tau - TAU_MIN) * 100 / (TAU_MAX - TAU_MIN) + 0.5);
+    snprintf(val_str[4], sizeof(val_str[4]), "%.1f s", tau);
 
     double dist = conf_get("dp_distance_cm", 400) / 100.0;
-    pct[4] = (int)((dist - DIST_MIN) * 100 / (DIST_MAX - DIST_MIN) + 0.5);
-    snprintf(val_str[4], sizeof(val_str[4]), "%.1f m", dist);
+    pct[5] = (int)((dist - DIST_MIN) * 100 / (DIST_MAX - DIST_MIN) + 0.5);
+    snprintf(val_str[5], sizeof(val_str[5]), "%.1f m", dist);
 
-    snprintf(val_str[5], sizeof(val_str[5]), "%s", conf_get("dp_keys_zoom", 1) != 0 ? "ZOOM" : "VOLUME");
+    snprintf(val_str[6], sizeof(val_str[6]), "%s", conf_get("dp_keys_zoom", 1) != 0 ? "ZOOM" : "VOLUME");
 
-    pct[6] = g_hw.brightness * 100 / 500;
-    snprintf(val_str[6], sizeof(val_str[6]), "%d%%", pct[6]);
+    pct[7] = g_hw.brightness * 100 / 500;
+    snprintf(val_str[7], sizeof(val_str[7]), "%d%%", pct[7]);
 
-    snprintf(val_str[7], sizeof(val_str[7]), "%s", g_hw.auto_brightness ? "ON" : "OFF");
+    snprintf(val_str[8], sizeof(val_str[8]), "%s", g_hw.auto_brightness ? "ON" : "OFF");
 
     int eci = ec_index_of(g_hw.dimming);
-    pct[8] = eci * 100 / (EC_LEVEL_COUNT - 1);
-    snprintf(val_str[8], sizeof(val_str[8]), "%s", k_ec_names[eci]);
+    pct[9] = eci * 100 / (EC_LEVEL_COUNT - 1);
+    snprintf(val_str[9], sizeof(val_str[9]), "%s", k_ec_names[eci]);
     {
         int t = (int)conf_get("color_tone", 0);
         if (t < 0 || t > 2) t = 0;
-        snprintf(val_str[9], sizeof(val_str[9]), "%s", k_tone_names[t]);
+        snprintf(val_str[10], sizeof(val_str[10]), "%s", k_tone_names[t]);
     }
-    snprintf(val_str[10], sizeof(val_str[10]), ">");
+    snprintf(val_str[11], sizeof(val_str[11]), ">");
 
     int top = py + title_h + 14;
     for (int i = 0; i < DP_ROWS; i++) {
         int y = top + i * row_h;
         int sr = k_dp_map[i];
-        int is_sw = (sr == 14) || ROW_IS_SWITCH(sr);
+        int is_sw = DP_ROW_IS_SWITCH(sr);
         if (i == row) {
             if (editing) osd_box(d, px + 14, y, pw - 28, row_h - 6, 36, 78, 118);
             else osd_fill(d, px + 14, y, pw - 28, row_h - 6, 54);
@@ -1126,7 +1144,7 @@ int dp_menu_screen(int kfd, int menu_key) {
                     else if (ev.value == 0) {
                         if (mode_down_at && hw_now_ms() - mode_down_at < HOLD_REBOOT_MS) {
                             if (sr < 0) { want_launcher = 1; goto done; }
-                            if (sr == 14 || ROW_IS_SWITCH(sr)) row_toggle(sr);
+                            if (DP_ROW_IS_SWITCH(sr)) row_toggle(sr);
                             else editing = !editing;
                             dirty = 1;
                         }
@@ -1141,11 +1159,11 @@ int dp_menu_screen(int kfd, int menu_key) {
                         alt_deadline = hw_now_ms() + 380;
                     }
                 } else if (ev.code == KEY_CODE_UP && ev.value == 1) {
-                    if (editing && sr >= 0 && !ROW_IS_SWITCH(sr)) adjust_row(sr, +1);
+                    if (editing && sr >= 0 && !DP_ROW_IS_SWITCH(sr)) adjust_row(sr, +1);
                     else row = (row + DP_ROWS - 1) % DP_ROWS;
                     dirty = 1;
                 } else if (ev.code == KEY_CODE_DOWN && ev.value == 1) {
-                    if (editing && sr >= 0 && !ROW_IS_SWITCH(sr)) adjust_row(sr, -1);
+                    if (editing && sr >= 0 && !DP_ROW_IS_SWITCH(sr)) adjust_row(sr, -1);
                     else row = (row + 1) % DP_ROWS;
                     dirty = 1;
                 }
@@ -1165,7 +1183,7 @@ int dp_menu_screen(int kfd, int menu_key) {
             if (taps >= 2) break;
             int sr = k_dp_map[row];
             if (sr < 0) { want_launcher = 1; break; }
-            if (sr == 14 || ROW_IS_SWITCH(sr)) row_toggle(sr);
+            if (DP_ROW_IS_SWITCH(sr)) row_toggle(sr);
             else editing = !editing;
             dirty = 1;
         }
