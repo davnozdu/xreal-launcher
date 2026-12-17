@@ -28,6 +28,9 @@
 #define EC_SET_LEFT   0x40026502UL
 #define EC_SET_RIGHT  0x40026503UL
 #define CAP_GET_STATE 0x80014901UL  /* 1 = near/worn, 2 = far/removed */
+#define CAP_GET_CH0   0x80044903UL  /* counts in the low half, long-term average in the high half */
+#define CAP_GET_CH1   0x8004490bUL
+#define WEAR_LOG      "/usrdata/opt/var/wear.log"
 
 #define CPU_MAX_PATH  "/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq"
 #define LAUNCHER_CONF "/usrdata/xreal_launcher.conf"
@@ -498,6 +501,34 @@ void hw_apply_active(void) {
 
 static double conf_get(const char *key, double def);
 
+/* The chip decides "worn / removed" itself and that byte flaps for a few seconds when the
+ * contact weakens, so the raw numbers are logged: worn saturates both channels (4095), away
+ * sits at the chip's own baseline (counts == LTA). One line per second, rotated at 256 KB. */
+static void wear_log(int worn) {
+    static int64_t next;
+    int64_t now = hw_now_ms();
+    if (now < next) return;
+    next = now + 1000;
+    int fd = open("/dev/cap_sensor", O_RDWR);
+    if (fd < 0) return;
+    uint32_t c0 = 0, c1 = 0;
+    int r0 = ioctl(fd, CAP_GET_CH0, &c0);
+    int r1 = ioctl(fd, CAP_GET_CH1, &c1);
+    close(fd);
+    int lf = open(WEAR_LOG, O_RDONLY);
+    if (lf >= 0) {
+        off_t sz = lseek(lf, 0, SEEK_END);
+        close(lf);
+        if (sz > 256 * 1024) rename(WEAR_LOG, WEAR_LOG ".1");
+    }
+    FILE *f = fopen(WEAR_LOG, "a");
+    if (!f) return;
+    fprintf(f, "%lld %d %u %u %u %u %d%d\n", (long long)(now / 1000), worn,
+            r0 == 0 ? c0 & 0xffff : 0, r0 == 0 ? c0 >> 16 : 0,
+            r1 == 0 ? c1 & 0xffff : 0, r1 == 0 ? c1 >> 16 : 0, r0, r1);
+    fclose(f);
+}
+
 void hw_proximity_tick(int64_t now_ms, int pilot_unloaded) {
     static int64_t g_recenter_at = 0;
     if (!pilot_unloaded) {
@@ -581,6 +612,7 @@ void hw_proximity_tick(int64_t now_ms, int pilot_unloaded) {
         }
     }
     lens_apply(0); /* peek flag changes */
+    wear_log(g_prox_state);
     als_tick(now_ms);
 }
 
