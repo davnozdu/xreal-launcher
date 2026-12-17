@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -50,6 +51,12 @@
 #define LINGER_PLAYER_US 8000000   /* after a player: covers pause/seek reconnects */
 #define LINGER_MIX_US 1500000      /* after UI sounds / TTS only */
 #define REARM_US 3000000           /* a started stream that is not pulled is asked again */
+/* Lip-sync budget. Everything the producer has written but the reader has not pulled sits in
+ * front of the DAC, so it IS the audio delay: the ring (<= RING_HIGH) plus whatever the
+ * producer's socket buffers. A socket left at the default keeps ~0.6 s of audio on this box
+ * (net.core.rmem_default = 229376), and one hiccup pushes it there for good - the picture then
+ * runs ahead of the sound until a pause reconnects the producer. So cap the socket. */
+#define SOCK_KEEP (BPS * 120 / 1000)  /* audio allowed to wait in the producer socket */
 
 struct sockaddr_un_ { unsigned short family; char path[108]; };
 
@@ -91,6 +98,14 @@ static int write_all(int fd, const uint8_t *p, size_t n) {
     return 0;
 }
 
+/* in_flight counts what the reader has taken in and not yet played (the ring), and the log
+ * line adds the socket queue from FIONREAD: ring + socket is the audio delay the wearer hears,
+ * and it is the only place that delay is visible ("the sound drifts late" has no symptom until
+ * someone notices the lips). */
+static size_t in_flight;
+
+static void in_flight_sub(size_t n) { in_flight = in_flight > n ? in_flight - n : 0; }
+
 static size_t ring_take(uint8_t *out, size_t n) {
     size_t got = 0;
     while (got < n && ring_n) {
@@ -102,7 +117,22 @@ static size_t ring_take(uint8_t *out, size_t n) {
         ring_n -= chunk;
         got += chunk;
     }
+    in_flight_sub(got);
     return got;
+}
+
+/* drop the buffered PCM without playing it (a new producer or a restarted stream) */
+static void ring_clear(void) {
+    in_flight_sub(ring_n);
+    ring_r = ring_n = 0;
+}
+
+static size_t ring_drop(size_t n) {
+    size_t d = n < ring_n ? n : ring_n;
+    ring_r = (ring_r + d) % RING_BYTES;
+    ring_n -= d;
+    in_flight_sub(d);
+    return d;
 }
 
 static int ring_fill(int fd) {
@@ -112,8 +142,31 @@ static int ring_fill(int fd) {
     size_t chunk = RING_BYTES - w;
     if (chunk > space) chunk = space;
     ssize_t n = read(fd, ring + w, chunk);
-    if (n > 0) ring_n += (size_t)n;
+    if (n > 0) { ring_n += (size_t)n; in_flight += (size_t)n; }
     return (int)n;
+}
+
+/* AF_UNIX stream sockets ignore SO_RCVBUF on the reading side: their queue is bounded only by
+ * the sender's wmem (6 MB here = ~16 s of audio). A player that once wrote a burst ahead of
+ * the picture - after a stall, a re-anchored clock, a seek - would therefore keep the sound
+ * that far behind for the rest of the film, which is exactly what a pause "fixes" by dropping
+ * the socket. So drain and throw away whatever waits beyond SOCK_KEEP: the delay in front of
+ * the DAC stays 120 ms (ring) + <=120 ms (socket), the budget the player compensates. */
+static void trim_socket(int fd) {
+    int pending = 0;
+    if (fd < 0 || ioctl(fd, FIONREAD, &pending) != 0) return;
+    int over = pending - (int)SOCK_KEEP;
+    if (over <= 0) return;
+    static uint8_t junk[16384];
+    long dropped = 0;
+    while (over > 0) {
+        size_t want = over < (int)sizeof(junk) ? (size_t)over : sizeof(junk);
+        ssize_t n = read(fd, junk, want);
+        if (n <= 0) break;
+        over -= (int)n;
+        dropped += (long)n;
+    }
+    if (dropped) say("producer queue trimmed ms / left", (long)(dropped * 1000 / BPS), 0);
 }
 
 static size_t chan_take(struct mix_chan *ch, uint8_t *out, size_t n) {
@@ -234,11 +287,26 @@ static int send_main(const char *src, const char *sock_path) {
     return 0;
 }
 
+/* Audio that was missing when its moment came is dropped, never played later: inserting
+ * silence and then playing the late samples shifts the whole stream behind the picture, and
+ * nothing corrects it until a pause reconnects the producer. This is the debt in bytes still
+ * to be skipped from the producer's stream (single-threaded, like the rest of the daemon). */
+static size_t skip_bytes;
+
 /* One complete hardware request, with silence for missing frames. */
-static int serve_pull(int fd, size_t count, int real, int producer, int *started, long long *underrun) {
+static int serve_pull(int fd, size_t count, int real, int client, int *started, long long *underrun) {
     static uint8_t out[MAX_REQ];
     static uint8_t mix_tmp[MAX_REQ];
+    int producer = client >= 0;
     { static int64_t last; if (now_us() - last > 2000000) { last = now_us(); say("serve req bytes", (long)count, 0); } }
+
+    /* settle the debt first: whatever arrives now is newer than the silence just served */
+    while (real && skip_bytes) {
+        skip_bytes -= ring_drop(skip_bytes);
+        if (!skip_bytes) break;
+        if (producer && ring_fill(client) > 0) continue;
+        break;                       /* producer still late: keep the rest pending */
+    }
 
     size_t left = count;
     while (left) {
@@ -257,7 +325,11 @@ static int serve_pull(int fd, size_t count, int real, int producer, int *started
         }
         if (got < n) {
             memset(out + got, 0, n - got);
-            if (producer && *started) *underrun += (long long)(n - got);
+            if (producer && *started) {
+                *underrun += (long long)(n - got);
+                skip_bytes += n - got;
+                if (skip_bytes > BPS) skip_bytes = BPS;   /* never drop more than a second */
+            }
         }
         for (int i = 0; i < MAX_MIX; i++) {
             if (!mix_chans[i].buf || mix_chans[i].n == 0) continue;
@@ -352,7 +424,8 @@ int main(int argc, char **argv) {
                 if (client >= 0) close(client);
                 client = c;
                 i_cli = -1; /* poll result belongs to previous producer */
-                ring_r = ring_n = 0;          /* new producer (or a seek) starts fresh */
+                ring_clear();                 /* new producer (or a seek) starts fresh */
+                skip_bytes = 0;
                 started = 0;                  /* and rebuilds the 60 ms lead first */
                 say("producer connected", c, 0);
             }
@@ -396,7 +469,7 @@ int main(int argc, char **argv) {
             for (int i = 0; i < MAX_PULL; i++) if (pulls[i] >= 0) pulled = 1;
             /* not pulled yet (stream starting): do not build a backlog; a shim that only
              * reconnects after a timeout keeps the ring */
-            if (!pulled && (!fed || now_us() - last_pull > 300000)) ring_r = ring_n = 0;
+            if (!pulled && (!fed || now_us() - last_pull > 300000)) { ring_clear(); skip_bytes = 0; }
             if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
                 close(client);
                 client = -1;
@@ -435,13 +508,17 @@ int main(int argc, char **argv) {
             req_have[i] = 0;
             size_t want = (size_t)req[i];
             if (want > MAX_REQ * 4) want = MAX_REQ * 4;
-            if (serve_pull(pulls[i], want, i == newest, client >= 0, &started, &underrun_bytes) != 0) {
+            if (serve_pull(pulls[i], want, i == newest, client, &started, &underrun_bytes) != 0) {
                 close(pulls[i]);
                 pulls[i] = -1;
                 say("pull write failed", i, errno);
             }
         }
         int64_t now = now_us();
+        if (client >= 0) {
+            static int64_t trim_at;
+            if (now >= trim_at) { trim_at = now + 250000; trim_socket(client); }
+        }
         int mixing = 0;
         for (int i = 0; i < MAX_MIX; i++) if (mix_chans[i].fd >= 0 || mix_chans[i].n) mixing = 1;
         if (client >= 0 || ring_n) last_player = now;
@@ -451,7 +528,7 @@ int main(int argc, char **argv) {
             for (int i = 0; i < MAX_PULL; i++)      /* a stale stream: end it */
                 if (pulls[i] >= 0) { close(pulls[i]); pulls[i] = -1; req_have[i] = 0; }
             newest = -1;
-            ring_r = ring_n = 0;
+            ring_clear();
             started = 0;
             if (start_stream() == 0) {
                 streaming = 1;
@@ -479,7 +556,13 @@ int main(int argc, char **argv) {
             if (served != last_served || underrun_bytes) {
                 say("served KB / underrun ms / ring KB",
                     (long)(served / 1024), (long)(underrun_bytes * 1000 / BPS));
-                printf("[audiod]   ring %ld KB, producer %d\n", (long)(ring_n / 1024), client >= 0);
+                int pending = 0;
+                if (client >= 0 && ioctl(client, FIONREAD, &pending) != 0) pending = 0;
+                printf("[audiod]   ring %ld KB, sock %ld KB, in flight %ld ms "
+                       "(= ring+sock %ld ms), skip %ld ms, producer %d\n",
+                       (long)(ring_n / 1024), (long)(pending / 1024), (long)(in_flight * 1000 / BPS),
+                       (long)((ring_n + (size_t)pending) * 1000 / BPS),
+                       (long)(skip_bytes * 1000 / BPS), client >= 0);
                 fflush(stdout);
             }
             last_served = served;
