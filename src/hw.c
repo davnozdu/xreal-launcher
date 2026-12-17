@@ -496,6 +496,8 @@ void hw_apply_active(void) {
     }
 }
 
+static double conf_get(const char *key, double def);
+
 void hw_proximity_tick(int64_t now_ms, int pilot_unloaded) {
     static int64_t g_recenter_at = 0;
     if (!pilot_unloaded) {
@@ -550,11 +552,20 @@ void hw_proximity_tick(int64_t now_ms, int pilot_unloaded) {
         g_prox_on_since = 0;
         g_recenter_at = 0;
         if (g_prox_off_since == 0) g_prox_off_since = now_ms;
-        if (g_prox_state != 0 && now_ms - g_prox_off_since >= 3000) {
+        /* The SX920x reports "far" for a moment whenever the skin contact weakens (head
+         * movement, baseline re-tuning). Clearing the lenses and blanking the panel on a 3 s
+         * reading made the picture vanish while the glasses sat on the nose, so the default
+         * confirmation is 8 s now; /usrdata/xreal_launcher.conf: prox_off_s. */
+        static int off_ms = -1;
+        if (off_ms < 0) {
+            double v = conf_get("prox_off_s", 8);
+            off_ms = (int)(v < 2 ? 2 : (v > 120 ? 120 : v)) * 1000;
+        }
+        if (g_prox_state != 0 && now_ms - g_prox_off_since >= off_ms) {
             g_prox_state = 0;
             g_als_next_probe = 0; /* stop periodic probes while unworn */
             lens_apply(1);
-            lens_log("removed (app %d)%c", g_app_mode, ' ');
+            lens_log("removed (app %d) after %ld ms", g_app_mode, (long)(now_ms - g_prox_off_since));
             if (!g_app_mode) {
                 hw_set_screen(0);
                 hw_set_powersave(1);
