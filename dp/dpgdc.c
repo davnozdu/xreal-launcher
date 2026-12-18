@@ -66,6 +66,7 @@ static volatile uint32_t g_fmt = 2;   /* an app frame (launcher menu, player) is
 static volatile uint32_t g_fseq;
 static void frame_wbegin(void) { g_fseq++; __sync_synchronize(); }
 static void frame_wend(void) { __sync_synchronize(); g_fseq++; }
+static void hdr_maps_clear(void);
 static void set_dummy(void) {
     if (!g_dummy_pa) return;
     frame_wbegin();
@@ -74,6 +75,7 @@ static void set_dummy(void) {
     g_cur[0] = g_dummy_pa; g_cur[1] = g_dummy_pa + 2304; g_cur[2] = g_dummy_pa + 2880;
     frame_wend();
     g_have_frame = 1;
+    hdr_maps_clear();   /* the previous frame owner may be alive or already freed */
 }
 /* Live GDC control: /tmp/gdc_h lines "eye mode m00 m01 m02 m10 m11 m12 m20 m21 m22"
  * (eye -1 = both).  Polled at 10 Hz by ctl_thread; vo_cb copies into the param. */
@@ -752,17 +754,37 @@ static volatile int g_hdr_scene_duty = 0;    /* scene thread result, 0 = none ye
 static void *(*g_sys_mmap)(uint64_t, uint32_t);
 static int (*g_sys_munmap)(void *, uint32_t);
 
-static void *hdr_map_y(uint32_t pa, uint32_t size) {
-    static struct { uint32_t pa, size; void *va; } map[16];
-    static int next;
-    for (int i = 0; i < 16; i++) if (map[i].va && map[i].pa == pa && map[i].size >= size) return map[i].va;
+/* The scene thread reads DP/app frames through MMZ mappings; those buffers (VB
+ * pool 6, launcher menu frames) can be destroyed while a mapping is cached, and a
+ * read from a dead mapping is an instant SIGSEGV (dpgdc died 111 s after boot
+ * when the launcher paused DP for the menu and pool 6 was released mid-read).
+ * Keep all mappings behind a mutex and drop the whole cache whenever a buffer
+ * owner is torn down. Caller holds g_hdr_map_lock. */
+static pthread_mutex_t g_hdr_map_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { uint32_t pa, size; void *va; } g_hdr_maps[16];
+static int g_hdr_map_next;
+
+static void *hdr_map_y_locked(uint32_t pa, uint32_t size) {
+    for (int i = 0; i < 16; i++)
+        if (g_hdr_maps[i].va && g_hdr_maps[i].pa == pa && g_hdr_maps[i].size >= size)
+            return g_hdr_maps[i].va;
     if (!g_sys_mmap) return NULL;
-    int i = next++ & 15;
-    if (map[i].va && g_sys_munmap) g_sys_munmap(map[i].va, map[i].size);
-    map[i].va = g_sys_mmap(pa, size);
-    if (map[i].va == MAP_FAILED) map[i].va = NULL;
-    map[i].pa = pa; map[i].size = size;
-    return map[i].va;
+    int i = g_hdr_map_next++ & 15;
+    if (g_hdr_maps[i].va && g_sys_munmap) g_sys_munmap(g_hdr_maps[i].va, g_hdr_maps[i].size);
+    g_hdr_maps[i].va = g_sys_mmap(pa, size);
+    if (g_hdr_maps[i].va == MAP_FAILED) g_hdr_maps[i].va = NULL;
+    g_hdr_maps[i].pa = pa; g_hdr_maps[i].size = size;
+    return g_hdr_maps[i].va;
+}
+
+static void hdr_maps_clear(void) {
+    pthread_mutex_lock(&g_hdr_map_lock);
+    for (int i = 0; i < 16; i++) {
+        if (g_hdr_maps[i].va && g_sys_munmap) g_sys_munmap(g_hdr_maps[i].va, g_hdr_maps[i].size);
+        g_hdr_maps[i].va = NULL; g_hdr_maps[i].pa = 0; g_hdr_maps[i].size = 0;
+    }
+    g_hdr_map_next = 0;
+    pthread_mutex_unlock(&g_hdr_map_lock);
 }
 
 static void *hdr_scene_thread(void *arg) {
@@ -774,20 +796,35 @@ static void *hdr_scene_thread(void *arg) {
     for (;;) {
         if (!g_hdr_want || !g_have_frame) { gain = 1.0f; g_hdr_scene_duty = 0; usleep(500000); continue; }
         usleep(250000);
-        uint32_t pa = g_cur[0], w = g_dims[0], h = g_dims[1], sy = g_dims[2];
-        if (!pa || w < 64 || h < 36 || sy < w || sy > 8192 || h > 4096) continue;
-        int64_t t0 = now_us_dp();
-        const volatile uint8_t *y = hdr_map_y(pa, sy * h);
-        if (!y) { g_hdr_scene_duty = DP_FACTORY_DUTY; continue; }
         enum { GX = 64, GY = 36 };
         int hist[64] = {0}, nbright = 0, nsat = 0;
         double sum = 0;
+        int64_t t0 = now_us_dp();
+        /* Snapshot the frame under the mapping lock: a concurrent DP pause frees
+         * pool 6 and invalidates every mapping, and g_cur/g_dims must not tear. */
+        pthread_mutex_lock(&g_hdr_map_lock);
+        uint32_t seq0 = g_fseq;
+        __sync_synchronize();
+        uint32_t pa = g_cur[0], w = g_dims[0], h = g_dims[1], sy = g_dims[2];
+        uint32_t sc = g_dims[3], pu = g_cur[1], pv = g_cur[2];
+        int fmt = g_fmt;
+        __sync_synchronize();
+        if ((seq0 & 1) || g_fseq != seq0) { pthread_mutex_unlock(&g_hdr_map_lock); continue; }
+        if (!pa || w < 64 || h < 36 || sy < w || sy > 8192 || h > 4096) {
+            pthread_mutex_unlock(&g_hdr_map_lock);
+            continue;
+        }
+        const volatile uint8_t *y = hdr_map_y_locked(pa, sy * h);
+        if (!y) {
+            pthread_mutex_unlock(&g_hdr_map_lock);
+            g_hdr_scene_duty = DP_FACTORY_DUTY;
+            continue;
+        }
         /* chroma planes (planar YUV420 only): count bright saturated samples */
         const volatile uint8_t *cu = NULL, *cv = NULL;
-        uint32_t sc = g_dims[3], pu = g_cur[1], pv = g_cur[2];
-        if (g_fmt == 2 && pu && pv && sc >= w / 2 && sc <= 4096) {
-            cu = hdr_map_y(pu, sc * (h / 2));
-            cv = cu ? hdr_map_y(pv, sc * (h / 2)) : NULL;
+        if (fmt == 2 && pu && pv && sc >= w / 2 && sc <= 4096) {
+            cu = hdr_map_y_locked(pu, sc * (h / 2));
+            cv = cu ? hdr_map_y_locked(pv, sc * (h / 2)) : NULL;
             if (!cv) cu = NULL;
         }
         for (int gy = 0; gy < GY; gy++) {
@@ -809,6 +846,7 @@ static void *hdr_scene_thread(void *arg) {
                 }
             }
         }
+        pthread_mutex_unlock(&g_hdr_map_lock);
         float satf = (float)nsat / (GX * GY);
         float apl = (float)(sum / (GX * GY));
         int top = GX * GY / 100, acc = 0, b = 63;   /* 99th percentile */
@@ -1433,7 +1471,7 @@ static void *app_thread(void *arg) {
         frame_wend();
         g_have_frame = 1;
         g_app_pid = (int)fs->pid;
-        if (!g_app) { g_app = 1; printf("app frame: pid %d %ux%u\n", (int)fs->pid, w, h); }
+        if (!g_app) { g_app = 1; hdr_maps_clear(); printf("app frame: pid %d %ux%u\n", (int)fs->pid, w, h); }
     }
     return NULL;
 }
@@ -1453,6 +1491,7 @@ static void pool6_down(void) {
     int cnt = n > 0 ? (int)(n / (ssize_t)sizeof rec[0]) : 0;
     for (int i = 0; i < cnt; i++) {
         if (rec[i].id == 6 && rec[i].block_count > 0) {
+            hdr_maps_clear();   /* stop the scene thread from reading pool 6 after destroy */
             if (g_vb_destroy(6) == 0) {
                 g_pool6_bsz = (uint64_t)rec[i].block_size;
                 g_pool6_bcnt = (uint32_t)rec[i].block_count;
@@ -1472,6 +1511,7 @@ static void pool6_up(void) {
     cfg.block_count = g_pool6_bcnt;
     int id = g_vb_create(&cfg);
     g_pool6_released = 0;
+    hdr_maps_clear();
     printf("DP resumed: pool 6 recreated as %d\n", id);
 }
 
