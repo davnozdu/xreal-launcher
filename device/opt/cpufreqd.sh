@@ -73,7 +73,6 @@
 # Disable: touch /usrdata/opt/cpufreq.off (restores performance @ 1272 MHz).
 B=/usrdata/opt
 P=/sys/devices/system/cpu/cpufreq/policy0
-DP_FPS=/sys/devices/platform/soc/a0a0000.dp/dprx_video_attrs/fps
 LOG=$B/var/log/cpufreq.log
 MAX=1272000
 VENDOR_MAX=1272000
@@ -114,6 +113,21 @@ pilot_ticks() {
     awk '{print $14+$15}' /proc/$p/stat 2>/dev/null
 }
 
+# Depth conversion is done by dpgdc, so pilot_ticks cannot see this load.
+plain_dp_max=$DP_MAX
+depth_dp_max=1008000
+last_npu=""
+depth_active=0
+# Sum the counters across CPUs. Ignore isolated model-load interrupts.
+depth_busy() {
+    npu=$(awk '$NF=="arnpu" {for(i=2;i<=NF && $i~/^[0-9]+$/;i++) n+=$i; print n+0; exit}' /proc/interrupts)
+    depth_active=0
+    if [ -n "$npu" ] && [ -n "$last_npu" ] && [ "$((npu-last_npu))" -ge 5 ]; then
+        depth_active=1
+    fi
+    last_npu=$npu
+    [ "$depth_active" = 1 ]
+}
 mode=""
 ceil=""
 prev=""
@@ -127,8 +141,27 @@ while true; do
     if [ -e "$B/cpufreq.off" ]; then
         want=vendor
     else
-        fps=$(cat "$DP_FPS" 2>/dev/null)
+        fps=$(/usrdata/opt/bin/dp-fps.sh 2>/dev/null)   # clock-guarded, see dp-fps.sh
         if [ "${fps:-0}" -gt 0 ] 2>/dev/null; then want=dp; else want=idle; fi
+        if [ "$want" != dp ]; then
+            last_npu=""
+        else
+            target=$plain_dp_max
+            if [ "$plain_dp_max" -lt "$depth_dp_max" ] &&
+               [ "$(cat /tmp/dp.mode 2>/dev/null)" = on ] &&
+               depth_busy && pidof dpgdc >/dev/null 2>&1 &&
+               awk -F= '$1=="depth3d" {d=$2+0} $1=="dp_3d" {s=$2+0}
+                        END {exit !(d>=1 && d<=4 && s==0)}' /usrdata/xreal_launcher.conf; then
+                target=$depth_dp_max
+            fi
+            if [ "$DP_MAX" != "$target" ]; then
+                DP_MAX=$target
+                if [ "$mode" = dp ] && [ "$ceil" = low ]; then
+                    set_range performance 100000 "$DP_MAX"
+                    note "dp depth profile max=$DP_MAX"
+                fi
+            fi
+        fi
     fi
 
     if [ "$SWAP_ON" = 1 ] && [ -r /proc/vmstat ]; then
