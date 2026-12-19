@@ -60,6 +60,7 @@ struct osd {
 /* 1 = osd_open() uses the compositor path (set by the launcher on the DP host) */
 extern int osd_use_compositor;
 
+int osd_open_dp(struct osd *d);
 int osd_open(struct osd *d, int rgb565);
 /* Отрисовка в обычную память (снимок): слои и панель не трогаются. */
 void osd_init_headless(struct osd *d, void *buf, int width, int height, int rgb565);

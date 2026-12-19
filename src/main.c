@@ -1,3 +1,4 @@
+#include "menu_buttons.h"
 /* xreal_launcher - gesture-driven app launcher for the XREAL One Pro.
  *
  * Runs as a daemon (started from the boot hook). It watches the temple button
@@ -775,11 +776,9 @@ static void page_screen(struct osd *d, int kfd, const char *helper, const char *
         draw_status(d, title, buf, "ALT = check    2xALT = close");
         osd_present(d);
 
-        taps = 0;
-        deadline = 0;
         int64_t mode_at = 0;
         int64_t until = now_ms() + 6000;   /* refresh on its own every 6 s */
-        while (now_ms() < until) {
+        while (now_ms() < until || taps || mode_at) {
             struct pollfd p = {.fd = kfd, .events = POLLIN};
             if (poll(&p, 1, 100) > 0) {
                 struct input_event ev;
@@ -791,7 +790,7 @@ static void page_screen(struct osd *d, int kfd, const char *helper, const char *
                     } else if (ev.code == g_cfg.menu_key) {
                         if (ev.value == 0) {
                             taps++;
-                            deadline = now_ms() + 380;
+                            deadline = now_ms() + MENU_DOUBLE_MS;
                         }
                     }
                 }
@@ -803,6 +802,7 @@ static void page_screen(struct osd *d, int kfd, const char *helper, const char *
             }
             if (taps > 0 && now_ms() >= deadline) {
                 if (taps >= 2) return;
+                taps = 0;
                 break;   /* single tap on the menu key re-checks right away */
             }
         }
@@ -955,7 +955,7 @@ static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, 
                         if (alt_down_at == 0) continue;   /* release of a press we never saw */
                         alt_down_at = 0;
                         alt_taps++;
-                        alt_deadline = now_ms() + 380;
+                        alt_deadline = now_ms() + MENU_DOUBLE_MS;
                     }
                 } else if (ev.code == KEY_CODE_UP && ev.value == 1) {
                     if (count > 0) cursor = (cursor + count - 1) % count;
@@ -1005,7 +1005,7 @@ out:
 
 /* menu.list plus, on the Pilot-free DP host, a last entry that switches the DP picture */
 static int load_menu_entries(struct app_entry *apps) {
-    int max_apps = g_dp_host ? (MENU_MAX_APPS - 2) : MENU_MAX_APPS;
+    int max_apps = g_dp_host ? (MENU_MAX_APPS - 4) : MENU_MAX_APPS;
     int count = menu_load(MENU_LIST, apps, max_apps);
     if (count < 0) count = 0;
     if (g_dp_host && count < MENU_MAX_APPS) {
@@ -1014,6 +1014,22 @@ static int load_menu_entries(struct app_entry *apps) {
         snprintf(apps[count].id, sizeof(apps[count].id), "zz-3d");
         snprintf(apps[count].name, sizeof(apps[count].name), "3D Mode: %s", hw_dp3d_name(hw_dp3d_get()));
         snprintf(apps[count].exec, sizeof(apps[count].exec), "@3d");
+        snprintf(apps[count].kind, sizeof(apps[count].kind), "tool");
+        count++;
+    }
+    if (g_dp_host && count < MENU_MAX_APPS) {
+        memset(&apps[count], 0, sizeof(apps[count]));
+        snprintf(apps[count].id, sizeof(apps[count].id), "zz-depth3d");
+        snprintf(apps[count].name, sizeof(apps[count].name), "Depth 3D: %s", hw_depth3d_name(hw_depth3d_get()));
+        snprintf(apps[count].exec, sizeof(apps[count].exec), "@depth3d");
+        snprintf(apps[count].kind, sizeof(apps[count].kind), "tool");
+        count++;
+    }
+    if (g_dp_host && count < MENU_MAX_APPS) {
+        memset(&apps[count], 0, sizeof(apps[count]));
+        snprintf(apps[count].id, sizeof(apps[count].id), "zz-depthmodel");
+        snprintf(apps[count].name, sizeof(apps[count].name), "Depth Algo: %s", hw_depthmodel_name(hw_depthmodel_get()));
+        snprintf(apps[count].exec, sizeof(apps[count].exec), "@depthmodel");
         snprintf(apps[count].kind, sizeof(apps[count].kind), "tool");
         count++;
     }
@@ -1073,6 +1089,12 @@ static int open_menu(int kfd, struct app_entry *apps, int *selected, int exit_dp
             if (!strcmp(chosen.exec, "@3d")) {
                 hw_dp3d_cycle();
                 log_msg("menu: 3D mode -> %s", hw_dp3d_name(hw_dp3d_get()));
+            } else if (!strcmp(chosen.exec, "@depth3d")) {
+                hw_depth3d_cycle();
+                log_msg("menu: depth 3D -> %s", hw_depth3d_name(hw_depth3d_get()));
+            } else if (!strcmp(chosen.exec, "@depthmodel")) {
+                hw_depthmodel_cycle();
+                log_msg("menu: depth model -> %s", hw_depthmodel_name(hw_depthmodel_get()));
             } else if (!strcmp(chosen.exec, "@dp")) {
                 request_transport(LINK_DP);
                 if (dp_link_up(8000)) {
@@ -1085,7 +1107,7 @@ static int open_menu(int kfd, struct app_entry *apps, int *selected, int exit_dp
             } else if (!strcmp(chosen.exec, "@portal")) {
                 portal_sync();
                 char action[256] = {0};
-                int picked = portal_screen(&display, kfd, action, sizeof(action));
+                int picked = portal_screen(&display, kfd, g_cfg.menu_key, action, sizeof(action));
                 if (picked) {
                     /* The selected action needs exclusive ownership of the display
                      * and event0, just like an app selected from the main menu. */
@@ -1484,8 +1506,31 @@ int main(int argc, char **argv) {
     log_msg("started (menu=%d clicks, reboot=hold 3s, airmouse=%d clicks, gesture key=%d, menu key=%d, settle=%d ms, auto_unload_no_dp=%d, pilot_autostart=%d)",
             g_cfg.clicks_menu, g_cfg.clicks_airmouse, g_cfg.gesture_key, g_cfg.menu_key, g_cfg.settle_ms, g_cfg.auto_unload_no_dp, g_cfg.pilot_autostart);
     while (!g_stop) {
-        int down = keys_is_down(fd, g_cfg.gesture_key);
         int64_t now = now_ms();
+        /* Drain DP edges before sampling state. A sensor ioctl can span a whole
+         * click. Keep state polling as fallback if another reader has grabbed evdev. */
+        static int64_t debug_next;
+        if (now >= debug_next && !access("/tmp/dpkeys.debug", F_OK)) {
+            log_msg("keys fd=%d dp=%d stream=%d taps=%d", fd, g_dp_on, !!stream.player, taps);
+            debug_next = now + 1000;
+        }
+        int edges = 0;
+        if (g_dp_host && g_dp_on && !stream.player) {
+            struct input_event ev;
+            while (read(fd, &ev, sizeof ev) == (ssize_t)sizeof ev) {
+                if (ev.type != EV_KEY || ev.code != g_cfg.gesture_key || ev.value == 2) continue;
+                edges = 1;
+                if (!access("/tmp/dpkeys.debug", F_OK)) log_msg("key %d value %d", ev.code, ev.value);
+                if (ev.value == 1) was_down = 1;
+                else if (was_down) {
+                    was_down = 0;
+                    if (!taps) first_tap = now;
+                    taps++;
+                    last_tap = now;
+                }
+            }
+        }
+        int down = edges ? was_down : keys_is_down(fd, g_cfg.gesture_key);
         if (dp_boot_wait_at && now >= dp_boot_next_poll) {
             dp_boot_next_poll = now + 100;
             int switching = access("/tmp/dp-edid.busy", F_OK) == 0 ||
@@ -1702,6 +1747,9 @@ int main(int argc, char **argv) {
                     if (dp_menu_screen(fd, g_cfg.menu_key)) {
                         open_menu(fd, apps, &selected, 1);
                     }
+                    taps = was_down = alt_was = 0;
+                    alt_held_at = 0;
+                    log_msg("DP overlay closed");
                 } else {
                     open_menu(fd, apps, &selected, 0);
                 }

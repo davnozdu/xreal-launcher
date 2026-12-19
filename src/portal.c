@@ -1,3 +1,4 @@
+#include "menu_buttons.h"
 /* Portal: a grid of cards with pictures, drawn by the launcher itself.
  *
  * The cards come from PORTAL_DIR/cards.tsv and the pictures from PORTAL_DIR, so
@@ -403,7 +404,7 @@ static void draw_portal(struct osd *d, int cursor) {
 
     osd_box(d, 0, d->height - d->height / 22, d->width, d->height / 22, 22, 26, 38);
     osd_text(d, l.x0, d->height - d->height / 22 + (d->height / 22 - 16) / 2,
-             "+/- move    ALT open    SEARCH on the chip    2x ALT close", 2, 0);
+             "+/- move    X/ALT open    2x ALT or hold X to go back", 2, 0);
 }
 
 /* ------------------------------------------------------------------- main */
@@ -418,7 +419,7 @@ int portal_render(struct osd *d, int cursor) {
     return count;
 }
 
-int portal_screen(struct osd *d, int kfd, char *action, __SIZE_TYPE__ action_sz) {
+int portal_screen(struct osd *d, int kfd, int menu_key, char *action, __SIZE_TYPE__ action_sz) {
     if (action && action_sz) action[0] = '\0';
     int count = cards_load();
     int cursor = 0;
@@ -428,87 +429,55 @@ int portal_screen(struct osd *d, int kfd, char *action, __SIZE_TYPE__ action_sz)
 
     plog("cards=%d visible=%d from %s", count, visible_count, CARDS_PATH);
 
-    draw_portal(d, cursor);
-    osd_present(d);
-
-    int alt_taps = 0;
-    int64_t alt_deadline = 0;
+    struct menu_buttons buttons = {0};
     int64_t last_event = now_ms();
-
-    while (1) {
-        struct pollfd p = {.fd = kfd, .events = POLLIN};
-        int ready = poll(&p, 1, 250);
-        int dirty = 0;
-
-        /* страховка: если устройство отдано другому процессу, страница не должна
-         * висеть с мёртвыми кнопками - уходим по простою */
-        if (now_ms() - last_event > 30000) {
-            plog("no key events for 30 s, closing");
-            goto done;
-        }
-
-        if (ready > 0) {
-            struct input_event ev;
-            while (read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
-                if (ev.type != EV_KEY) continue;
-                last_event = now_ms();
-                plog("key %d value %d cursor=%d", ev.code, ev.value, cursor);
-
-                if (ev.code == KEY_CODE_MODE && ev.value == 1) {
-                    if (cursor < 0) {
-                        /* search chip -> on-screen keyboard */
-                        char text[64];
-                        copy_field(text, sizeof(text), query);
-                        if (keyboard_run(d, kfd, "SEARCH", text, text, sizeof(text))) {
-                            copy_field(query, sizeof(query), text);
-                            rebuild_visible(count);
-                            cursor = visible_count > 0 ? 0 : -1;
-                        }
-                        dirty = 1;
-                    } else if (visible_count > 0) {
-                        int index = visible[cursor];
-                        if (cards[index].action[0]) {
-                            copy_field(action, (size_t)action_sz, cards[index].action);
-                            result = 1;
-                            goto done;
-                        }
-                    }
-                } else if (ev.code == KEY_CODE_ALT) {
-                    if (ev.value == 1) {
-                        alt_taps++;
-                        alt_deadline = now_ms() + 400;
-                    }
-                } else if (ev.code == KEY_CODE_UP && ev.value == 1) {
-                    if (visible_count > 0) cursor = (cursor + 1 >= visible_count) ? -1 : cursor + 1;
-                    else cursor = -1;
-                    dirty = 1;
-                } else if (ev.code == KEY_CODE_DOWN && ev.value == 1) {
-                    cursor = (cursor - 1 < -1) ? (visible_count > 0 ? visible_count - 1 : -1) : cursor - 1;
-                    dirty = 1;
-                }
-            }
-        }
-
-        if (alt_taps > 0 && now_ms() >= alt_deadline) {
-            if (alt_taps == 1 && cursor >= 0 && visible_count > 0) {
-                int index = visible[cursor];
-                if (cards[index].action[0]) {
-                    copy_field(action, (size_t)action_sz, cards[index].action);
-                    result = 1;
-                    goto done;
-                }
-            }
-            if (alt_taps >= 2) goto done;
-            alt_taps = 0;
-        }
-
+    int dirty = 1;
+    struct input_event ev;
+    while (read(kfd, &ev, sizeof ev) == (ssize_t)sizeof ev) {}
+    for (;;) {
         if (dirty) {
             draw_portal(d, cursor);
-            osd_present(d);
+            if (osd_present(d)) break;
+            dirty = 0;
+        }
+        struct pollfd p = {.fd = kfd, .events = POLLIN};
+        int ready = poll(&p, 1, 60);
+        if (ready < 0 || (p.revents & (POLLERR | POLLHUP | POLLNVAL)) ||
+            now_ms() - last_event >= MENU_IDLE_MS) break;
+        enum menu_press press = PRESS_NONE;
+        while (ready > 0 && read(kfd, &ev, sizeof ev) == (ssize_t)sizeof ev) {
+            if (ev.type != EV_KEY || ev.value == 2) continue;
+            last_event = now_ms();
+            press = menu_button(&buttons, menu_key, ev.code, ev.value, last_event);
+            if (press != PRESS_NONE) break;
+            if (ev.value && ev.code == KEY_CODE_UP) {
+                cursor = cursor + 1 >= visible_count ? -1 : cursor + 1;
+                dirty = 1;
+            } else if (ev.value && ev.code == KEY_CODE_DOWN) {
+                cursor = cursor < 0 ? visible_count - 1 : cursor - 1;
+                dirty = 1;
+            }
+        }
+        if (press == PRESS_NONE) press = menu_tick(&buttons, now_ms());
+        if (press == PRESS_BACK) break;
+        if (press != PRESS_SELECT) continue;
+        if (cursor < 0) {
+            char text[64];
+            copy_field(text, sizeof text, query);
+            if (keyboard_run(d, kfd, "SEARCH", text, text, sizeof text)) {
+                copy_field(query, sizeof query, text);
+                rebuild_visible(count);
+                cursor = visible_count ? 0 : -1;
+            }
+            buttons = (struct menu_buttons){0};
+            last_event = now_ms();
+            dirty = 1;
+        } else if (cursor < visible_count && cards[visible[cursor]].action[0]) {
+            copy_field(action, (size_t)action_sz, cards[visible[cursor]].action);
+            result = 1;
+            break;
         }
     }
-
-done:
     cache_reset();
     return result;
 }

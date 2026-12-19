@@ -61,5 +61,12 @@ int dp_menu_screen(int kfd, int menu_key);
 int hw_dp3d_get(void);
 void hw_dp3d_cycle(void);
 const char *hw_dp3d_name(int mode);
+/* Depth 3D (2D->3D in dpgdc): 0 off, 1 gentle, 2 balanced, 3 strong, 4 boost; model 0 new, 1 old */
+int hw_depth3d_get(void);
+void hw_depth3d_cycle(void);
+const char *hw_depth3d_name(int mode);
+int hw_depthmodel_get(void);
+void hw_depthmodel_cycle(void);
+const char *hw_depthmodel_name(int mode);
 
 #endif

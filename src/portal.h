@@ -14,7 +14,7 @@
  * The page returns when the user closes it. If a card was chosen, `action` gets
  * the action string and the return value is 1; closing without a choice gives 0.
  */
-int portal_screen(struct osd *d, int kfd, char *action, __SIZE_TYPE__ action_sz);
+int portal_screen(struct osd *d, int kfd, int menu_key, char *action, __SIZE_TYPE__ action_sz);
 
 /* Рисует первую страницу портала один раз (для снимка). Возвращает число карточек. */
 int portal_render(struct osd *d, int cursor);

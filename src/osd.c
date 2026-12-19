@@ -167,9 +167,10 @@ static void comp_convert(const uint16_t *src, uint8_t *yp, uint8_t *up, uint8_t 
     comp_convert_rows(src, yp, up, vp, 0, OSD_HEIGHT);
 }
 
-int osd_open(struct osd *d, int rgb565) {
+static int osd_open_layer(struct osd *d, int rgb565, int dp) {
     if (osd_use_compositor) return comp_open(d);
     memset(d, 0, sizeof(*d));
+    d->pool = -1;
     void *lib = dlopen("/lib/libdisplayservice.so", RTLD_NOW | RTLD_GLOBAL);
     if (!lib) {
         printf("osd: cannot load libdisplayservice: %s\n", dlerror());
@@ -201,13 +202,13 @@ int osd_open(struct osd *d, int rgb565) {
     if (set_screen) (void)set_screen(1);
 
     int can_vo_scale = (set_layer_attr && set_layer_pos && enable_layer && set_chn_attr && enable_chn);
-    d->width = OSD_WIDTH;
-    d->height = OSD_HEIGHT;
+    d->width = dp ? 1024 : OSD_WIDTH;
+    d->height = dp ? 800 : OSD_HEIGHT;
     d->rgb565 = (rgb565 && can_vo_scale) ? 1 : 0;
     uint32_t format = d->rgb565 ? OSD_FORMAT_RGB565 : OSD_FORMAT_ARGB;
     uint32_t bpp = d->rgb565 ? 2u : 4u;
     d->frame_bytes = (uint32_t)d->width * (uint32_t)d->height * bpp;
-    d->num_buffers = d->rgb565 ? OSD_MAX_BUFFERS : 2;
+    d->num_buffers = (dp || d->rgb565) ? OSD_MAX_BUFFERS : 2;
 
     struct display_pool_config cfg = {.block_size = d->frame_bytes, .block_count = (uint32_t)d->num_buffers};
     d->pool = create_pool(&cfg);
@@ -241,7 +242,7 @@ int osd_open(struct osd *d, int rgb565) {
             return -1;
         }
         d->allocated++;
-        if (d->rgb565) frame->plane_stride = (((uint32_t)d->width * 2u) + 127u) & ~127u;
+        if (dp || d->rgb565) frame->plane_stride = (((uint32_t)d->width * bpp) + 127u) & ~127u;
         if (!frame->pixels || frame->pixels == (void *)-1) {
             puts("osd: cannot map the frame");
             return -1;
@@ -261,11 +262,11 @@ int osd_open(struct osd *d, int rgb565) {
         int ok = 0;
         if (can_vo_scale) {
             uint8_t attr[0x68] = {0};
-            uint32_t w = OSD_WIDTH, h = OSD_HEIGHT;
+            uint32_t w = d->width, h = d->height;
             float fps = 120.0f;
             uint32_t stride = ((w * bpp) + 127u) & ~127u;
             uint32_t one = 1;
-            int32_t pos[2] = {0, 0};
+            int32_t pos[2] = {(OSD_WIDTH - d->width)/2, (OSD_HEIGHT - d->height)/2};
             uint32_t chn[5] = {0, 0, 0, w, h};
             int layer = layer_ids[eye];
             memcpy(attr + 0x08, &w, 4);
@@ -291,7 +292,7 @@ int osd_open(struct osd *d, int rgb565) {
                        eye, r_attr, r_pos, r_en, r_chn, r_ech);
             }
         }
-        if (!ok && enable(eye, 0, 0, d->width, d->height, OSD_FORMAT_ARGB) != 0) {
+        if (!ok && enable(eye, (OSD_WIDTH - d->width)/2, (OSD_HEIGHT - d->height)/2, d->width, d->height, OSD_FORMAT_ARGB) != 0) {
             printf("osd: cannot enable layer %d\n", eye);
             return -1;
         }
@@ -301,6 +302,14 @@ int osd_open(struct osd *d, int rgb565) {
            d->rgb565 ? "RGB565" : "ARGB8888", d->num_buffers, cached_ok, d->num_buffers);
     fflush(stdout);
     return 0;
+}
+
+int osd_open(struct osd *d, int rgb565) {
+    return osd_open_layer(d, rgb565, 0);
+}
+
+int osd_open_dp(struct osd *d) {
+    return osd_open_layer(d, 0, 1);
 }
 
 void osd_init_headless(struct osd *d, void *buf, int width, int height, int rgb565) {
