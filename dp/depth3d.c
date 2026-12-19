@@ -312,17 +312,13 @@ int depth3d_infer(struct depth3d *c, int level, int invert, float *tiles, int ro
             float fx = ((float)col + 0.5f) * (float)(DEPTH_W - 1) / (float)cols;
             int x0 = (int)fx; if (x0 < 0) x0 = 0; if (x0 > DEPTH_W - 2) x0 = DEPTH_W - 2;
             float wx = fx - (float)x0;
-            /* 5x5 neighbourhood average around the tile centre to avoid tile flicker */
-            int sy = (int)(fy + 0.5f), sx = (int)(fx + 0.5f);
-            int sum = 0, cnt = 0;
-            int y1 = sy - 2; if (y1 < 0) y1 = 0;
-            int y2 = sy + 2; if (y2 > DEPTH_H - 1) y2 = DEPTH_H - 1;
-            int x1 = sx - 2; if (x1 < 0) x1 = 0;
-            int x2 = sx + 2; if (x2 > DEPTH_W - 1) x2 = DEPTH_W - 1;
-            for (int yy = y1; yy <= y2; yy++)
-                for (int xx = x1; xx <= x2; xx++) { sum += dm[yy * DEPTH_W + xx]; cnt++; }
-            float val = cnt ? (float)sum / (float)cnt : 128.0f;
-            (void)x0; (void)y0; (void)wx; (void)wy;
+            /* Subpixel bilinear sampling keeps the model's silhouette at tile
+             * boundaries. A 5x5 box here smeared depth across ~20x20 source
+             * pixels, most visibly along subtitles and the lower image edge. */
+            const uint8_t *p = dm + y0 * DEPTH_W + x0;
+            float top = p[0] + wx * ((float)p[1] - p[0]);
+            float bot = p[DEPTH_W] + wx * ((float)p[DEPTH_W + 1] - p[DEPTH_W]);
+            float val = top + wy * (bot - top);
             float vv = val - 38.0f;
             if (vv < 0.0f) vv = 0.0f;
             if (vv > 217.0f) vv = 217.0f;
