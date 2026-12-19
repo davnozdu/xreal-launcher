@@ -28,6 +28,7 @@
 #include <unistd.h>
 
 #include "gdc_templates.h"
+#include "depth3d.h"
 
 #define LIB "/lib/libdisplayservice.so"
 #define OFF_GETFRAME 0x7928
@@ -115,6 +116,7 @@ static uint32_t *g_warp_reg[2]; /* g_stGdcParam[eye] + 0xf4 (warp phys) */
 static int g_warp_buf[2];
 static int g_warp_n;
 static int (*g_mmz_flush)(uint64_t, void *, uint32_t);
+#include "depth_snapshot.h"
 static void warp_apply_eye(int e, const double T[9]) {
     if (!g_warp_base[e] || g_warp_n < WARP_MATS * 9) return;
     int nb = g_warp_reg[e] ? ((g_warp_buf[e] + 1) % WARP_RING) : 0;
@@ -124,26 +126,29 @@ static void warp_apply_eye(int e, const double T[9]) {
     float t3 = (float)T[3], t4 = (float)T[4], t5 = (float)T[5];
     float t6 = (float)T[6], t7 = (float)T[7], t8 = (float)T[8];
     int affine = (t6 == 0.0f && t7 == 0.0f && t8 == 1.0f);
+    const float *ts = depth_pair_valid ? depth_pair : NULL;
     const float *b = g_warp_base[e];
     if (affine && t1 == 0.0f && t3 == 0.0f) {
         /* Fastest path (CONV=28): T = [t0 0 t2; 0 t4 t5; 0 0 1], NEON in cached MMZ (~0.1 ms) */
         float32x4_t vt0 = vdupq_n_f32(t0), vt2 = vdupq_n_f32(t2);
         float32x4_t vt4 = vdupq_n_f32(t4), vt5 = vdupq_n_f32(t5);
         for (int m = 0; m < WARP_MATS; m++, b += 9, dst += 9) {
+            float add2 = ts ? ((e == 0 ? -ts[m] : ts[m]) * b[8]) : 0.0f;
             float32x4_t r0 = vld1q_f32(b + 0);
             float32x4_t r1 = vld1q_f32(b + 3);
             float32x4_t r2 = {b[6], b[7], b[8], 0.0f};
             float32x4_t o0 = vmlaq_f32(vmulq_f32(r0, vt0), r2, vt2);
             float32x4_t o1 = vmlaq_f32(vmulq_f32(r1, vt4), r2, vt5);
-            dst[0] = vgetq_lane_f32(o0, 0); dst[1] = vgetq_lane_f32(o0, 1); dst[2] = vgetq_lane_f32(o0, 2);
+            dst[0] = vgetq_lane_f32(o0, 0); dst[1] = vgetq_lane_f32(o0, 1); dst[2] = vgetq_lane_f32(o0, 2) + add2;
             dst[3] = vgetq_lane_f32(o1, 0); dst[4] = vgetq_lane_f32(o1, 1); dst[5] = vgetq_lane_f32(o1, 2);
             dst[6] = b[6]; dst[7] = b[7]; dst[8] = b[8];
         }
     } else if (affine) {
         for (int m = 0; m < WARP_MATS; m++, b += 9, dst += 9) {
+            float add2 = ts ? ((e == 0 ? -ts[m] : ts[m]) * b[8]) : 0.0f;
             dst[0] = t0 * b[0] + t1 * b[3] + t2 * b[6];
             dst[1] = t0 * b[1] + t1 * b[4] + t2 * b[7];
-            dst[2] = t0 * b[2] + t1 * b[5] + t2 * b[8];
+            dst[2] = t0 * b[2] + t1 * b[5] + t2 * b[8] + add2;
             dst[3] = t3 * b[0] + t4 * b[3] + t5 * b[6];
             dst[4] = t3 * b[1] + t4 * b[4] + t5 * b[7];
             dst[5] = t3 * b[2] + t4 * b[5] + t5 * b[8];
@@ -151,9 +156,10 @@ static void warp_apply_eye(int e, const double T[9]) {
         }
     } else {
         for (int m = 0; m < WARP_MATS; m++, b += 9, dst += 9) {
+            float add2 = ts ? ((e == 0 ? -ts[m] : ts[m]) * b[8]) : 0.0f;
             dst[0] = t0 * b[0] + t1 * b[3] + t2 * b[6];
             dst[1] = t0 * b[1] + t1 * b[4] + t2 * b[7];
-            dst[2] = t0 * b[2] + t1 * b[5] + t2 * b[8];
+            dst[2] = t0 * b[2] + t1 * b[5] + t2 * b[8] + add2;
             dst[3] = t3 * b[0] + t4 * b[3] + t5 * b[6];
             dst[4] = t3 * b[1] + t4 * b[4] + t5 * b[7];
             dst[5] = t3 * b[2] + t4 * b[5] + t5 * b[8];
@@ -313,6 +319,13 @@ static double g_loupe_cur = 1.0;
  * an unaligned chroma address). The warp table then stretches the half back to 16:9.
  * Only for live DP frames: the launcher menu and app frames stay 2D. */
 static volatile int g_dp_3d = 0, g_dp_3d_swap = 0, g_dp_3d_method = 0;
+/* Depth 3D (2D->3D) computed in the shell: the NPU depth model + two-eye warp are fed
+ * to the GDC like any other source frame. Works for app frames (player) and live DP. */
+static _Atomic unsigned depth_applied;
+static _Atomic int g_depth3d, g_depth_model, g_depth_invert;
+static void *(*g_depth_mmap)(uint64_t, uint32_t);
+
+static int (*g_depth_munmap)(void *, uint32_t);
 /* 3D Depth (dp_3d_depth, display px, + = whole scene further away): horizontal image
  * translation of the two halves, the usual comfort control. It moves the scene in depth
  * without changing the amount of depth: fixes scenes that pop out too far, or a background
@@ -329,7 +342,7 @@ static void compute_stereo_T(const double T[9], double TT[2][9]) {
     /* 2D: the screen distance moves the screen's stereo plane. 3D: the film's zero-parallax
      * plane stays at 4 m (the captured optics; where the eyes focus) so the film's own depth
      * does not fight the lens focus; Screen Distance then only changes the screen size. */
-    double d = g_s3d_cur ? 0.0 : g_disp_sign * (80.06 / g_dist_m - 80.06 / 4.0);
+    double d = (g_s3d_cur || depth_pair_valid) ? 0.0 : g_disp_sign * (80.06 / g_dist_m - 80.06 / 4.0);
     double hit = g_s3d_cur ? g_dp_3d_depth / 2.0 : 0.0;
     for (int e = 0; e < 2; e++) {
         /* content right for the left eye: source x - d; depth > 0 moves the left eye's
@@ -353,6 +366,10 @@ static void vsync_pose_update(int eye) {
     {
         int s = stereo_now();
         if (s != g_s3d_cur) { g_s3d_cur = s; g_static_dirty = 1; }
+    }
+    if (eye == 0 && depth_latch()) {
+        g_static_dirty = 1;
+        if (depth_pair_valid) depth_applied++;
     }
     if (!g_follow || g_vr_cast) {
         if (g_static_dirty) {
@@ -948,11 +965,15 @@ static void *pose_thread(void *arg) {
                     if (cf) {
                         char l[128]; int mode = 1, prof = 0, hdr = 0, tone = 0; double tau = 1.2, dist = 400;
                         int s3d = 0, s3swap = 0, s3m = 0, s3depth = 0;
+                        int dep3d = 0, depmodel = 0, depinv = 0;
                         while (fgets(l, sizeof l, cf)) {
                             if (!strncmp(l, "dp_3d=", 6)) s3d = atoi(l + 6);
                             else if (!strncmp(l, "dp_3d_swap=", 11)) s3swap = atoi(l + 11);
                             else if (!strncmp(l, "dp_3d_method=", 13)) s3m = atoi(l + 13);
                             else if (!strncmp(l, "dp_3d_depth=", 12)) s3depth = atoi(l + 12);
+                            else if (!strncmp(l, "depth3d=", 8)) dep3d = atoi(l + 8);
+                            else if (!strncmp(l, "depth3d_model=", 14)) depmodel = atoi(l + 14);
+                            else if (!strncmp(l, "depth3d_invert=", 15)) depinv = atoi(l + 15);
                             else if (!strncmp(l, "follow_mode=", 12)) mode = atoi(l + 12);
                             else if (!strncmp(l, "follow_tau=", 11)) tau = atof(l + 11);
                             else if (!strncmp(l, "dp_distance_cm=", 15)) dist = atof(l + 15);
@@ -971,6 +992,11 @@ static void *pose_thread(void *arg) {
                         if (s3depth > 80) s3depth = 80;
                         if (s3depth != g_dp_3d_depth) printf("dp: 3d depth %+d px\n", s3depth);
                         g_dp_3d_depth = s3depth;
+                        if (dep3d < 0 || dep3d > 4) dep3d = 0;
+                        depinv = depinv ? 1 : 0;
+                        if (dep3d != g_depth3d || depmodel != g_depth_model || depinv != g_depth_invert)
+                            printf("depth3d: mode=%d model=%s invert=%d\n", dep3d, depmodel ? "OLD" : "NEW", depinv);
+                        g_depth3d = dep3d; g_depth_model = depmodel; g_depth_invert = depinv;
                         if (prof < 0 || prof > 5) prof = 0;
                         hdr = hdr ? 1 : 0;
                         if (tone < 0 || tone > 2) tone = 0;
@@ -1476,6 +1502,119 @@ static void *app_thread(void *arg) {
     return NULL;
 }
 
+static int depth_app_is_launcher(int pid)
+{
+    char cp[48], cm[64] = {0};
+    snprintf(cp, sizeof cp, "/proc/%d/comm", pid);
+    FILE *f = fopen(cp, "r");
+    if (!f) return 0;
+    if (fgets(cm, sizeof cm, f)) { /* keep */ }
+    fclose(f);
+    return strstr(cm, "xreal_launcher") != NULL;
+}
+
+static void *depth_thread(void *arg)
+{
+    (void)arg;
+    struct depth3d *ctx = NULL;
+    int loaded_model = -1, logged_err = 0, printed_ok = 0;
+    unsigned last_seq = 0;
+    int64_t next_us = 0, report_us = 0, prep_us = 0, infer_us = 0;
+    unsigned samples = 0;
+    for (;;) {
+        int64_t delay = next_us - now_us_dp();
+        usleep(delay > 1000 ? (unsigned)delay : 1000);
+        int lvl = g_depth3d, mdl = g_depth_model, inv = g_depth_invert;
+        int active = lvl > 0 && g_dp_3d == 0;
+        if (!active) {
+            depth_publish(NULL);
+            last_seq = 0;
+            if (ctx) { depth3d_close(ctx); ctx = NULL; loaded_model = -1; }
+            usleep(30000);
+            continue;
+        }
+        /* load the model as soon as the mode is enabled (before the player fills MMZ) */
+        if (loaded_model != mdl || !ctx) {
+            depth_publish(NULL);
+            last_seq = 0;
+            if (ctx) { depth3d_close(ctx); ctx = NULL; }
+            ctx = depth3d_open(mdl);
+            loaded_model = ctx ? mdl : -1;
+            if (!ctx) {
+                if (!logged_err++) printf("depth3d: model %d open failed\n", mdl);
+                depth_publish(NULL); usleep(500000); continue;
+            }
+            logged_err = 0;
+        }
+        if (!g_have_frame || !g_depth_mmap || !g_depth_munmap) { depth_publish(NULL); continue; }
+        if (g_app && g_app_pid > 0 && depth_app_is_launcher(g_app_pid)) { depth_publish(NULL); continue; }
+        uint32_t seq = g_fseq;
+        if ((seq & 1) || seq == last_seq) continue;
+        __sync_synchronize();
+        uint32_t pa[3]; int d[5]; int fmt = g_fmt;
+        for (int k = 0; k < 3; k++) pa[k] = g_cur[k];
+        for (int k = 0; k < 5; k++) d[k] = (int)g_dims[k];
+        __sync_synchronize();
+        if (g_fseq != seq) continue;
+        last_seq = seq;
+        if (!pa[0] || !pa[1] || !pa[2] || d[2] > 8192 || d[3] > 8192 || d[4] > 8192 ||
+            fmt != 2 || d[0] != 1920 || d[1] != 1080 || d[2] < 1920 || d[3] < 960 || d[4] < 960) {
+            depth_publish(NULL);
+            continue;
+        }
+        int64_t started = now_us_dp();
+        next_us = started + 33333; /* bound work on 120 Hz DP, always take the latest frame */
+        size_t ysz = (size_t)d[2] * d[1], usz = (size_t)d[3] * (d[1] / 2), vsz = (size_t)d[4] * (d[1] / 2);
+        /* Pool teardown drains frame readers through hdr_maps_clear(). */
+        pthread_mutex_lock(&g_hdr_map_lock);
+        if (g_fseq != seq) { pthread_mutex_unlock(&g_hdr_map_lock); continue; }
+        const uint8_t *py = g_depth_mmap(pa[0], (uint32_t)ysz);
+        const uint8_t *pu = g_depth_mmap(pa[1], (uint32_t)usz);
+        const uint8_t *pv = g_depth_mmap(pa[2], (uint32_t)vsz);
+        if (!py || py == MAP_FAILED || !pu || pu == MAP_FAILED || !pv || pv == MAP_FAILED) {
+            depth_publish(NULL);
+            if (py && py != MAP_FAILED) g_depth_munmap((void *)py, (uint32_t)ysz);
+            if (pu && pu != MAP_FAILED) g_depth_munmap((void *)pu, (uint32_t)usz);
+            if (pv && pv != MAP_FAILED) g_depth_munmap((void *)pv, (uint32_t)vsz);
+            pthread_mutex_unlock(&g_hdr_map_lock);
+            last_seq = 0;
+            continue;
+        }
+        static float tile_tmp[DEPTH_TILE_N];
+        int rc = depth3d_prepare(ctx, py, pu, pv, d[2], d[3], d[4], 1920, 1080);
+        g_depth_munmap((void *)py, (uint32_t)ysz);
+        g_depth_munmap((void *)pu, (uint32_t)usz);
+        g_depth_munmap((void *)pv, (uint32_t)vsz);
+        pthread_mutex_unlock(&g_hdr_map_lock);
+        /* Input has been copied. Neither HDR nor pool teardown waits on the NPU. */
+        int64_t prepared = now_us_dp();
+        if (!rc) rc = depth3d_infer(ctx, lvl, inv, tile_tmp, 35, 61);
+        int64_t ended = now_us_dp();
+        if (!rc && lvl == g_depth3d && mdl == g_depth_model && inv == g_depth_invert
+                && !g_dp_3d && g_have_frame) {
+            depth_publish(tile_tmp);
+            if (!report_us || started - report_us > 6000000) {
+                report_us = started; samples = 0; prep_us = infer_us = 0;
+            }
+            samples++;
+            prep_us += prepared - started;
+            infer_us += ended - prepared;
+            if (ended - report_us >= 5000000) {
+                printf("depth3d: model=%d %.1f maps/s prepare=%.1f ms infer+tiles=%.1f ms\n",
+                       mdl, samples * 1e6 / (ended - report_us), prep_us / (1000.0*samples),
+                       infer_us / (1000.0*samples));
+                report_us = ended; samples = 0; prep_us = infer_us = 0;
+            }
+            if (!printed_ok++) printf("depth3d: hardware warp tiles active\n");
+        } else {
+            depth_publish(NULL);
+            if (!rc || logged_err++) continue;
+            printf("depth3d: tiles rc=%d\n", rc);
+        }
+    }
+    return NULL;
+}
+
 static int (*g_vb_destroy)(unsigned);
 static int (*g_vb_create)(const void *);
 static int g_pool6_released;
@@ -1539,6 +1678,10 @@ int main(void) {
     if (!getenv("NOHDR")) { pthread_t th; if (pthread_create(&th, NULL, hdr_scene_thread, NULL) == 0) pthread_detach(th); }
     { pthread_t th; if (pthread_create(&th, NULL, vo_csc_thread, NULL) == 0) pthread_detach(th); }
     if (!alloc_cached || !g_mmz_flush) { alloc_cached = alloc; g_mmz_flush = NULL; }
+
+    { void *mc = msys ? dlsym(msys, "AR_MPI_SYS_MmapCache") : NULL;
+      g_depth_mmap = mc ? (void *(*)(uint64_t, uint32_t))mc : g_sys_mmap; }
+    g_depth_munmap = g_sys_munmap;
     if (!get || !rel || !irq || !gdc_init || !gdc_proc || !alloc) { printf("missing symbols\n"); return 2; }
 
     uint8_t *base = (uint8_t *)get - OFF_GETFRAME;
@@ -1708,6 +1851,7 @@ int main(void) {
         }
     }
     { pthread_t th; pthread_create(&th, NULL, warp_thread, NULL); pthread_detach(th); }
+    { pthread_t th; if (!pthread_create(&th, NULL, depth_thread, NULL)) pthread_detach(th); else fprintf(stderr, "depth3d: thread creation failed\n"); }
     if (getenv("EYESYNC_US")) g_eyesync_us = atoll(getenv("EYESYNC_US"));
     g_3dof = getenv("NO3DOF") == NULL; g_conv = getenv("CONV") ? atoi(getenv("CONV")) : 28; if (getenv("TAU")) g_tau = atof(getenv("TAU"));
     { pthread_t th; pthread_create(&th, NULL, posecast_thread, NULL); pthread_detach(th); }
@@ -1999,6 +2143,7 @@ int main(void) {
         if (t - last >= 5000) {
             printf("t=%.0fs %.1f fps, fails %d, proc errors %d, cb vo0 e1/2/4 %d/%d/%d vo1 %d/%d/%d cberr %d\n", (t - t0) / 1000, window * 1000.0 / (t - last), fails, perr,
                    cb_count[0][1], cb_count[0][2], cb_count[0][4], cb_count[1][1], cb_count[1][2], cb_count[1][4], cb_proc_err);
+            if (g_depth3d) printf("depth3d: maps latched=%u follow=%d\n", depth_applied, g_follow);
             if (g_eoff_n)
                 printf("eyesync: eye0->eye1 cb offset min/avg/max %lld/%lld/%lld us, shared %d own %d (window %lld us)\n",
                        (long long)g_eoff_min, (long long)(g_eoff_sum / g_eoff_n), (long long)g_eoff_max,
