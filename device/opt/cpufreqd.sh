@@ -140,6 +140,14 @@ sp_quiet=0
 while true; do
     if [ -e "$B/cpufreq.off" ]; then
         want=vendor
+    elif pidof xreal_miniplay >/dev/null 2>&1; then
+        # The decoder owns the CPU ceiling from startup through seek and teardown.
+        # A connected cable may still report 60/120 Hz while DP is paused.
+        if [ "$mode" != player ]; then note "player owns clock"; fi
+        mode=player
+        last_npu=""
+        sleep 1
+        continue
     else
         fps=$(/usrdata/opt/bin/dp-fps.sh 2>/dev/null)   # clock-guarded, see dp-fps.sh
         if [ "${fps:-0}" -gt 0 ] 2>/dev/null; then want=dp; else want=idle; fi
