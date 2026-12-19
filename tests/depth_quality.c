@@ -76,5 +76,17 @@ int main(void) {
         printf("profile=%d level=%d worst horizontal seam %.2f px\n",profile,level,worst);
         assert(worst<4);
     }
+    /* comfort limit: STRONG's 20 px nearly untouched, BOOST never past 22 px */
+    assert(depth_comfort(12.f)==12.f && depth_comfort(-4.f)==-4.f && depth_comfort(18.f)==18.f);
+    assert(depth_comfort(20.f)>19.7f && depth_comfort(20.f)<20.f);
+    assert(depth_comfort(30.f)>21.9f && depth_comfort(30.f)<22.f && depth_comfort(-30.f)==-depth_comfort(30.f));
+    for (float v=0; v<40; v+=0.25f) assert(depth_comfort(v+0.25f)>=depth_comfort(v));
+    printf("comfort: 20 -> %.2f, 30 -> %.2f px\n", depth_comfort(20.f), depth_comfort(30.f));
+    /* stability per second: unchanged at 60 maps/s, the same per second at 20 maps/s */
+    assert(fabsf(depth_temporal_for_dt(.65f,1.f/60)-.65f)<1e-6f);
+    float t20=depth_temporal_for_dt(.65f,1.f/20);
+    assert(fabsf(t20-.65f*.65f*.65f)<1e-5f);
+    assert(depth_temporal_for_dt(0.f,.05f)==0.f && depth_temporal_for_dt(.65f,0.f)==.65f);
+    assert(depth_temporal_for_dt(.9f,5.f)==depth_temporal_for_dt(.9f,.1f));
     puts("quality PASS");
 }

@@ -31,6 +31,34 @@ static inline float depth_profile(float raw, int level, int profile)
     return shift < -4 ? -4 : shift > 30 ? 30 : shift;
 }
 
+/* Stability is set per depth map at 60 maps/s. Maps come at 20..60/s (rate cap, NPU
+ * load), so the same setting smoothed three times less per second at 20/s. Keep the
+ * smoothing per second: retention per map = setting^(dt * 60). */
+static inline float depth_temporal_for_dt(float temporal, float dt_s)
+{
+    if (!(temporal > 0.f)) return 0.f;
+    if (temporal >= 1.f) return 1.f;
+    if (!(dt_s > 0.f)) return temporal;
+    if (dt_s < 1.f/120) dt_s = 1.f/120;
+    if (dt_s > 0.1f) dt_s = 0.1f;
+    return powf(temporal, dt_s * 60.f);
+}
+
+/* Comfort limit, per-eye pixels against the screen plane. The One Pro shows about
+ * 38 px per degree; 30 px per eye (BOOST) is about 1.5 degrees of disparity, beyond the
+ * usual 1 degree comfort zone. Linear up to 18 px (STRONG keeps its peak), then a
+ * soft shoulder that never passes 22 px (about 1.1 degrees). */
+#define DEPTH_COMFORT_KNEE 18.f
+#define DEPTH_COMFORT_MAX 22.f
+static inline float depth_comfort(float v)
+{
+    float a = fabsf(v);
+    if (a <= DEPTH_COMFORT_KNEE) return v;
+    const float room = DEPTH_COMFORT_MAX - DEPTH_COMFORT_KNEE;
+    float c = DEPTH_COMFORT_KNEE + room * tanhf((a - DEPTH_COMFORT_KNEE) / room);
+    return v < 0 ? -c : c;
+}
+
 /* Work in per-eye pixels. Quiet regions get a short low-pass filter, moving
  * edges track the new map, and cuts or changed settings discard history. */
 static void depth_stabilize(struct depth_history *h, float *s, int level, float temporal, float spatial)
