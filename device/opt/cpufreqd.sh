@@ -158,7 +158,11 @@ while true; do
             if [ "$DP_MAX" != "$target" ] || [ "$DP_MIN" != "$target_min" ]; then
                 DP_MAX=$target
                 DP_MIN=$target_min
-                if [ "$mode" = dp ] && [ "$ceil" != settle ]; then
+                if [ "$mode" = dp ] && [ "$ceil" = high ]; then
+                    # keep the boosted ceiling; only the floor follows the depth mode
+                    set_range performance "$DP_MIN" $DP_HIGH
+                    note "dp depth profile min=$DP_MIN max=$DP_HIGH (high)"
+                elif [ "$mode" = dp ] && [ "$ceil" != settle ]; then
                     set_range performance "$DP_MIN" "$DP_MAX"
                     note "dp depth profile min=$DP_MIN max=$DP_MAX"
                 fi

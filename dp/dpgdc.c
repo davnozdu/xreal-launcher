@@ -1552,7 +1552,7 @@ static void *depth_thread(void *arg)
     int loaded_model = -1, logged_err = 0, printed_ok = 0;
     unsigned last_seq = 0;
     int64_t next_us = 0, report_us = 0, prep_us = 0, infer_us = 0, forward_us = 0;
-    unsigned samples = 0;
+    unsigned samples = 0, reused = 0;
     static struct depth_history history;
     int last_level = 0, last_inv = -1;
     int64_t last_good = 0;
@@ -1663,24 +1663,31 @@ static void *depth_thread(void *arg)
             if (filter) depth_limit(tile_tmp);
             depth_publish(tile_tmp);
             if (!report_us || started - report_us > 6000000) {
-                report_us = started; samples = 0; prep_us = infer_us = forward_us = 0;
+                report_us = started; samples = reused = 0; prep_us = infer_us = forward_us = 0;
             }
             samples++;
-            forward_us += depth3d_forward_us(ctx);
+            if (depth3d_reused(ctx)) reused++;
+            else forward_us += depth3d_forward_us(ctx);
             prep_us += prepared - started;
             infer_us += ended - prepared;
             if (ended - report_us >= 5000000) {
-                printf("depth3d: model=%d %.1f maps/s prepare=%.1f ms infer+tiles=%.1f ms forward=%.1f ms\n",
-                       mdl, samples * 1e6 / (ended - report_us), prep_us / (1000.0*samples),
-                       infer_us / (1000.0*samples), forward_us / (1000.0*samples));
-                report_us = ended; samples = 0; prep_us = infer_us = forward_us = 0;
+                unsigned fwd = samples - reused;
+                printf("depth3d: model=%d %.1f maps/s (%u of %u reused a repeated frame) prepare=%.1f ms "
+                       "infer+tiles=%.1f ms forward=%.1f ms\n",
+                       mdl, samples * 1e6 / (ended - report_us), reused, samples, prep_us / (1000.0*samples),
+                       infer_us / (1000.0*samples), fwd ? forward_us / (1000.0*fwd) : 0.0);
+                report_us = ended; samples = reused = 0; prep_us = infer_us = forward_us = 0;
             }
             if (!printed_ok++) printf("depth3d: hardware warp tiles active\n");
-        } else {
+        } else if (rc) {
             depth_publish(NULL);
-            if (!rc || logged_err++) continue;
-            printf("depth3d: tiles rc=%d\n", rc);
+            if (!logged_err++) printf("depth3d: tiles rc=%d\n", rc);
         }
+        /* rc == 0: level, model, invert or the source changed during this pass. Keep the
+         * last map on screen; the next pass applies the change, and the checks at the top
+         * of the loop clear the map when the mode is off or the source went away. Clearing
+         * it here flattened the picture for one map and moved the screen plane on every
+         * setting change. */
     }
     return NULL;
 }

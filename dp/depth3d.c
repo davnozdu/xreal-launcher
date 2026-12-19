@@ -72,6 +72,10 @@ struct depth3d {
     uint8_t *out_ptr;
     void *model_mem;
     int64_t forward_us;
+    /* DP sources repeat frames (24p film on a 60/120 Hz link). An unchanged NPU input
+     * gives the same output, so the forward pass is skipped and the last output reused. */
+    int have_prev, same_input, have_out, dmap_invert, reused;
+    uint8_t prev_in[DEPTH_W * DEPTH_H * 3 / 2];
     uint8_t dmap[DEPTH_W * DEPTH_H];
     uint8_t dmap2[DEPTH_W * DEPTH_H];
 };
@@ -281,25 +285,41 @@ int depth3d_prepare(struct depth3d *c, const uint8_t *y, const uint8_t *u, const
     if (!c || !y || !u || !v || w != 1920 || h != 1080 ||
         ys < w || us < w/2 || vs < w/2) return -1;
     downscale(c, y, u, v, ys, us, vs, w, h);
+    const size_t n = sizeof c->prev_in;
+    c->same_input = c->have_prev && memcmp(c->prev_in, c->in_ptr, n) == 0;
+    if (!c->same_input) memcpy(c->prev_in, c->in_ptr, n);
+    c->have_prev = 1;
     return 0;
 }
 
 int64_t depth3d_forward_us(const struct depth3d *c) { return c->forward_us; }
+int depth3d_reused(const struct depth3d *c) { return c->reused; }
 
 int depth3d_infer(struct depth3d *c, int level, int invert, float *tiles, int rows, int cols)
 {
     if (!c || !tiles || rows <= 0 || cols <= 0) return -1;
     if (level < 1) level = 1;
     if (level > 4) level = 4;
-    if (c->api.flush(&c->in_buf)) return -2;
-    struct timespec begin, end;
-    clock_gettime(CLOCK_MONOTONIC, &begin);
-    int rc = c->api.forward(c->handle, NULL, &c->in_buf, &c->out_buf, 1, 0);
-    clock_gettime(CLOCK_MONOTONIC, &end);
-    c->forward_us = (end.tv_sec-begin.tv_sec)*1000000LL + (end.tv_nsec-begin.tv_nsec)/1000;
-    if (c->api.invalidate(&c->out_buf)) return -2;
-    if (rc) return -2;
-    normalize_depth(c, invert);
+    if (c->same_input && c->have_out) {
+        /* Same input as the last successful forward pass: its output is still in out_buf. */
+        c->reused = 1;
+        c->forward_us = 0;
+        if (c->dmap_invert != invert) { normalize_depth(c, invert); c->dmap_invert = invert; }
+    } else {
+        c->reused = 0;
+        c->have_out = 0;
+        if (c->api.flush(&c->in_buf)) return -2;
+        struct timespec begin, end;
+        clock_gettime(CLOCK_MONOTONIC, &begin);
+        int rc = c->api.forward(c->handle, NULL, &c->in_buf, &c->out_buf, 1, 0);
+        clock_gettime(CLOCK_MONOTONIC, &end);
+        c->forward_us = (end.tv_sec-begin.tv_sec)*1000000LL + (end.tv_nsec-begin.tv_nsec)/1000;
+        if (c->api.invalidate(&c->out_buf)) return -2;
+        if (rc) return -2;
+        c->have_out = 1;
+        normalize_depth(c, invert);
+        c->dmap_invert = invert;
+    }
 
     static const float k_shift[5] = {0.0f, 6.0f, 12.0f, 20.0f, 30.0f};
     float maxsh = k_shift[level];
@@ -462,6 +482,7 @@ int depth3d_process(struct depth3d *c, int level, int invert,
     if (w != 1920 || h != 1080) return -1;
     if (level < 1) level = 1;
     if (level > 4) level = 4;
+    c->have_out = 0;   /* this path overwrites the NPU input and output without the cache */
     struct timespec t0, t1, t2, t3;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     downscale(c, y, u, v, ys, us, vs, w, h);
@@ -491,16 +512,20 @@ int depth3d_process(struct depth3d *c, int level, int invert,
     pthread_t th[NT - 1];
     int bounds[NT + 1];
     for (int i = 0; i <= NT; i++) bounds[i] = h * i / NT;
+    int started = 0;
     for (int i = 0; i < NT - 1; i++) {
         struct warp_job *jw = malloc(sizeof *jw);
-        if (!jw) return -3;
+        if (!jw) break;
         *jw = job;
         jw->y_begin = bounds[i];
         jw->y_end = bounds[i + 1];
-        if (pthread_create(&th[i], NULL, warp_worker, jw) != 0) {
-            free(jw);
-            return -3;
-        }
+        if (pthread_create(&th[i], NULL, warp_worker, jw) != 0) { free(jw); break; }
+        started++;
+    }
+    if (started < NT - 1) {
+        /* Never return while workers still write into out_l/out_r. */
+        for (int i = 0; i < started; i++) pthread_join(th[i], NULL);
+        return -3;
     }
     job.y_begin = bounds[NT - 1];
     job.y_end = bounds[NT];

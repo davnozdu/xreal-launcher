@@ -4,8 +4,11 @@
 #include <assert.h>
 
 static int ok(struct npu_buf *b) { (void)b; return 0; }
+static int forwards;
 static int forward_stub(void *m, void *r, struct npu_buf *i, struct npu_buf *o, int a, int b)
-{ return 0; }
+{ forwards++; return 0; }
+static int fail_stub(void *m, void *r, struct npu_buf *i, struct npu_buf *o, int a, int b)
+{ return -1; }
 
 int main(void)
 {
@@ -31,6 +34,26 @@ int main(void)
         assert(depth_latch() && depth_pair_valid && !depth_latch());
         assert(depth_pair[DEPTH_TILE_N-1]==tiles[0]);
     }
+    /* The same picture four times: one NPU pass, three reuses. */
+    assert(forwards==1);
+    /* Invert on a repeated frame: no new pass, the map is re-normalized. */
+    assert(!depth3d_prepare(&ctx,*y,*u,*v,1936,976,976,1920,1080));
+    assert(!depth3d_infer(&ctx,4,1,tiles,35,61) && depth3d_reused(&ctx) && forwards==1);
+    assert(tiles[0]==0.0f);   /* raw 127 -> 255 near; inverted -> far */
+    /* A changed picture runs the NPU again. */
+    y[500][700]=200;
+    assert(!depth3d_prepare(&ctx,*y,*u,*v,1936,976,976,1920,1080));
+    assert(!depth3d_infer(&ctx,4,0,tiles,35,61) && !depth3d_reused(&ctx) && forwards==2);
+    /* A failed pass is never reused. */
+    ctx.api.forward=fail_stub;
+    y[500][700]=250;
+    assert(!depth3d_prepare(&ctx,*y,*u,*v,1936,976,976,1920,1080));
+    assert(depth3d_infer(&ctx,4,0,tiles,35,61)==-2);
+    ctx.api.forward=forward_stub;
+    assert(!depth3d_prepare(&ctx,*y,*u,*v,1936,976,976,1920,1080));
+    assert(!depth3d_infer(&ctx,4,0,tiles,35,61) && !depth3d_reused(&ctx) && forwards==3);
+    y[500][700]=100;
+    assert(!depth3d_prepare(&ctx,*y,*u,*v,1936,976,976,1920,1080));
     for (int i=0; i<480*272; i++) assert(input[i]==100);
     for (int i=0; i<240*136; i++) {
         assert(input[480*272+i]==(i%240<120 ? 0 : 179));
