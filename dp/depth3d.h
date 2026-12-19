@@ -11,5 +11,6 @@ int depth3d_process(struct depth3d *c, int level, int invert,
                     uint8_t *out_l, uint8_t *out_r);
 int depth3d_prepare(struct depth3d *c, const uint8_t *y, const uint8_t *u, const uint8_t *v,
                     int ys, int us, int vs, int w, int h);
+int64_t depth3d_forward_us(const struct depth3d *c);
 int depth3d_infer(struct depth3d *c, int level, int invert, float *tiles, int rows, int cols);
 #endif

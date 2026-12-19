@@ -1247,7 +1247,9 @@ static void *warp_thread(void *arg) {
  * (8.3 ms) before the other: harmless in 2D, but in 3D moving objects then get a false
  * disparity (depth shimmer on motion). The first callback of a refresh takes a consistent
  * snapshot (seqlock) and the other eye reuses it if it comes within EYESYNC_US. */
-struct fsnap { uint32_t pa[3], d[5], fmt; };
+struct fsnap { uint32_t pa[3], d[5], fmt, seq; };
+static _Atomic unsigned eye_frames[2], eye_skips[2];
+static uint32_t eye_seq[2];
 static struct fsnap g_snap;
 static int64_t g_snap_us;
 static int g_snap_eye = -1;
@@ -1266,7 +1268,7 @@ static void frame_read(struct fsnap *s) {
         for (int k = 0; k < 5; k++) s->d[k] = g_dims[k];
         s->fmt = g_fmt;
         __sync_synchronize();
-        if (g_fseq == q) return;
+        if (g_fseq == q) { s->seq = q; return; }
     }
 }
 static void frame_for_eye(int eye, struct fsnap *out) {
@@ -1292,6 +1294,12 @@ static void frame_for_eye(int eye, struct fsnap *out) {
         g_snap_eye = eye;
         *out = g_snap;
         g_sync_own++;
+    }
+    if (eye_seq[eye] != out->seq) {
+        uint32_t delta = out->seq - eye_seq[eye];
+        if (eye_seq[eye] && delta > 2 && delta < 10000) eye_skips[eye] += delta / 2 - 1;
+        eye_seq[eye] = out->seq;
+        eye_frames[eye]++;
     }
     __sync_lock_release(&g_snap_lock);
 }
@@ -1519,7 +1527,7 @@ static void *depth_thread(void *arg)
     struct depth3d *ctx = NULL;
     int loaded_model = -1, logged_err = 0, printed_ok = 0;
     unsigned last_seq = 0;
-    int64_t next_us = 0, report_us = 0, prep_us = 0, infer_us = 0;
+    int64_t next_us = 0, report_us = 0, prep_us = 0, infer_us = 0, forward_us = 0;
     unsigned samples = 0;
     for (;;) {
         int64_t delay = next_us - now_us_dp();
@@ -1538,6 +1546,7 @@ static void *depth_thread(void *arg)
             depth_publish(NULL);
             last_seq = 0;
             if (ctx) { depth3d_close(ctx); ctx = NULL; }
+            report_us = 0;
             ctx = depth3d_open(mdl);
             loaded_model = ctx ? mdl : -1;
             if (!ctx) {
@@ -1563,7 +1572,7 @@ static void *depth_thread(void *arg)
             continue;
         }
         int64_t started = now_us_dp();
-        next_us = started + 33333; /* bound work on 120 Hz DP, always take the latest frame */
+        next_us = started + 16667; /* bound work on 120 Hz DP, always take the latest frame */
         size_t ysz = (size_t)d[2] * d[1], usz = (size_t)d[3] * (d[1] / 2), vsz = (size_t)d[4] * (d[1] / 2);
         /* Pool teardown drains frame readers through hdr_maps_clear(). */
         pthread_mutex_lock(&g_hdr_map_lock);
@@ -1594,16 +1603,17 @@ static void *depth_thread(void *arg)
                 && !g_dp_3d && g_have_frame) {
             depth_publish(tile_tmp);
             if (!report_us || started - report_us > 6000000) {
-                report_us = started; samples = 0; prep_us = infer_us = 0;
+                report_us = started; samples = 0; prep_us = infer_us = forward_us = 0;
             }
             samples++;
+            forward_us += depth3d_forward_us(ctx);
             prep_us += prepared - started;
             infer_us += ended - prepared;
             if (ended - report_us >= 5000000) {
-                printf("depth3d: model=%d %.1f maps/s prepare=%.1f ms infer+tiles=%.1f ms\n",
+                printf("depth3d: model=%d %.1f maps/s prepare=%.1f ms infer+tiles=%.1f ms forward=%.1f ms\n",
                        mdl, samples * 1e6 / (ended - report_us), prep_us / (1000.0*samples),
-                       infer_us / (1000.0*samples));
-                report_us = ended; samples = 0; prep_us = infer_us = 0;
+                       infer_us / (1000.0*samples), forward_us / (1000.0*samples));
+                report_us = ended; samples = 0; prep_us = infer_us = forward_us = 0;
             }
             if (!printed_ok++) printf("depth3d: hardware warp tiles active\n");
         } else {
@@ -2143,6 +2153,12 @@ int main(void) {
         if (t - last >= 5000) {
             printf("t=%.0fs %.1f fps, fails %d, proc errors %d, cb vo0 e1/2/4 %d/%d/%d vo1 %d/%d/%d cberr %d\n", (t - t0) / 1000, window * 1000.0 / (t - last), fails, perr,
                    cb_count[0][1], cb_count[0][2], cb_count[0][4], cb_count[1][1], cb_count[1][2], cb_count[1][4], cb_proc_err);
+            static unsigned previous[2];
+            unsigned left = eye_frames[0], right = eye_frames[1];
+            printf("DP sequence: %.1f/%.1f frames/s skips total=%u/%u\n",
+                   (left-previous[0])*1000.0/(t-last), (right-previous[1])*1000.0/(t-last),
+                   eye_skips[0], eye_skips[1]);
+            previous[0] = left; previous[1] = right;
             if (g_depth3d) printf("depth3d: maps latched=%u follow=%d\n", depth_applied, g_follow);
             if (g_eoff_n)
                 printf("eyesync: eye0->eye1 cb offset min/avg/max %lld/%lld/%lld us, shared %d own %d (window %lld us)\n",

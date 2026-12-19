@@ -71,6 +71,7 @@ struct depth3d {
     uint8_t *in_ptr;
     uint8_t *out_ptr;
     void *model_mem;
+    int64_t forward_us;
     uint8_t dmap[DEPTH_W * DEPTH_H];
     uint8_t dmap2[DEPTH_W * DEPTH_H];
 };
@@ -283,13 +284,19 @@ int depth3d_prepare(struct depth3d *c, const uint8_t *y, const uint8_t *u, const
     return 0;
 }
 
+int64_t depth3d_forward_us(const struct depth3d *c) { return c->forward_us; }
+
 int depth3d_infer(struct depth3d *c, int level, int invert, float *tiles, int rows, int cols)
 {
     if (!c || !tiles || rows <= 0 || cols <= 0) return -1;
     if (level < 1) level = 1;
     if (level > 4) level = 4;
     if (c->api.flush(&c->in_buf)) return -2;
+    struct timespec begin, end;
+    clock_gettime(CLOCK_MONOTONIC, &begin);
     int rc = c->api.forward(c->handle, NULL, &c->in_buf, &c->out_buf, 1, 0);
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    c->forward_us = (end.tv_sec-begin.tv_sec)*1000000LL + (end.tv_nsec-begin.tv_nsec)/1000;
     if (c->api.invalidate(&c->out_buf)) return -2;
     if (rc) return -2;
     normalize_depth(c, invert);
