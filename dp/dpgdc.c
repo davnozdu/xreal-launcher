@@ -117,6 +117,11 @@ static int g_warp_buf[2];
 static int g_warp_n;
 static int (*g_mmz_flush)(uint64_t, void *, uint32_t);
 #include "depth_snapshot.h"
+#include "depth_quality.h"
+_Static_assert(DQ_SIZE == WARP_MATS, "GDC grid");
+#include "depth_controls.h"
+static _Atomic int controls[DC_COUNT];
+static _Atomic int g_depth_bypass;
 static void warp_apply_eye(int e, const double T[9]) {
     if (!g_warp_base[e] || g_warp_n < WARP_MATS * 9) return;
     int nb = g_warp_reg[e] ? ((g_warp_buf[e] + 1) % WARP_RING) : 0;
@@ -126,7 +131,10 @@ static void warp_apply_eye(int e, const double T[9]) {
     float t3 = (float)T[3], t4 = (float)T[4], t5 = (float)T[5];
     float t6 = (float)T[6], t7 = (float)T[7], t8 = (float)T[8];
     int affine = (t6 == 0.0f && t7 == 0.0f && t8 == 1.0f);
-    const float *ts = depth_pair_valid ? depth_pair : NULL;
+    int quality = depth_pair_valid && controls[DC_FILTER] && !g_depth_bypass;
+    float border = quality ? (float)controls[DC_BORDER] : 0;
+    const float *ts = depth_pair_valid && !quality ? depth_pair : NULL;
+    float *table = dst;
     const float *b = g_warp_base[e];
     if (affine && t1 == 0.0f && t3 == 0.0f) {
         /* Fastest path (CONV=28): T = [t0 0 t2; 0 t4 t5; 0 0 1], NEON in cached MMZ (~0.1 ms) */
@@ -167,6 +175,10 @@ static void warp_apply_eye(int e, const double T[9]) {
             dst[7] = t6 * b[1] + t7 * b[4] + t8 * b[7];
             dst[8] = t6 * b[2] + t7 * b[5] + t8 * b[8];
         }
+    }
+    if (quality) {
+        for (int m=0; m<WARP_MATS; ++m)
+            depth_warp_plane(table + 9*m, depth_pair, m, e ? 1.f : -1.f, border);
     }
     if (g_mmz_flush) g_mmz_flush(g_warp_pa[e][nb], g_warp_va[e][nb], (uint32_t)(WARP_MATS * 9 * sizeof(float)));
     __sync_synchronize();
@@ -966,6 +978,8 @@ static void *pose_thread(void *arg) {
                         char l[128]; int mode = 1, prof = 0, hdr = 0, tone = 0; double tau = 1.2, dist = 400;
                         int s3d = 0, s3swap = 0, s3m = 0, s3depth = 0;
                         int dep3d = 0, depmodel = 0, depinv = 0;
+                        int ctl[DC_COUNT];
+                        for (int k=0;k<DC_COUNT;k++) ctl[k]=depth_ctl[k].def;
                         while (fgets(l, sizeof l, cf)) {
                             if (!strncmp(l, "dp_3d=", 6)) s3d = atoi(l + 6);
                             else if (!strncmp(l, "dp_3d_swap=", 11)) s3swap = atoi(l + 11);
@@ -973,7 +987,13 @@ static void *pose_thread(void *arg) {
                             else if (!strncmp(l, "dp_3d_depth=", 12)) s3depth = atoi(l + 12);
                             else if (!strncmp(l, "depth3d=", 8)) dep3d = atoi(l + 8);
                             else if (!strncmp(l, "depth3d_model=", 14)) depmodel = atoi(l + 14);
-                            else if (!strncmp(l, "depth3d_invert=", 15)) depinv = atoi(l + 15);
+                            else if (!strncmp(l, "depth3d_", 8)) {
+                                for (int k=0;k<DC_COUNT;k++) {
+                                    size_t n = strlen(depth_ctl[k].key);
+                                    if (!strncmp(l, depth_ctl[k].key, n) && l[n]=='=')
+                                        ctl[k] = depth_bound(k, atoi(l+n+1));
+                                }
+                            }
                             else if (!strncmp(l, "follow_mode=", 12)) mode = atoi(l + 12);
                             else if (!strncmp(l, "follow_tau=", 11)) tau = atof(l + 11);
                             else if (!strncmp(l, "dp_distance_cm=", 15)) dist = atof(l + 15);
@@ -993,7 +1013,11 @@ static void *pose_thread(void *arg) {
                         if (s3depth != g_dp_3d_depth) printf("dp: 3d depth %+d px\n", s3depth);
                         g_dp_3d_depth = s3depth;
                         if (dep3d < 0 || dep3d > 4) dep3d = 0;
-                        depinv = depinv ? 1 : 0;
+                        depinv = ctl[DC_INVERT];
+                        for (int k=0;k<DC_COUNT;k++) {
+                            if (controls[k] != ctl[k]) printf("depth3d: %s=%d\n", depth_ctl[k].key, ctl[k]);
+                            controls[k] = ctl[k];
+                        }
                         if (dep3d != g_depth3d || depmodel != g_depth_model || depinv != g_depth_invert)
                             printf("depth3d: mode=%d model=%s invert=%d\n", dep3d, depmodel ? "OLD" : "NEW", depinv);
                         g_depth3d = dep3d; g_depth_model = depmodel; g_depth_invert = depinv;
@@ -1529,11 +1553,26 @@ static void *depth_thread(void *arg)
     unsigned last_seq = 0;
     int64_t next_us = 0, report_us = 0, prep_us = 0, infer_us = 0, forward_us = 0;
     unsigned samples = 0;
+    static struct depth_history history;
+    int last_level = 0, last_inv = -1;
+    int64_t last_good = 0;
+    int last_filter = -1;
+    int64_t next_check = 0;
     for (;;) {
         int64_t delay = next_us - now_us_dp();
         usleep(delay > 1000 ? (unsigned)delay : 1000);
         int lvl = g_depth3d, mdl = g_depth_model, inv = g_depth_invert;
-        int active = lvl > 0 && g_dp_3d == 0;
+        int app_pid = g_app ? g_app_pid : 0;
+        int active = lvl > 0 && (app_pid || g_dp_3d == 0);
+        if (now_us_dp() >= next_check) {
+            g_depth_bypass = access("/tmp/depth3d_legacy", F_OK) == 0;
+            next_check = now_us_dp() + 500000;
+        }
+        int filter = g_depth_bypass ? 0 : controls[DC_FILTER];
+        if (last_filter != filter) history.valid = 0;
+        last_filter = filter;
+        if (!active || mdl != loaded_model || lvl != last_level || inv != last_inv) history.valid = 0;
+        last_level = lvl; last_inv = inv;
         if (!active) {
             depth_publish(NULL);
             last_seq = 0;
@@ -1556,7 +1595,16 @@ static void *depth_thread(void *arg)
             logged_err = 0;
         }
         if (!g_have_frame || !g_depth_mmap || !g_depth_munmap) { depth_publish(NULL); continue; }
-        if (g_app && g_app_pid > 0 && depth_app_is_launcher(g_app_pid)) { depth_publish(NULL); continue; }
+        static int previous_pid = -1, launcher;
+        if (app_pid != previous_pid) {
+            previous_pid = app_pid;
+            launcher = app_pid > 0 && depth_app_is_launcher(app_pid);
+            history.valid = 0;
+            report_us = 0;
+            depth_publish(NULL);
+            printf("depth3d: source=%s pid=%d\n", launcher ? "menu" : app_pid ? "app" : "DP", app_pid);
+        }
+        if (launcher) { usleep(10000); continue; }
         uint32_t seq = g_fseq;
         if ((seq & 1) || seq == last_seq) continue;
         __sync_synchronize();
@@ -1572,7 +1620,7 @@ static void *depth_thread(void *arg)
             continue;
         }
         int64_t started = now_us_dp();
-        next_us = started + 16667; /* bound work on 120 Hz DP, always take the latest frame */
+        next_us = started + 1000000 / depth_bound(DC_RATE, controls[DC_RATE]); /* bound work on 120 Hz DP, always take the latest frame */
         size_t ysz = (size_t)d[2] * d[1], usz = (size_t)d[3] * (d[1] / 2), vsz = (size_t)d[4] * (d[1] / 2);
         /* Pool teardown drains frame readers through hdr_maps_clear(). */
         pthread_mutex_lock(&g_hdr_map_lock);
@@ -1600,7 +1648,19 @@ static void *depth_thread(void *arg)
         if (!rc) rc = depth3d_infer(ctx, lvl, inv, tile_tmp, 35, 61);
         int64_t ended = now_us_dp();
         if (!rc && lvl == g_depth3d && mdl == g_depth_model && inv == g_depth_invert
-                && !g_dp_3d && g_have_frame) {
+                && (app_pid || !g_dp_3d) && app_pid == (g_app ? g_app_pid : 0) && g_have_frame) {
+            if (ended - last_good > 100000) history.valid = 0;
+            last_good = ended;
+            if (filter >= 2) {
+                for (int i=0;i<DEPTH_TILE_N;i++) tile_tmp[i] = depth_profile(tile_tmp[i],lvl,filter);
+            }
+            if (filter) depth_stabilize(&history, tile_tmp, lvl, controls[DC_TIME]*0.01f, controls[DC_EDGE]*0.01f);
+            float gain = controls[DC_GAIN]*0.01f, plane = controls[DC_PLANE]*0.5f;
+            for (int i=0;i<DEPTH_TILE_N;i++) {
+                float v = tile_tmp[i]*gain - plane;
+                tile_tmp[i] = v > 30 ? 30 : v < -30 ? -30 : v;
+            }
+            if (filter) depth_limit(tile_tmp);
             depth_publish(tile_tmp);
             if (!report_us || started - report_us > 6000000) {
                 report_us = started; samples = 0; prep_us = infer_us = forward_us = 0;

@@ -878,11 +878,12 @@ void hw_tunnel_apply(void) {
 /* settings rows: 0-2 bars (hw), 3-5 switches, 6-7 bars (DP 3DoF), 8-11 switches (DP Profile / HDR /
  * Auto Brightness / Color Tone), 12-13 switches (USB Tunnel / Internet via Tunnel);
  * id 14 = DP-menu-only +/- keys switch */
-#define SET_ROWS 17
+static void depth_tune(struct osd *d, int fd, int alt);
+#define SET_ROWS 18
 #define ROW_IS_SWITCH(r) (((r) >= 3 && (r) <= 5) || ((r) >= 8 && (r) <= 13))
 /* Settings screen rows -> row ids (the last row is the DP Refresh switch, id 17) */
-static const int k_set_map[SET_ROWS] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 17, 19, 20};
-#define SET_IS_SWITCH(id) ((id) == 17 || (id) == 19 || (id) == 20 || ROW_IS_SWITCH(id))
+static const int k_set_map[SET_ROWS] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 17, 19, 20, 21};
+#define SET_IS_SWITCH(id) ((id) == 21 || (id) == 17 || (id) == 19 || (id) == 20 || ROW_IS_SWITCH(id))
 static const char *const k_tone_names[3] = {"FACTORY", "COOL", "COLD"};
 #define TAU_MIN 0.3
 #define TAU_MAX 3.0
@@ -949,7 +950,7 @@ static void draw_settings(struct osd *d, int row, int editing) {
     int w = d->width, h = d->height;
     osd_fill(d, 0, 0, w, h, 4);
 
-    int row_h = 54;
+    int row_h = 49;
     int title_h = 64;
     int footer_h = 48;
     int pw = w * 54 / 100;
@@ -966,7 +967,7 @@ static void draw_settings(struct osd *d, int row, int editing) {
                                     "DP at Boot", "3DoF Mode", "Follow Smooth", "Screen Distance",
                                     "Display Profile", "HDR Boost", "Auto Brightness", "Color Tone",
                                     "USB Tunnel", "Internet via Tunnel", "DP Refresh",
-                                    "Depth 3D", "Depth Model"};
+                                    "2D to 3D", "Depth Model", "3D Tuning"};
     char val_str[SET_ROWS][24];
     int pct[SET_ROWS] = {0};
 
@@ -1008,6 +1009,7 @@ static void draw_settings(struct osd *d, int row, int editing) {
     dp_hz_label(val_str[14], sizeof(val_str[14]));
     snprintf(val_str[15], sizeof(val_str[15]), "%s", hw_depth3d_name(hw_depth3d_get()));
     snprintf(val_str[16], sizeof(val_str[16]), "%s", hw_depthmodel_name(hw_depthmodel_get()));
+    snprintf(val_str[17], sizeof(val_str[17]), ">");
 
     int top = py + title_h + 20;
     for (int i = 0; i < SET_ROWS; i++) {
@@ -1113,7 +1115,8 @@ void settings_screen(struct osd *d, int kfd, int menu_key) {
         if (press == PRESS_NONE) press = menu_tick(&buttons, hw_now_ms());
         if (press == PRESS_BACK) break;
         if (press == PRESS_SELECT) {
-            if (SET_IS_SWITCH(k_set_map[row])) row_toggle(k_set_map[row]);
+            if (k_set_map[row]==21) { depth_tune(d,kfd,menu_key); last_input=hw_now_ms(); }
+            else if (SET_IS_SWITCH(k_set_map[row])) row_toggle(k_set_map[row]);
             else editing = !editing;
             dirty = 1;
         }
@@ -1123,16 +1126,114 @@ void settings_screen(struct osd *d, int kfd, int menu_key) {
 
 /* ----------------------------------------------------- DP overlay quick menu */
 
-#define DP_ROWS 17
+#include "../dp/depth_controls.h"
+
+/* Publish all tuning values in one rename. Avoid global sync on each key. */
+static int save_depth_controls(const int *v) {
+    FILE *in = fopen(LAUNCHER_CONF, "r");
+    if (!in) return -1;
+    const char *tmp = LAUNCHER_CONF ".tune";
+    FILE *out = fopen(tmp, "w");
+    if (!out) { fclose(in); return -1; }
+    char line[400];
+    int ok = 1;
+    while (fgets(line, sizeof line, in)) {
+        int keep = 1;
+        for (int i=0;i<DC_COUNT;i++) {
+            size_t n = strlen(depth_ctl[i].key);
+            if (!strncmp(line, depth_ctl[i].key, n) && line[n]=='=') keep = 0;
+        }
+        if (keep && fputs(line, out)<0) ok = 0;
+    }
+    if (ferror(in)) ok = 0;
+    fclose(in);
+    for (int i=0;i<DC_COUNT;i++)
+        if (fprintf(out, "%s=%d\n", depth_ctl[i].key, v[i]) < 0) ok = 0;
+    if (fclose(out)) ok = 0;
+    if (ok && !rename(tmp, LAUNCHER_CONF)) return 0;
+    unlink(tmp);
+    return -1;
+}
+
+static void depth_tune(struct osd *d, int fd, int alt) {
+    int v[DC_COUNT];
+    for (int i=0;i<DC_COUNT;i++)
+        v[i]=depth_bound(i, (int)conf_get(depth_ctl[i].key, depth_ctl[i].def));
+    enum { RESET=DC_COUNT, BACK, ROWS };
+    int row=0, edit=0, dirty=1, failed=0;
+    int64_t last=hw_now_ms();
+    struct menu_buttons b={0};
+    for (;;) {
+        if (dirty) {
+            osd_clear_alpha(d);
+            int x=(d->width-756)/2, y=(d->height-554)/2;
+            osd_fill(d,x,y,756,554,10);
+            osd_text(d,x+24,y+18,"3D TUNING",3,24);
+            const char *state = !d->compositor && hw_dp3d_get() ? "SBS / TAB ACTIVE" :
+                                hw_depth3d_get() ? hw_depth3d_name(hw_depth3d_get()) : "2D TO 3D OFF";
+            osd_text(d,x+432,y+21,state,2,20);
+            for (int i=0;i<ROWS;i++) {
+                int top=y+64+i*43;
+                if (row==i) osd_box(d,x+12,top,732,38,34,edit?94:60,edit?132:80);
+                osd_text(d,x+26,top+10,i==RESET?"Reset tuning":i==BACK?"Back":depth_ctl[i].label,2,20);
+                if (i>=DC_COUNT) continue;
+                const struct depth_control *c=&depth_ctl[i];
+                char text[24];
+                if (i==DC_FILTER) snprintf(text,sizeof text,"%s",v[i]==3?"CINEMA":v[i]==2?"NATURAL":"STANDARD");
+                else if (i==DC_INVERT) snprintf(text,sizeof text,"%s",v[i]?"ON":"OFF");
+                else {
+                    draw_bar(d,x+310,top+8,236,22,100*(v[i]-c->lo)/(c->hi-c->lo),edit && i==row);
+                    snprintf(text,sizeof text,"%d%s",v[i],c->unit);
+                }
+                osd_text(d,x+582,top+10,text,2,12);
+            }
+            osd_text(d,x+24,y+514,failed?"Save failed":edit?"+/- adjust   X done   2xALT back":"+/- select   X edit   2xALT back",2,42);
+            if (osd_present(d)) return;
+            dirty=0;
+        }
+        struct pollfd p={.fd=fd,.events=POLLIN};
+        int rc=poll(&p,1,60);
+        if (rc<0 || (p.revents & (POLLERR|POLLNVAL|POLLHUP)) || hw_now_ms()-last>=MENU_IDLE_MS) return;
+        struct input_event ev;
+        enum menu_press press=PRESS_NONE;
+        int changed=0;
+        while (rc>0 && read(fd,&ev,sizeof ev)==(ssize_t)sizeof ev) {
+            if (ev.type!=EV_KEY || ev.value==2) continue;
+            last=hw_now_ms();
+            press=menu_button(&b,alt,ev.code,ev.value,last);
+            if (press!=PRESS_NONE) break;
+            if (ev.value && (ev.code==KEY_CODE_UP || ev.code==KEY_CODE_DOWN)) {
+                int delta=ev.code==KEY_CODE_UP ? 1 : -1;
+                if (edit) { v[row]=depth_bound(row,v[row]+delta*depth_ctl[row].step); changed=1; }
+                else row=(row+ROWS-delta)%ROWS;
+                dirty=1;
+            }
+        }
+        if (press==PRESS_NONE) press=menu_tick(&b,hw_now_ms());
+        if (press==PRESS_BACK) return;
+        if (press==PRESS_SELECT) {
+            if (row==BACK) return;
+            if (row==RESET) {
+                for (int i=0;i<DC_COUNT;i++) v[i]=depth_ctl[i].def;
+                changed=1;
+            } else if (row==DC_FILTER || row==DC_INVERT) { v[row]=v[row]>=depth_ctl[row].hi?depth_ctl[row].lo:v[row]+1; changed=1; }
+            else edit=!edit;
+            dirty=1;
+        }
+        if (changed) failed=save_depth_controls(v)!=0;
+    }
+}
+
+#define DP_ROWS 18
 /* Maps DP quick menu rows -> settings row indices (-1 = Exit to Launcher, 14 = +/- Keys, 15 = 3D Mode,
  * 16 = 3D Depth (bar), 17 = DP Refresh, 11 = Color Tone) */
-static const int k_dp_map[DP_ROWS] = {15, 16, 17, 8, 9, 5, 6, 7, 14, 0, 10, 1, 11, 18, 19, 20, -1};
-#define DP_ROW_IS_SWITCH(sr) ((sr) == 18 || (sr) == 14 || (sr) == 15 || (sr) == 17 || (sr) == 19 || (sr) == 20 || ROW_IS_SWITCH(sr))
+static const int k_dp_map[DP_ROWS] = {15, 16, 17, 8, 9, 5, 6, 7, 14, 0, 10, 1, 11, 18, 19, 20, 21, -1};
+#define DP_ROW_IS_SWITCH(sr) ((sr) == 21 || (sr) == 18 || (sr) == 14 || (sr) == 15 || (sr) == 17 || (sr) == 19 || (sr) == 20 || ROW_IS_SWITCH(sr))
 
 static void draw_dp_menu(struct osd *d, int row, int editing) {
     osd_clear_alpha(d);
     int w = d->width, h = d->height;
-    int row_h = 38, title_h = 50, footer_h = 42;
+    int row_h = 36, title_h = 50, footer_h = 42;
     int pw = 960;
     int ph = title_h + 14 + DP_ROWS * row_h + 8 + footer_h;
     int px = (w - pw) / 2;
@@ -1146,7 +1247,7 @@ static void draw_dp_menu(struct osd *d, int row, int editing) {
     const char *labels[DP_ROWS] = {"SBS / TAB", "SBS Depth", "DP Refresh", "Display Profile", "HDR Boost", "3DoF Mode",
                                    "Follow Smooth", "Screen Distance", "+/- Keys",
                                    "Brightness", "Auto Brightness", "Lens Dimming", "Color Tone",
-                                   "Spatial Audio", "2D to 3D", "Depth Model", "Exit to Launcher"};
+                                   "Spatial Audio", "2D to 3D", "Depth Model", "3D Tuning", "Exit to Launcher"};
     char val_str[DP_ROWS][24];
     int pct[DP_ROWS] = {0};
 
@@ -1193,6 +1294,7 @@ static void draw_dp_menu(struct osd *d, int row, int editing) {
     snprintf(val_str[14], sizeof(val_str[14]), "%s", hw_depth3d_name(hw_depth3d_get()));
     snprintf(val_str[15], sizeof(val_str[15]), "%s", hw_depthmodel_name(hw_depthmodel_get()));
     snprintf(val_str[16], sizeof(val_str[16]), ">");
+    snprintf(val_str[17], sizeof(val_str[17]), ">");
 
     int top = py + title_h + 14;
     for (int i = 0; i < DP_ROWS; i++) {
@@ -1258,7 +1360,8 @@ int dp_menu_screen(int kfd, int menu_key) {
                         if (mode_down_at && hw_now_ms() - mode_down_at >= 900) goto done;
                         if (mode_down_at) {
                             if (sr < 0) { want_launcher = 1; goto done; }
-                            if (DP_ROW_IS_SWITCH(sr)) row_toggle(sr);
+                            if (sr == 21) { depth_tune(&d, kfd, menu_key); last_input = hw_now_ms(); }
+                            else if (DP_ROW_IS_SWITCH(sr)) row_toggle(sr);
                             else editing = !editing;
                             dirty = 1;
                         }
@@ -1296,7 +1399,8 @@ int dp_menu_screen(int kfd, int menu_key) {
             if (taps >= 2) break;
             int sr = k_dp_map[row];
             if (sr < 0) { want_launcher = 1; break; }
-            if (DP_ROW_IS_SWITCH(sr)) row_toggle(sr);
+            if (sr == 21) { depth_tune(&d, kfd, menu_key); last_input = hw_now_ms(); }
+            else if (DP_ROW_IS_SWITCH(sr)) row_toggle(sr);
             else editing = !editing;
             dirty = 1;
         }
