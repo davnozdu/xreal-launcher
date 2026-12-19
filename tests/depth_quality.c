@@ -36,6 +36,9 @@ int main(void) {
     float bottom_shift=sample(s,bottom,bx,by,1,1);
     printf("bottom grid row shift %.2f px\n",bottom_shift);
     assert(bottom_shift>30.f);
+    float bm[9]={1,0,0,0,1,0,0,0,1};
+    depth_warp_plane(bm,s,bottom,1,0);
+    assert(fabsf(bm[1]-(float)DQ_H/1080.f)<0.001f);
     for (int i=0; i<DQ_SIZE; ++i) {
         float x=((i%DQ_W)+0.5f)*1920.f/DQ_W,y=((i/DQ_W)+0.5f)*1080.f/DQ_H;
         float a=sample(s,i,x,y,-1,1),b=sample(s,i,x,y,1,1);

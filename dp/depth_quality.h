@@ -115,8 +115,13 @@ static inline void depth_warp_plane(float *m, const float *s, int tile, float si
     float shift = depth_grid_sample(s,fx,fy);
     /* Use centered differences. Forward-only gradients made neighboring GDC
      * cells disagree at hard depth edges, showing up as waves after cuts. */
-    float dx = (depth_grid_sample(s,fx+0.5f,fy)-depth_grid_sample(s,fx-0.5f,fy))*sx;
-    float dy = (depth_grid_sample(s,fx,fy+0.5f)-depth_grid_sample(s,fx,fy-0.5f))*sy;
+    float gx = fx < 0.5f ? depth_grid_sample(s,fx+1.f,fy)-shift :
+               fx > DQ_W-1.5f ? shift-depth_grid_sample(s,fx-1.f,fy) :
+               depth_grid_sample(s,fx+0.5f,fy)-depth_grid_sample(s,fx-0.5f,fy);
+    float gy = fy < 0.5f ? depth_grid_sample(s,fx,fy+1.f)-shift :
+               fy > DQ_H-1.5f ? shift-depth_grid_sample(s,fx,fy-1.f) :
+               depth_grid_sample(s,fx,fy+0.5f)-depth_grid_sample(s,fx,fy-0.5f);
+    float dx = gx*sx, dy = gy*sy;
     /* Bound local stretch at silhouettes and avoid exposing the screen edge. */
     float slope = fabsf(dx) + fabsf(dy);
     if (slope > 0.14f) { dx *= 0.14f/slope; dy *= 0.14f/slope; }
