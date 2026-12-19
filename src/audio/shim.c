@@ -107,3 +107,74 @@ __attribute__((noinline)) void *_ZNSi4readEPcl(void *o, char *buf, long n) {
     keep_stream(caller_fp, n); /* a timeout: silence now, reconnect next block */
   return v;
 }
+
+#include "dp_audio.h"
+#include "xreal_spatial.h"
+
+/* Firmware 0af86b99: the only snd_pcm_readi caller is UAC capture.
+ * The local player's WAV path above never passes through this hook. */
+static int dp_spatial_requested(void) {
+  if (access(DP_AUDIO_FLAG, F_OK)) return 0;
+  char buf[512];
+  int f = open("/tmp/dp.mode", O_RDONLY | O_CLOEXEC);
+  if (f < 0) return 0;
+  ssize_t n = read(f, buf, sizeof(buf));
+  close(f);
+  if (n < 2 || buf[0] != 'o' || buf[1] != 'n' || (n > 2 && buf[2] != '\n')) return 0;
+  f = open("/proc/asound/card0/pcm0c/sub0/hw_params", O_RDONLY | O_CLOEXEC);
+  if (f < 0) return 0;
+  n = read(f, buf, sizeof(buf)-1);
+  close(f);
+  if (n <= 0) return 0;
+  buf[n] = 0;
+  return strstr(buf, "access: RW_INTERLEAVED\n") && strstr(buf, "format: S32_LE\n") &&
+         strstr(buf, "channels: 2\n") && strstr(buf, "rate: 48000 ");
+}
+
+struct dp_audio {
+  struct xreal_spatial spatial;
+  int enabled, mix, poll_in;
+};
+
+static void dp_process(struct dp_audio *a, int32_t *pcm, long frames) {
+  enum { FADE = 960, BLOCK = 128 };
+  while (frames > 0 && (a->enabled || a->mix)) {
+    int n = frames > BLOCK ? BLOCK : (int)frames;
+    int32_t wet[2*BLOCK];
+    memcpy(wet, pcm, n*8);
+    spatial_render(&a->spatial, wet, n, 2, 0);
+    for (int i = 0; i < n; i++) {
+      if (a->enabled && a->mix < FADE) a->mix++;
+      if (!a->enabled && a->mix) a->mix--;
+      for (int j = 2*i; j < 2*i+2; j++) {
+        pcm[j] = a->mix == FADE ? wet[j] :
+          ((int64_t)wet[j]*a->mix + (int64_t)pcm[j]*(FADE-a->mix))/FADE;
+      }
+    }
+    pcm += 2*n;
+    frames -= n;
+    if (!a->mix) memset(&a->spatial, 0, sizeof(a->spatial));
+  }
+}
+
+long snd_pcm_readi(void *pcm, void *buf, unsigned long frames) {
+  static __thread long (*real_read)(void *, void *, unsigned long);
+  static __thread struct dp_audio a;
+  if (!real_read) real_read = dlsym(RTLD_NEXT, "snd_pcm_readi");
+  if (!real_read) return -ENOSYS;
+  long n = real_read(pcm, buf, frames);
+  if (__builtin_return_address(0) != (void *)0x40f30c) return n;
+  if (n <= 0) {
+    if (n == -EPIPE || n == -ESTRPIPE) memset(&a, 0, sizeof(a));
+    return n;
+  }
+  int saved = errno;
+  if (a.poll_in <= 0) {
+    a.enabled = dp_spatial_requested();
+    a.poll_in = 12000;
+  }
+  a.poll_in -= n;
+  dp_process(&a, buf, n);
+  errno = saved;
+  return n;
+}

@@ -7,6 +7,7 @@
 
 #include "hw.h"
 #include "keys.h"
+#include "audio/dp_audio.h"
 
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -910,6 +911,12 @@ static void row_toggle(int row) {
         toggle_key("dp_keys_zoom", 1);
     } else if (row == 15) {
         hw_dp3d_cycle();
+    } else if (row == 18) {
+        if (access(DP_AUDIO_FLAG, F_OK) == 0) unlink(DP_AUDIO_FLAG);
+        else {
+            int fd = open(DP_AUDIO_FLAG, O_CREAT | O_EXCL | O_WRONLY, 0644);
+            if (fd >= 0) close(fd);
+        }
     } else if (row == 17) {
         dp_hz_cycle();   /* the DP picture goes away for 2-4 s while the host re-reads the EDID */
     }
@@ -1116,11 +1123,11 @@ void settings_screen(struct osd *d, int kfd, int menu_key) {
 
 /* ----------------------------------------------------- DP overlay quick menu */
 
-#define DP_ROWS 14
+#define DP_ROWS 15
 /* Maps DP quick menu rows -> settings row indices (-1 = Exit to Launcher, 14 = +/- Keys, 15 = 3D Mode,
  * 16 = 3D Depth (bar), 17 = DP Refresh, 11 = Color Tone) */
-static const int k_dp_map[DP_ROWS] = {15, 16, 17, 8, 9, 5, 6, 7, 14, 0, 10, 1, 11, -1};
-#define DP_ROW_IS_SWITCH(sr) ((sr) == 14 || (sr) == 15 || (sr) == 17 || ROW_IS_SWITCH(sr))
+static const int k_dp_map[DP_ROWS] = {15, 16, 17, 8, 9, 5, 6, 7, 14, 0, 10, 1, 11, 18, -1};
+#define DP_ROW_IS_SWITCH(sr) ((sr) == 18 || (sr) == 14 || (sr) == 15 || (sr) == 17 || ROW_IS_SWITCH(sr))
 
 static void draw_dp_menu(struct osd *d, int row, int editing) {
     osd_dim_alpha(d, 0x98); /* smooth dark veil over live DP so the menu blends cleanly */
@@ -1139,7 +1146,7 @@ static void draw_dp_menu(struct osd *d, int row, int editing) {
     const char *labels[DP_ROWS] = {"3D Mode", "3D Depth", "DP Refresh", "Display Profile", "HDR Boost", "3DoF Mode",
                                    "Follow Smooth", "Screen Distance", "+/- Keys",
                                    "Brightness", "Auto Brightness", "Lens Dimming", "Color Tone",
-                                   "Exit to Launcher"};
+                                   "Spatial Audio", "Exit to Launcher"};
     char val_str[DP_ROWS][24];
     int pct[DP_ROWS] = {0};
 
@@ -1181,7 +1188,9 @@ static void draw_dp_menu(struct osd *d, int row, int editing) {
         if (t < 0 || t > 2) t = 0;
         snprintf(val_str[12], sizeof(val_str[12]), "%s", k_tone_names[t]);
     }
-    snprintf(val_str[13], sizeof(val_str[13]), ">");
+    snprintf(val_str[13], sizeof(val_str[13]), "%s",
+             access(DP_AUDIO_FLAG, F_OK) == 0 ? "VIRTUAL 7.1" : "STEREO");
+    snprintf(val_str[14], sizeof(val_str[14]), ">");
 
     int top = py + title_h + 14;
     for (int i = 0; i < DP_ROWS; i++) {
