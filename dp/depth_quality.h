@@ -79,13 +79,32 @@ static void depth_limit(float *s)
     for (int i=0;i<DQ_SIZE;i++) s[i]=0.5f*(lo[i]+hi[i]);
 }
 
+static inline float depth_grid_sample(const float *s, float x, float y)
+{
+    if (x < 0.f) x = 0.f;
+    if (y < 0.f) y = 0.f;
+    if (x > DQ_W-1) x = DQ_W-1;
+    if (y > DQ_H-1) y = DQ_H-1;
+    int ix = (int)x, iy = (int)y;
+    if (ix >= DQ_W-1) ix = DQ_W-2;
+    if (iy >= DQ_H-1) iy = DQ_H-2;
+    float fx = x-ix, fy = y-iy;
+    const float *p = s + iy*DQ_W + ix;
+    float top = p[0] + fx*(p[1]-p[0]);
+    float bot = p[DQ_W] + fx*(p[DQ_W+1]-p[DQ_W]);
+    return top + fy*(bot-top);
+}
+
 /* The GDC maps display coordinates into source coordinates. Sample depth in
  * that same space, including head motion and zoom. Locally approximate the
  * continuous disparity field by a plane so a tile is not a rigid translation. */
 static inline void depth_warp_plane(float *m, const float *s, int tile, float sign, float border)
 {
-    float x = 32.f * (tile % DQ_W) + 16.f;
-    float y = 32.f * (tile / DQ_W) + 16.f;
+    /* The 61x35 GDC grid spans the full 1920x1080 frame. Its cell centers
+     * are not on a fixed 32 px lattice: vertical pitch is 1080/35 ~= 30.86 px.
+     * Using 32 px accumulated ~38 px of vertical drift at the bottom edge. */
+    float x = ((float)(tile % DQ_W) + 0.5f) * (1920.f / DQ_W);
+    float y = ((float)(tile / DQ_W) + 0.5f) * (1080.f / DQ_H);
     float w = m[6]*x + m[7]*y + m[8];
     if (!(fabsf(w) > 1e-6f)) return;
     float u = (m[0]*x + m[1]*y + m[2])/w;
@@ -93,19 +112,11 @@ static inline void depth_warp_plane(float *m, const float *s, int tile, float si
     if (!(u >= 0 && u < 1920 && v >= 0 && v < 1080)) return;
     const float sx = DQ_W/1920.f, sy = DQ_H/1080.f;
     float fx = u*sx - 0.5f, fy = v*sy - 0.5f;
-    if (fx < 0) fx = 0;
-    if (fy < 0) fy = 0;
-    if (fx > DQ_W-1) fx = DQ_W-1;
-    if (fy > DQ_H-1) fy = DQ_H-1;
-    int ix = (int)fx, iy = (int)fy;
-    if (ix == DQ_W-1) --ix;
-    if (iy == DQ_H-1) --iy;
-    fx -= ix; fy -= iy;
-    const float *p = s + iy*DQ_W + ix;
-    float a = p[0], b = p[1], c = p[DQ_W], d = p[DQ_W+1];
-    float top = a + fx*(b-a), bot = c + fx*(d-c);
-    float shift = top + fy*(bot-top);
-    float dx = ((b-a)*(1-fy)+(d-c)*fy)*sx, dy = (bot-top)*sy;
+    float shift = depth_grid_sample(s,fx,fy);
+    /* Use centered differences. Forward-only gradients made neighboring GDC
+     * cells disagree at hard depth edges, showing up as waves after cuts. */
+    float dx = (depth_grid_sample(s,fx+0.5f,fy)-depth_grid_sample(s,fx-0.5f,fy))*sx;
+    float dy = (depth_grid_sample(s,fx,fy+0.5f)-depth_grid_sample(s,fx,fy-0.5f))*sy;
     /* Bound local stretch at silhouettes and avoid exposing the screen edge. */
     float slope = fabsf(dx) + fabsf(dy);
     if (slope > 0.14f) { dx *= 0.14f/slope; dy *= 0.14f/slope; }

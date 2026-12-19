@@ -305,11 +305,11 @@ int depth3d_infer(struct depth3d *c, int level, int invert, float *tiles, int ro
     float maxsh = k_shift[level];
     const uint8_t *dm = c->dmap;
     for (int r = 0; r < rows; r++) {
-        float fy = ((float)r + 0.5f) * (float)(DEPTH_H - 1) / (float)rows;
+        float fy = ((float)r + 0.5f) * (float)DEPTH_H / (float)rows - 0.5f;
         int y0 = (int)fy; if (y0 < 0) y0 = 0; if (y0 > DEPTH_H - 2) y0 = DEPTH_H - 2;
         float wy = fy - (float)y0;
         for (int col = 0; col < cols; col++) {
-            float fx = ((float)col + 0.5f) * (float)(DEPTH_W - 1) / (float)cols;
+            float fx = ((float)col + 0.5f) * (float)DEPTH_W / (float)cols - 0.5f;
             int x0 = (int)fx; if (x0 < 0) x0 = 0; if (x0 > DEPTH_W - 2) x0 = DEPTH_W - 2;
             float wx = fx - (float)x0;
             /* Subpixel bilinear sampling keeps the model's silhouette at tile

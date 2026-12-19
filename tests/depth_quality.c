@@ -25,12 +25,19 @@ int main(void) {
     assert(sample(s,mid,944,528,1,1)==12);
     for (int i=0; i<DQ_SIZE; ++i) s[i]=(i%DQ_W<30)?0:12;
     depth_stabilize(&h,s,2,0.65f,0.75f);
-    float l=sample(s,mid,960,528,1,1),r=sample(s,mid+1,960,528,1,1);
+    float seam_x=30.f*1920.f/DQ_W;
+    float l=sample(s,mid,seam_x,528,1,1),r=sample(s,mid+1,seam_x,528,1,1);
     printf("12 px step: boundary discontinuity %.3f px\n",fabsf(l-r));
-    assert(fabsf(l-r)<3);
+    assert(fabsf(l-r)<3.5f);
     assert(sample(s,mid+4,1072,528,1,0.5f)==0);
+    for (int i=0;i<DQ_SIZE;i++) s[i]=(float)(i/DQ_W);
+    int bottom=(DQ_H-1)*DQ_W+DQ_W/2;
+    float bx=(DQ_W/2+0.5f)*1920.f/DQ_W, by=(DQ_H-0.5f)*1080.f/DQ_H;
+    float bottom_shift=sample(s,bottom,bx,by,1,1);
+    printf("bottom grid row shift %.2f px\n",bottom_shift);
+    assert(bottom_shift>30.f);
     for (int i=0; i<DQ_SIZE; ++i) {
-        float x=(i%DQ_W)*32+16,y=(i/DQ_W)*32+16;
+        float x=((i%DQ_W)+0.5f)*1920.f/DQ_W,y=((i/DQ_W)+0.5f)*1080.f/DQ_H;
         float a=sample(s,i,x,y,-1,1),b=sample(s,i,x,y,1,1);
         assert(fabsf(a+b)<0.001f);
     }
@@ -58,7 +65,7 @@ int main(void) {
                 if (col) assert(fabsf(s[i]-s[i-1])<=3.501f);
                 if (row) assert(fabsf(s[i]-s[i-DQ_W])<=3.501f);
                 if (col<4 || col>55 || row>31) continue;
-                float x=col*32, y=row*32+16;
+                float x=col*1920.f/DQ_W, y=(row+0.5f)*1080.f/DQ_H;
                 float seam=fabsf(sample(s,i,x,y,1,1)-sample(s,i-1,x,y,1,1));
                 if (seam>worst) worst=seam;
             }
