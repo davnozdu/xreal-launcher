@@ -14,5 +14,8 @@ int depth3d_prepare(struct depth3d *c, const uint8_t *y, const uint8_t *u, const
 int64_t depth3d_forward_us(const struct depth3d *c);
 /* 1 when the last depth3d_infer reused the previous NPU output (unchanged input) */
 int depth3d_reused(const struct depth3d *c);
+/* picture layout seen by the last depth3d_infer, in 480x272 input rows: black bars
+ * at the top and bottom, height of the subtitle band (0 = none) */
+void depth3d_layout(const struct depth3d *c, int *bar_top, int *bar_bot, int *sub_rows);
 int depth3d_infer(struct depth3d *c, int level, int invert, float *tiles, int rows, int cols);
 #endif

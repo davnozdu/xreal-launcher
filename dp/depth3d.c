@@ -76,6 +76,11 @@ struct depth3d {
      * gives the same output, so the forward pass is skipped and the last output reused. */
     int have_prev, same_input, have_out, dmap_invert, reused;
     uint8_t prev_in[DEPTH_W * DEPTH_H * 3 / 2];
+    /* old fp32 model: smoothed output range (it has no fixed scale) */
+    int have_range;
+    float range_lo, range_hi;
+    /* last picture layout, for the log: black bars (input rows) and subtitle rows */
+    int bar_top, bar_bot, sub_rows;
     uint8_t dmap[DEPTH_W * DEPTH_H];
     uint8_t dmap2[DEPTH_W * DEPTH_H];
 };
@@ -246,7 +251,56 @@ static void smooth3x3(const uint8_t *src, uint8_t *dst)
     }
 }
 
-static void normalize_depth(struct depth3d *c, int invert)
+/* The old fp32 model returns relative depth with no fixed scale. Stretching every frame
+ * to its own min..max made the whole scene breathe: a small near object entering the
+ * picture pushed everything else back. The range is now the 2nd..98th percentile, so a
+ * few per cent of the picture cannot move it, and it follows changes smoothly; a large
+ * jump (a cut) takes the new range at once. */
+static void robust_range(const float *f, float *lo_out, float *hi_out)
+{
+    float lo = 1e30f, hi = -1e30f;
+    for (int i = 0; i < DEPTH_W * DEPTH_H; i++) {
+        float v = f[i];
+        if (v != v) continue;
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+    }
+    *lo_out = lo; *hi_out = hi;
+    if (!(hi - lo > 1e-12f)) return;
+    enum { BINS = 256 };
+    unsigned hist[BINS] = {0}, n = 0;
+    float scale = (float)BINS / (hi - lo);
+    for (int i = 0; i < DEPTH_W * DEPTH_H; i++) {
+        float v = f[i];
+        if (v != v) continue;
+        int b = (int)((v - lo) * scale);
+        hist[b < 0 ? 0 : b >= BINS ? BINS - 1 : b]++;
+        n++;
+    }
+    unsigned cut = n / 50, acc = 0;
+    int b0 = 0, b1 = BINS - 1;
+    for (acc = 0; b0 < BINS - 1 && acc + hist[b0] <= cut; b0++) acc += hist[b0];
+    for (acc = 0; b1 > b0 && acc + hist[b1] <= cut; b1--) acc += hist[b1];
+    *lo_out = lo + (float)b0 / scale;
+    *hi_out = lo + (float)(b1 + 1) / scale;
+}
+
+static void update_range(struct depth3d *c, float lo, float hi)
+{
+    float span = c->range_hi - c->range_lo;
+    if (!c->have_range || !(span > 1e-12f) || !(hi - lo > 1e-12f) ||
+        lo < c->range_lo - 0.5f * span || lo > c->range_lo + 0.5f * span ||
+        hi < c->range_hi - 0.5f * span || hi > c->range_hi + 0.5f * span) {
+        c->range_lo = lo;
+        c->range_hi = hi;
+        c->have_range = 1;
+        return;
+    }
+    c->range_lo += 0.15f * (lo - c->range_lo);
+    c->range_hi += 0.15f * (hi - c->range_hi);
+}
+
+static void normalize_depth(struct depth3d *c, int invert, int new_output)
 {
     if (c->model == 0) {
         const int8_t *q = (const int8_t *)c->out_ptr;
@@ -258,18 +312,16 @@ static void normalize_depth(struct depth3d *c, int invert)
         }
     } else {
         const float *f = (const float *)c->out_ptr;
-        float lo = 1e30f, hi = -1e30f;
-        for (int i = 0; i < DEPTH_W * DEPTH_H; i++) {
-            float v = f[i];
-            if (v != v) continue;
-            if (v < lo) lo = v;
-            if (v > hi) hi = v;
+        if (new_output || !c->have_range) {
+            float lo, hi;
+            robust_range(f, &lo, &hi);
+            if (hi >= lo) update_range(c, lo, hi);
         }
-        float range = hi - lo;
+        float lo = c->range_lo, range = c->range_hi - c->range_lo;
         if (!(range > 1e-12f)) range = 1.0f;
         for (int i = 0; i < DEPTH_W * DEPTH_H; i++) {
             float v = (f[i] - lo) / range;
-            if (v < 0) v = 0;
+            if (!(v > 0)) v = 0;   /* also NaN */
             if (v > 1) v = 1;
             int q = (int)(v * 255.0f + 0.5f);
             c->dmap[i] = (uint8_t)(invert ? 255 - q : q);
@@ -277,6 +329,144 @@ static void normalize_depth(struct depth3d *c, int invert)
     }
     smooth3x3(c->dmap, c->dmap2);
     memcpy(c->dmap, c->dmap2, sizeof(c->dmap));
+}
+
+/* ---- picture layout: black bars and subtitles ------------------------- */
+#define DARK_Y 40       /* limited-range black is 16; leave room for compression noise */
+#define BRIGHT_Y 185    /* subtitle text, white or yellow */
+
+static int dark_row(const uint8_t *row)
+{
+    int dark = 0;
+    for (int x = 0; x < DEPTH_W; x++) dark += row[x] <= DARK_Y;
+    /* 75 %: a subtitle line inside a black bar still counts as bar */
+    return dark * 4 >= DEPTH_W * 3;
+}
+
+/* Rows of black bar at the top and bottom of the 480x272 luma. A dark scene can look
+ * like bars, so together they may cover at most 45 % of the picture, and a bar needs
+ * 3 rows (11 source rows) to count. */
+static void find_bars(const uint8_t *img, int *top, int *bot)
+{
+    int t = 0, b = 0;
+    while (t < DEPTH_H && dark_row(img + t * DEPTH_W)) t++;
+    while (b < DEPTH_H - t && dark_row(img + (DEPTH_H - 1 - b) * DEPTH_W)) b++;
+    if (t < 3) t = 0;
+    if (b < 3) b = 0;
+    if ((t + b) * 100 > DEPTH_H * 45) t = b = 0;
+    *top = t; *bot = b;
+}
+
+static float sample_dmap(const uint8_t *dm, float x, float y)
+{
+    if (x < 0.0f) x = 0.0f;
+    if (y < 0.0f) y = 0.0f;
+    if (x > DEPTH_W - 1) x = DEPTH_W - 1;
+    if (y > DEPTH_H - 1) y = DEPTH_H - 1;
+    int x0 = (int)x, y0 = (int)y;
+    if (x0 > DEPTH_W - 2) x0 = DEPTH_W - 2;
+    if (y0 > DEPTH_H - 2) y0 = DEPTH_H - 2;
+    float wx = x - (float)x0, wy = y - (float)y0;
+    const uint8_t *p = dm + y0 * DEPTH_W + x0;
+    float t = p[0] + wx * ((float)p[1] - p[0]);
+    float b = p[DEPTH_W] + wx * ((float)p[DEPTH_W + 1] - p[DEPTH_W]);
+    return t + wy * (b - t);
+}
+
+/* Tile rows whose centre lies in a bar take the depth of the nearest picture row, per
+ * column. The model's guess for flat black is noise, and through the slope limiter and
+ * the plane fit it bent the picture edge next to the bar. Subtitles in the bar sit at
+ * the depth of the picture edge, never behind it. */
+static void fill_bars(float *tiles, int rows, int cols, int y_lo, int y_hi)
+{
+    const float ch = (float)DEPTH_H / (float)rows;
+    int first = -1, last = -1;
+    for (int r = 0; r < rows; r++) {
+        float cy = ((float)r + 0.5f) * ch - 0.5f;
+        if (cy >= (float)y_lo && cy <= (float)y_hi) { if (first < 0) first = r; last = r; }
+    }
+    if (first < 0) return;
+    for (int r = 0; r < first; r++) memcpy(tiles + r * cols, tiles + first * cols, sizeof(float) * cols);
+    for (int r = last + 1; r < rows; r++) memcpy(tiles + r * cols, tiles + last * cols, sizeof(float) * cols);
+}
+
+/* A text row: bright pixels next to a dark outline or shadow, a few of them, but not a
+ * bright area. */
+static int text_row(const uint8_t *row, int *x_min, int *x_max)
+{
+    int hits = 0, bright = 0;
+    for (int x = 0; x < DEPTH_W; x++) {
+        if (row[x] < BRIGHT_Y) continue;
+        bright++;
+        int edge = 0;
+        for (int d = 1; d <= 2 && !edge; d++)
+            edge = (x >= d && row[x - d] + 90 <= row[x]) || (x + d < DEPTH_W && row[x + d] + 90 <= row[x]);
+        if (!edge) continue;
+        hits++;
+        if (x < *x_min) *x_min = x;
+        if (x > *x_max) *x_max = x;
+    }
+    return hits >= 4 && bright * 5 <= DEPTH_W * 2;
+}
+
+/* Subtitles burned into the picture take the depth of the picture around them. Depth from
+ * the model bends the letters and can put them behind the scene. The band is searched in
+ * the lower 35 % of the picture: 3..24 text rows (about 12..95 source rows, two lines),
+ * gaps of up to 2 rows. The band's tiles get the nearest depth of the two tile rows
+ * above and the two below it, so the text is never behind what surrounds it. Returns the band
+ * height in input rows (0 = none). */
+static int pin_subtitles(const uint8_t *img, int y_lo, int y_hi, float *tiles, int rows, int cols)
+{
+    int h = y_hi - y_lo + 1;
+    if (h < 40) return 0;
+    int from = y_hi - (h * 35) / 100;
+    int b_top = -1, b_bot = -1, gap = 0, best_top = -1, best_bot = -1;
+    int xmin = DEPTH_W, xmax = -1, bx0 = DEPTH_W, bx1 = -1;
+    for (int y = from; y <= y_hi + 3; y++) {   /* 3 rows past the end close the last band */
+        int rx0 = DEPTH_W, rx1 = -1;
+        int text = y <= y_hi && text_row(img + y * DEPTH_W, &rx0, &rx1);
+        if (text) {
+            if (b_top < 0) { b_top = y; xmin = DEPTH_W; xmax = -1; }
+            b_bot = y; gap = 0;
+            if (rx0 < xmin) xmin = rx0;
+            if (rx1 > xmax) xmax = rx1;
+            continue;
+        }
+        if (b_top >= 0 && ++gap > 2) {
+            int n = b_bot - b_top + 1;
+            /* the lowest band that fits wins: subtitles sit at the bottom */
+            if (n >= 3 && n <= 24 && xmax - xmin >= 20) { best_top = b_top; best_bot = b_bot; bx0 = xmin; bx1 = xmax; }
+            b_top = -1; gap = 0;
+        }
+    }
+    if (best_top < 0) return 0;
+    const float cw = (float)DEPTH_W / (float)cols, ch = (float)DEPTH_H / (float)rows;
+    int r0 = rows, r1 = -1, c0 = cols, c1 = -1;
+    for (int r = 0; r < rows; r++) {
+        float cy = ((float)r + 0.5f) * ch - 0.5f;
+        if (cy >= best_top - ch * 0.5f && cy <= best_bot + ch * 0.5f) { if (r < r0) r0 = r; r1 = r; }
+    }
+    for (int c = 0; c < cols; c++) {
+        float cx = ((float)c + 0.5f) * cw - 0.5f;
+        if (cx >= bx0 - cw * 0.5f && cx <= bx1 + cw * 0.5f) { if (c < c0) c0 = c; c1 = c; }
+    }
+    if (r1 < 0 || c1 < 0) return 0;
+    /* two tile rows on each side: the model's guess for the text bleeds about one row */
+    float near = -1.0f;
+    for (int c = c0; c <= c1; c++)
+        for (int k = 1; k <= 2; k++) {
+            if (r0 - k >= 0 && tiles[(r0 - k) * cols + c] > near) near = tiles[(r0 - k) * cols + c];
+            if (r1 + k < rows && tiles[(r1 + k) * cols + c] > near) near = tiles[(r1 + k) * cols + c];
+        }
+    if (near < 0.0f) return 0;
+    for (int r = r0; r <= r1; r++)
+        for (int c = c0; c <= c1; c++) tiles[r * cols + c] = near;
+    return best_bot - best_top + 1;
+}
+
+void depth3d_layout(const struct depth3d *c, int *bar_top, int *bar_bot, int *sub_rows)
+{
+    *bar_top = c->bar_top; *bar_bot = c->bar_bot; *sub_rows = c->sub_rows;
 }
 
 int depth3d_prepare(struct depth3d *c, const uint8_t *y, const uint8_t *u, const uint8_t *v,
@@ -304,7 +494,7 @@ int depth3d_infer(struct depth3d *c, int level, int invert, float *tiles, int ro
         /* Same input as the last successful forward pass: its output is still in out_buf. */
         c->reused = 1;
         c->forward_us = 0;
-        if (c->dmap_invert != invert) { normalize_depth(c, invert); c->dmap_invert = invert; }
+        if (c->dmap_invert != invert) { normalize_depth(c, invert, 0); c->dmap_invert = invert; }
     } else {
         c->reused = 0;
         c->have_out = 0;
@@ -317,34 +507,58 @@ int depth3d_infer(struct depth3d *c, int level, int invert, float *tiles, int ro
         if (c->api.invalidate(&c->out_buf)) return -2;
         if (rc) return -2;
         c->have_out = 1;
-        normalize_depth(c, invert);
+        normalize_depth(c, invert, 1);
         c->dmap_invert = invert;
     }
 
     static const float k_shift[5] = {0.0f, 6.0f, 12.0f, 20.0f, 30.0f};
     float maxsh = k_shift[level];
-    const uint8_t *dm = c->dmap;
+    const uint8_t *img = c->in_ptr;   /* the 480x272 luma the map was made from */
+    int top = 0, bot = 0;
+    find_bars(img, &top, &bot);
+    int y_lo = top, y_hi = DEPTH_H - 1 - bot;
+    c->bar_top = top; c->bar_bot = bot;
+    const float cw = (float)DEPTH_W / (float)cols, ch = (float)DEPTH_H / (float)rows;
     for (int r = 0; r < rows; r++) {
-        float fy = ((float)r + 0.5f) * (float)DEPTH_H / (float)rows - 0.5f;
-        int y0 = (int)fy; if (y0 < 0) y0 = 0; if (y0 > DEPTH_H - 2) y0 = DEPTH_H - 2;
-        float wy = fy - (float)y0;
+        float fy = ((float)r + 0.5f) * ch - 0.5f;
         for (int col = 0; col < cols; col++) {
-            float fx = ((float)col + 0.5f) * (float)DEPTH_W / (float)cols - 0.5f;
-            int x0 = (int)fx; if (x0 < 0) x0 = 0; if (x0 > DEPTH_W - 2) x0 = DEPTH_W - 2;
-            float wx = fx - (float)x0;
-            /* Subpixel bilinear sampling keeps the model's silhouette at tile
-             * boundaries. A 5x5 box here smeared depth across ~20x20 source
-             * pixels, most visibly along subtitles and the lower image edge. */
-            const uint8_t *p = dm + y0 * DEPTH_W + x0;
-            float top = p[0] + wx * ((float)p[1] - p[0]);
-            float bot = p[DEPTH_W] + wx * ((float)p[DEPTH_W + 1] - p[DEPTH_W]);
-            float val = top + wy * (bot - top);
+            float fx = ((float)col + 0.5f) * cw - 0.5f;
+            /* Nine bilinear samples inside the cell instead of one at its centre: thin and
+             * small objects no longer pop in and out as they move between sample points,
+             * and the near half of the cell counts more, so a foreground silhouette keeps
+             * its depth and the stretch goes to the background. The samples stay within
+             * +-1/3 cell (the old 5x5 box reached into the neighbours) and never read the
+             * black bars. */
+            float cy = fy < (float)y_lo ? (float)y_lo : fy > (float)y_hi ? (float)y_hi : fy;
+            float centre = sample_dmap(c->dmap, fx, cy);   /* subpixel, as before */
+            float sum = centre, near = centre;
+            /* the other eight: nearest map pixel (the map is already 3x3 smoothed) */
+            for (int j = -1; j <= 1; j++) {
+                float sy = cy + (float)j * ch / 3.0f;
+                if (sy < (float)y_lo) sy = (float)y_lo;
+                if (sy > (float)y_hi) sy = (float)y_hi;
+                int iy = (int)(sy + 0.5f);
+                if (iy > DEPTH_H - 1) iy = DEPTH_H - 1;
+                const uint8_t *row = c->dmap + iy * DEPTH_W;
+                for (int i = -1; i <= 1; i++) {
+                    if (!i && !j) continue;
+                    int ix = (int)(fx + (float)i * cw / 3.0f + 0.5f);
+                    if (ix < 0) ix = 0;
+                    if (ix > DEPTH_W - 1) ix = DEPTH_W - 1;
+                    float v = row[ix];
+                    sum += v;
+                    if (v > near) near = v;
+                }
+            }
+            float val = 0.5f * (sum / 9.0f + near);
             float vv = val - 38.0f;
             if (vv < 0.0f) vv = 0.0f;
             if (vv > 217.0f) vv = 217.0f;
             tiles[r * cols + col] = vv * maxsh / 217.0f;
         }
     }
+    c->sub_rows = pin_subtitles(img, y_lo, y_hi, tiles, rows, cols);
+    fill_bars(tiles, rows, cols, y_lo, y_hi);
     return 0;
 }
 
@@ -492,7 +706,7 @@ int depth3d_process(struct depth3d *c, int level, int invert,
     if (c->api.invalidate(&c->out_buf)) return -2;
     if (rc) return -2;
     clock_gettime(CLOCK_MONOTONIC, &t2);
-    normalize_depth(c, invert);
+    normalize_depth(c, invert, 1);
     clock_gettime(CLOCK_MONOTONIC, &t3);
 
     static const float k_shift[5] = {0.0f, 6.0f, 12.0f, 20.0f, 30.0f};

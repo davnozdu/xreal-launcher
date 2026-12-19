@@ -1555,7 +1555,7 @@ static void *depth_thread(void *arg)
     unsigned samples = 0, reused = 0;
     static struct depth_history history;
     int last_level = 0, last_inv = -1;
-    int64_t last_good = 0;
+    int64_t last_good = 0, last_map_us = 0;
     int last_filter = -1;
     int64_t next_check = 0;
     for (;;) {
@@ -1651,15 +1651,15 @@ static void *depth_thread(void *arg)
                 && (app_pid || !g_dp_3d) && app_pid == (g_app ? g_app_pid : 0) && g_have_frame) {
             if (ended - last_good > 100000) history.valid = 0;
             last_good = ended;
+            float dt_map = history.valid && last_map_us ? (started - last_map_us) * 1e-6f : 0.f;
+            last_map_us = started;
             if (filter >= 2) {
                 for (int i=0;i<DEPTH_TILE_N;i++) tile_tmp[i] = depth_profile(tile_tmp[i],lvl,filter);
             }
-            if (filter) depth_stabilize(&history, tile_tmp, lvl, controls[DC_TIME]*0.01f, controls[DC_EDGE]*0.01f);
+            if (filter) depth_stabilize(&history, tile_tmp, lvl,
+                                        depth_temporal_for_dt(controls[DC_TIME]*0.01f, dt_map), controls[DC_EDGE]*0.01f);
             float gain = controls[DC_GAIN]*0.01f, plane = controls[DC_PLANE]*0.5f;
-            for (int i=0;i<DEPTH_TILE_N;i++) {
-                float v = tile_tmp[i]*gain - plane;
-                tile_tmp[i] = v > 30 ? 30 : v < -30 ? -30 : v;
-            }
+            for (int i=0;i<DEPTH_TILE_N;i++) tile_tmp[i] = depth_comfort(tile_tmp[i]*gain - plane);
             if (filter) depth_limit(tile_tmp);
             depth_publish(tile_tmp);
             if (!report_us || started - report_us > 6000000) {
@@ -1672,10 +1672,12 @@ static void *depth_thread(void *arg)
             infer_us += ended - prepared;
             if (ended - report_us >= 5000000) {
                 unsigned fwd = samples - reused;
+                int bar_t, bar_b, sub;
+                depth3d_layout(ctx, &bar_t, &bar_b, &sub);
                 printf("depth3d: model=%d %.1f maps/s (%u of %u reused a repeated frame) prepare=%.1f ms "
-                       "infer+tiles=%.1f ms forward=%.1f ms\n",
+                       "infer+tiles=%.1f ms forward=%.1f ms bars=%d/%d subtitles=%d rows\n",
                        mdl, samples * 1e6 / (ended - report_us), reused, samples, prep_us / (1000.0*samples),
-                       infer_us / (1000.0*samples), fwd ? forward_us / (1000.0*fwd) : 0.0);
+                       infer_us / (1000.0*samples), fwd ? forward_us / (1000.0*fwd) : 0.0, bar_t, bar_b, sub);
                 report_us = ended; samples = reused = 0; prep_us = infer_us = forward_us = 0;
             }
             if (!printed_ok++) printf("depth3d: hardware warp tiles active\n");
