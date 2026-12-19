@@ -26,6 +26,8 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <linux/futex.h>
+#include <sys/syscall.h>
 
 #include "gdc_templates.h"
 #include "depth3d.h"
@@ -1495,8 +1497,8 @@ static void *app_thread(void *arg) {
     struct xreal_frame_shm *fs = NULL;
     uint32_t last = 0;
     for (;;) {
-        usleep(4000);
         if (!fs) {
+            usleep(4000);
             int fd = open(XREAL_FRAME_SHM, O_RDONLY);
             if (fd < 0) { usleep(200000); continue; }
             void *m = mmap(0, 4096, PROT_READ, MAP_SHARED, fd, 0);
@@ -1512,10 +1514,18 @@ static void *app_thread(void *arg) {
                 set_dummy();      /* never keep scanning buffers the app is freeing */
                 printf("app frame: released\n");
             }
+            usleep(4000);
             continue;
         }
-        uint32_t s1 = fs->seq;
-        if ((s1 & 1) || s1 == last) continue;
+        uint32_t s1 = __atomic_load_n(&fs->seq, __ATOMIC_ACQUIRE);
+        if ((s1 & 1) || s1 == last) {
+            /* Existing publishers still work through the 4 ms fallback. New
+             * publishers wake this shared futex, removing the polling delay. */
+            struct timespec timeout = {0, 4000000};
+            if (syscall(SYS_futex, &fs->seq, FUTEX_WAIT, s1, &timeout, NULL, 0) < 0 &&
+                errno != EAGAIN && errno != EINTR && errno != ETIMEDOUT) usleep(4000);
+            continue;
+        }
         __sync_synchronize();
         uint32_t w = fs->w, h = fs->h, sy = fs->stride_y, sc = fs->stride_c, y = fs->pa_y, u = fs->pa_u, v = fs->pa_v;
         __sync_synchronize();

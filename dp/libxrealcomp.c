@@ -22,6 +22,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <linux/futex.h>
 #include <unistd.h>
 
 #include "../src/xreal_frame.h"
@@ -117,7 +119,13 @@ static void comp_publish(int idx, int active) {
     g_shm->active = (uint32_t)active;
     __sync_synchronize();
     g_shm->seq++;
+    /* Wake the shared compositor as soon as the complete frame is visible. */
+    syscall(SYS_futex, &g_shm->seq, FUTEX_WAKE, 1, NULL, NULL, 0);
 }
+
+/* Public capability check: the player may use the YUV API only when our
+ * compositor intercepts it, without reinitializing the firmware VO client. */
+int xreal_comp_active(void) { return comp_is_enabled(); }
 
 static void comp_release_locked(void) {
     if (g_shm) {
