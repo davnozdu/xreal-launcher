@@ -75,13 +75,18 @@ which itself waits 20 s first):
 no DP video                 performance @ 1272   (the vendor state, untouched)
 DP video, first 8 s         performance @ 1272   (settle)
 DP video, pilot calm        performance @ 504
+DP video, 2D→3D active      performance, minimum 1008 (depth maps run on NPU)
 DP video, pilot loaded      performance @ 1584
 ```
 
-The switch is pilot's own CPU time: ≥ 85 ticks/s lifts the ceiling, ≤ 45 for six
-consecutive seconds lowers it. A calm 2D picture sits at 28–54 depending on the
-clock, AI HDR goes past 280, so the thresholds are far apart and nothing else on
-the device can trip them.
+Outside 2D→3D, the switch follows pilot's own CPU time: ≥ 85 ticks/s lifts the
+ceiling, ≤ 45 for six consecutive seconds lowers it. During 2D→3D, dpgdc runs
+preprocessing and postprocessing around each NPU inference. Its rate used to
+vary when the clock dropped to 504 MHz, so the daemon now holds a 1008 MHz
+minimum for that mode. With the model capped at 60 Hz, observed depth throughput
+is about 28–43 maps/s while DP remains near 60 frames/s; the output DP counter
+showed 5 skips over the session. This means the visible cadence issue is the
+depth map refresh, not lost DP frames.
 
 Knobs live in `/usrdata/opt/cpufreq.conf` (shell syntax, read at start):
 

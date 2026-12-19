@@ -10,6 +10,7 @@
 #   no DP video (boot, link negotiation)       performance @ 1272  (vendor state)
 #   DP video, first seconds after it appears   performance @ 1272  (settle)
 #   DP video, pilot calm (plain 2D picture)    performance @ 504   (vendor "low")
+#   DP video, depth conversion active         performance @ 1008 minimum
 #   DP video, pilot loaded (AI HDR, 2D->3D)    performance @ 1584  (vendor "over")
 #
 # Never throttle while the link is being negotiated. The old policy ran
@@ -77,6 +78,7 @@ LOG=$B/var/log/cpufreq.log
 MAX=1272000
 VENDOR_MAX=1272000
 DP_MAX=504000
+DP_MIN=100000
 DP_HIGH=1584000
 LOAD_HIGH=85
 LOAD_LOW=45
@@ -114,20 +116,12 @@ pilot_ticks() {
 }
 
 # Depth conversion is done by dpgdc, so pilot_ticks cannot see this load.
+# Keep its CPU clock at least 1008 MHz while the mode is enabled. IRQ-count based
+# detection bounced between 504 and 1008 MHz as the NPU interrupt cadence
+# varied, making depth-map throughput uneven in motion scenes.
 plain_dp_max=$DP_MAX
 depth_dp_max=1008000
-last_npu=""
-depth_active=0
-# Sum the counters across CPUs. Ignore isolated model-load interrupts.
-depth_busy() {
-    npu=$(awk '$NF=="arnpu" {for(i=2;i<=NF && $i~/^[0-9]+$/;i++) n+=$i; print n+0; exit}' /proc/interrupts)
-    depth_active=0
-    if [ -n "$npu" ] && [ -n "$last_npu" ] && [ "$((npu-last_npu))" -ge 5 ]; then
-        depth_active=1
-    fi
-    last_npu=$npu
-    [ "$depth_active" = 1 ]
-}
+depth_dp_min=1008000
 mode=""
 ceil=""
 prev=""
@@ -145,28 +139,28 @@ while true; do
         # A connected cable may still report 60/120 Hz while DP is paused.
         if [ "$mode" != player ]; then note "player owns clock"; fi
         mode=player
-        last_npu=""
         sleep 1
         continue
     else
         fps=$(/usrdata/opt/bin/dp-fps.sh 2>/dev/null)   # clock-guarded, see dp-fps.sh
         if [ "${fps:-0}" -gt 0 ] 2>/dev/null; then want=dp; else want=idle; fi
-        if [ "$want" != dp ]; then
-            last_npu=""
-        else
+        if [ "$want" = dp ]; then
             target=$plain_dp_max
+            target_min=100000
             if [ "$plain_dp_max" -lt "$depth_dp_max" ] &&
                [ "$(cat /tmp/dp.mode 2>/dev/null)" = on ] &&
-               depth_busy && pidof dpgdc >/dev/null 2>&1 &&
+               pidof dpgdc >/dev/null 2>&1 &&
                awk -F= '$1=="depth3d" {d=$2+0} $1=="dp_3d" {s=$2+0}
                         END {exit !(d>=1 && d<=4 && s==0)}' /usrdata/xreal_launcher.conf; then
                 target=$depth_dp_max
+                target_min=$depth_dp_min
             fi
-            if [ "$DP_MAX" != "$target" ]; then
+            if [ "$DP_MAX" != "$target" ] || [ "$DP_MIN" != "$target_min" ]; then
                 DP_MAX=$target
-                if [ "$mode" = dp ] && [ "$ceil" = low ]; then
-                    set_range performance 100000 "$DP_MAX"
-                    note "dp depth profile max=$DP_MAX"
+                DP_MIN=$target_min
+                if [ "$mode" = dp ] && [ "$ceil" != settle ]; then
+                    set_range performance "$DP_MIN" "$DP_MAX"
+                    note "dp depth profile min=$DP_MIN max=$DP_MAX"
                 fi
             fi
         fi
@@ -193,7 +187,7 @@ while true; do
     if [ "$want" != "$mode" ]; then
         case "$want" in
             idle)   set_range performance 100000 $VENDOR_MAX; ceil=idle; lowcnt=0; sprev="" ;;
-            dp)     set_range performance 100000 $VENDOR_MAX
+            dp)     set_range performance "$DP_MIN" $VENDOR_MAX
                     ceil=settle; lowcnt=0; dp_ticks=0 ;;
             vendor) echo 100000 > $P/scaling_min_freq 2>/dev/null
                     echo $VENDOR_MAX > $P/scaling_max_freq 2>/dev/null
@@ -246,14 +240,14 @@ while true; do
             # keep the vendor clock until the link and pilot have settled
             dp_ticks=$((dp_ticks + 1))
             if [ "$dp_ticks" -ge "$SETTLE" ]; then
-                set_range performance 100000 $DP_MAX; ceil=low; note "dp-low settle"
+                set_range performance "$DP_MIN" $DP_MAX; ceil=low; note "dp-low settle"
             fi
             prev=$(pilot_ticks)
             sleep 1
             continue
         fi
         if [ "$swapbusy" = 1 ] && [ "$ceil" = low ]; then
-            set_range performance 100000 $DP_HIGH; ceil=high; lowcnt=0; note "dp-high swap"
+            set_range performance "$DP_MIN" $DP_HIGH; ceil=high; lowcnt=0; note "dp-high swap"
         elif [ "$swapbusy" = 1 ]; then
             lowcnt=0
         fi
@@ -262,12 +256,12 @@ while true; do
         if [ -n "$t" ] && [ -n "$prev" ]; then
             load=$((t - prev))
             if [ "$ceil" = low ] && [ "$load" -ge "$LOAD_HIGH" ]; then
-                set_range performance 100000 $DP_HIGH; ceil=high; lowcnt=0
+                set_range performance "$DP_MIN" $DP_HIGH; ceil=high; lowcnt=0
                 note "dp-high load=$load"
             elif [ "$ceil" = high ] && [ "$load" -le "$LOAD_LOW" ]; then
                 lowcnt=$((lowcnt + 1))
                 if [ "$lowcnt" -ge "$DROP_SECS" ]; then
-                    set_range performance 100000 $DP_MAX; ceil=low; lowcnt=0
+                    set_range performance "$DP_MIN" $DP_MAX; ceil=low; lowcnt=0
                     note "dp-low load=$load"
                 fi
             else
@@ -278,7 +272,7 @@ while true; do
             # from, so the boost has to expire on its own or it sticks forever.
             lowcnt=$((lowcnt + 1))
             if [ "$lowcnt" -ge "$DROP_SECS" ] && [ "$swapbusy" != 1 ]; then
-                set_range performance 100000 $DP_MAX; ceil=low; lowcnt=0
+                set_range performance "$DP_MIN" $DP_MAX; ceil=low; lowcnt=0
                 note "dp-low nopilot"
             fi
         fi
