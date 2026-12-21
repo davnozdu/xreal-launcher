@@ -26,6 +26,7 @@
  * One accepted probe moves the residual by at most VIS_MAX_RESID, so a bad match can not
  * swing the Anchor screen by degrees. A phost restart (new EKF) resets the estimate. */
 
+#include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <math.h>
@@ -612,7 +613,30 @@ static int target_for_lux(double lux) {
 
 static uint64_t g_drift_at_ns = 0;
 
+/* A camera probe can compete with the video decoder. Keep the last
+ * brightness and EC level during playback. Check at probe cadence only,
+ * including the launcher's one-shot fallback before the daemon starts. */
+static int player_running(void) {
+    DIR *proc = opendir("/proc");
+    if (!proc) return 0;
+    int found = 0;
+    struct dirent *ent;
+    while ((ent = readdir(proc))) {
+        if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+        char path[64], name[32];
+        snprintf(path, sizeof(path), "/proc/%.12s/comm", ent->d_name);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        found = fgets(name, sizeof(name), f) && !strcmp(name, "xreal_miniplay\n");
+        fclose(f);
+        if (found) break;
+    }
+    closedir(proc);
+    return found;
+}
+
 static int do_probe(char *out, size_t out_sz, int daemon) {
+    if (player_running()) return snprintf(out, out_sz, "ERR playback\n");
     g_target = -1;
     g_ym = -1.0;
     int rc = run_stage(ST_META, 2, 1800);

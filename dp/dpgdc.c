@@ -1744,6 +1744,17 @@ static void pool6_up(void) {
 }
 
 int main(void) {
+    /* The pose worker polls asynchronously. Load colour before the first frame. */
+    FILE *startup = fopen("/usrdata/xreal_launcher.conf", "r");
+    if (startup) {
+        char line[128];
+        while (fgets(line, sizeof line, startup)) {
+            int v;
+            if (sscanf(line, "color_tone=%d", &v) == 1 && v >= 0 && v <= 2) g_color_tone = v;
+            if (sscanf(line, "dp_profile=%d", &v) == 1 && v >= 0 && v <= 5) g_dp_profile = v;
+        }
+        fclose(startup);
+    }
     { pthread_t th; pthread_create(&th, NULL, ctl_thread, NULL); pthread_detach(th); }
     setvbuf(stdout, NULL, _IONBF, 0);
     void *lib = dlopen(LIB, RTLD_NOW | RTLD_GLOBAL);
@@ -1970,7 +1981,6 @@ int main(void) {
     int (*set_duty)(int) = dlsym(lib, "NRDisplaySetDutyValue");
     int (*set_ct)(int, int, int) = dlsym(lib, "NRDisplaySetColorTemperature");
     int (*set_gamma)(int) = dlsym(lib, "NRDisplaySetGammaEnable");
-    int (*get_lum)(int *) = dlsym(lib, "NRDisplayGetLuminanceValue");
     int (*get_ct_base)(uint8_t, uint16_t, int8_t, int8_t, int *, int *) = dlsym(lib, "NRDisplayGetColorTemperatureBaseline");
     {   /* Diagnostics only: log the factory per-eye white-point baseline (Pilot's source for the
          * per-eye ColorTemperature) in a detached thread, so a blocking IPC never stalls this loop. */
@@ -2028,8 +2038,9 @@ int main(void) {
             g_dp_active_display = active_disp;
             static int64_t boost_check_ms;
             static int boost_on = 0;
-            static int ct_lum = -1;
-            static int ct_eff_applied = -1;   /* luminance the current CT baseline was taken at */
+            /* Fixed reference in the flat part of each panel's calibration curve. */
+            enum { CT_REFERENCE = 160 };
+            static int64_t retry_ct_ms;
             int64_t tnow = now_ms_dp();
             if (tnow - boost_check_ms >= 2000) {
                 boost_check_ms = tnow;
@@ -2044,15 +2055,8 @@ int main(void) {
                 /* dynamic HDR: films in our player and DP sources (games); not the launcher menu */
                 if (g_dp_hdr && active_disp && (is_player || (!g_app && !paused))) want = 1;
                 if (want != boost_on) { boost_on = want; g_dp_profile_dirty = 1; }
-                /* the factory white point depends on luminance: re-apply when ALS moved it */
-                int lv = 0;
-                if (get_lum && get_lum(&lv) == 0 && lv > 0 && (ct_lum < 0 || abs(lv - ct_lum) >= 15)) {
-                    ct_lum = lv;
-                    g_dp_profile_dirty = 1;
-                }
             }
-            /* No tweaks until the glasses have fully booted and settled (phone OTG hosts
-             * drop the link if the boot load grows): the vendor state stays until then. */
+            /* Keep expensive HDR work out of the phone OTG startup window. */
             static int settled = 0;
             static int64_t settle_check_ms = 0;
             if (!settled && tnow - settle_check_ms >= 2000) {
@@ -2061,17 +2065,7 @@ int main(void) {
                 FILE *uf = fopen("/proc/uptime", "r");
                 if (uf) { if (fscanf(uf, "%lf", &up) != 1) up = 0; fclose(uf); }
                 if (up >= 60.0) {
-                    settled = 1; g_dp_profile_dirty = 1; printf("dp: boot settled, applying profile\n");
-                    if (get_ct_base) {   /* diagnostics: factory white point vs luminance */
-                        for (int e = 0; e < 2; e++) {
-                            printf("ct baseline eye%d:", e);
-                            for (int l = 80; l <= 600; l += 40) {
-                                int bx = 0, by = 0;
-                                if (get_ct_base((uint8_t)e, (uint16_t)l, 0, 0, &bx, &by) == 0) printf(" %d=(%d,%d)", l, bx, by);
-                            }
-                            printf("\n");
-                        }
-                    }
+                    settled = 1;
                 }
             }
             g_hdr_want = settled && boost_on;
@@ -2095,13 +2089,13 @@ int main(void) {
                     hdr_gamma_ms = tnow;
                 }
             }
-            if (settled && (active_disp != last_dp_live || g_dp_profile_dirty)) {
+            if (active_disp != last_dp_live || g_dp_profile_dirty || (retry_ct_ms && tnow >= retry_ct_ms)) {
                 last_dp_live = active_disp;
                 g_dp_profile_dirty = 0;
                 int duty_v = DP_FACTORY_DUTY, ct1 = -7, ct2 = -7, gam = 1;
                 if (active_disp) {
                     /* pilot_default_config color_temperature_offset_list, added to the per-eye factory
-                     * baseline (NRDisplayGetColorTemperatureBaseline at the current luminance):
+                     * baseline (NRDisplayGetColorTemperatureBaseline at a fixed reference luminance):
                      * 5000K=(32,28) 5500K=(19,17) 6500K=(0,0) 7000K=(-7,-7) 7500K=(-13,-13).
                      * Measured: Pilot's default look = baseline(500) + (-7,-7) on both eyes.
                      * 0=OFF / 1=WORK / 4=CINEMA = factory look, 2=READING 5500K,
@@ -2113,7 +2107,7 @@ int main(void) {
                     int p = g_dp_profile; if (p < 0 || p > 5) p = 0;
                     ct1 = p_ct1[p];
                     ct2 = p_ct2[p];
-                    if (boost_on && g_hdr_scene_duty > 0) duty_v = g_hdr_scene_duty;
+                    if (settled && boost_on && g_hdr_scene_duty > 0) duty_v = g_hdr_scene_duty;
                 }
                 /* Color Tone (user preference, all non-warm profiles and the neutral state):
                  * factory look ~7000K (-7,-7) -> COOL 8000K (-18,-19) -> COLD 10000K (-33,-35) */
@@ -2127,31 +2121,28 @@ int main(void) {
                 if (set_ct) {
                     /* The offsets are RELATIVE to the per-eye factory white point; the old code applied
                      * them bare, losing the calibration and leaving the eyes ~10 apart. */
-                    /* fallback = baseline at luminance 500 measured on this unit */
-                    int base[2][2] = {{-35, -37}, {-25, -32}};
-                    /* The factory baseline is flat from 120 to 480 (+-1) but garbage above
-                     * ~500 (measured 2026-12-14: 520=(-47,-15), 560=(-59,+16), 600=(-36,0)); the
-                     * launcher drives 0..500, so bright rooms (ALS -> 500) turned the white
-                     * yellow/green and back as the light changed. Cap at 480 (80 -> (-45,-48)
-                     * looks like a real low-light calibration and stays). */
-                    int ct_eff = ct_lum;
-                    if (ct_eff > 480) ct_eff = 480;
-                    ct_eff_applied = ct_eff;
+                    int base[2][2] = {{-33, -36}, {-25, -31}};
+                    retry_ct_ms = 0;
                     for (int e = 0; e < 2; e++) {
                         int bx = 0, by = 0;
-                        if (get_ct_base && ct_eff > 0 &&
-                            get_ct_base((uint8_t)e, (uint16_t)ct_eff, 0, 0, &bx, &by) == 0 &&
+                        if (get_ct_base &&
+                            get_ct_base((uint8_t)e, CT_REFERENCE, 0, 0, &bx, &by) == 0 &&
                             bx > -100 && bx < 100 && by > -100 && by < 100) {
                             base[e][0] = bx; base[e][1] = by;
+                        } else if (get_ct_base) {
+                            retry_ct_ms = tnow + 2000;
                         }
-                        (void)set_ct((uint8_t)e, base[e][0] + ct1, base[e][1] + ct2);
+                        int x = base[e][0] + ct1, y = base[e][1] + ct2;
+                        int rc = set_ct((uint8_t)e, x, y);
+                        if (rc) retry_ct_ms = tnow + 2000;
+                        printf("dp: eye%d white=(%d,%d) rc=%d\n", e, x, y, rc);
                     }
                 }
                 if (set_gamma) (void)set_gamma(gam);
                 /* CT rewrote the knots: compensate again for the duty just set */
                 if (g_hdr_gamma_f100 || duty_v > DP_FACTORY_DUTY) hdr_gamma_apply(duty_v);
-                printf("dp: applied %s (tone=%d prof=%d hdr=%d boost=%d duty=%d ct=%+d,%+d lum=%d ct_lum=%d gamma=%d)\n",
-                       active_disp ? "profile" : "neutral", g_color_tone, g_dp_profile, g_dp_hdr, boost_on, duty_v, ct1, ct2, ct_lum, ct_eff_applied, gam);
+                printf("dp: applied %s (tone=%d prof=%d hdr=%d boost=%d duty=%d ct=%+d,%+d fixed_ref=%d gamma=%d)\n",
+                       active_disp ? "profile" : "neutral", g_color_tone, g_dp_profile, g_dp_hdr, boost_on, duty_v, ct1, ct2, CT_REFERENCE, gam);
             }
         }
         if (!screen_done && g_app && !getenv("NOSCREEN")) {

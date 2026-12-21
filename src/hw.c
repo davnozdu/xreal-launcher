@@ -56,7 +56,7 @@ static int (*g_set_lum)(int) = NULL;
 static void *g_aud_lib = NULL;
 static int g_aud_ready = 0;
 static int (*g_set_vol)(int) = NULL;
-static int (*g_get_vol)(int *) = NULL;
+static int __attribute__((unused)) (*g_get_vol)(int *) = NULL;
 
 static int g_prox_state = -1;       /* 1 = worn, 0 = removed, -1 = unknown */
 static int64_t g_prox_on_since = 0;
@@ -617,10 +617,10 @@ void hw_proximity_tick(int64_t now_ms, int pilot_unloaded) {
         /* The SX920x reports "far" for a moment whenever the skin contact weakens (head
          * movement, baseline re-tuning). Clearing the lenses and blanking the panel on a 3 s
          * reading made the picture vanish while the glasses sat on the nose, so the default
-         * confirmation is 8 s now; /usrdata/xreal_launcher.conf: prox_off_s. */
+         * confirmation is 15 s now; /usrdata/xreal_launcher.conf: prox_off_s. */
         static int off_ms = -1;
         if (off_ms < 0) {
-            double v = conf_get("prox_off_s", 8);
+            double v = conf_get("prox_off_s", 15);
             off_ms = (int)(v < 2 ? 2 : (v > 120 ? 120 : v)) * 1000;
         }
         if (g_prox_state != 0 && now_ms - g_prox_off_since >= off_ms) {
