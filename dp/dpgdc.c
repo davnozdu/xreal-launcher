@@ -1095,7 +1095,17 @@ static void *pose_thread(void *arg) {
                     if (cf) { if (fgets(cm, sizeof cm, cf)) menu_is_launcher = !strncmp(cm, "xreal_launcher", 14); fclose(cf); }
                 }
             }
-            int taponly = menu_is_launcher && g_follow == 1 && !g_vr_cast &&
+            /* Boot exactly as before: no IMU restart in the first 60 s of uptime (the
+             * vendor IMU driver wedges when reconfigured during boot, see sensors-follow.sh
+             * BOOT_GRACE, and a phone host may drop the USB link under extra boot load). */
+            static int boot_grace = 1;
+            if (boot_grace) {
+                double up = 0;
+                FILE *uf = fopen("/proc/uptime", "r");
+                if (uf) { if (fscanf(uf, "%lf", &up) != 1) up = 0; fclose(uf); }
+                if (up >= 60.0) boot_grace = 0;
+            }
+            int taponly = !boot_grace && menu_is_launcher && g_follow == 1 && !g_vr_cast &&
                           access("/usrdata/opt/var/pose-menu-full", F_OK) != 0;
             if (g_phost > 0 && g_phost_taponly != taponly) {
                 g_pose_shm = NULL;
