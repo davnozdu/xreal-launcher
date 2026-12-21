@@ -95,26 +95,55 @@ static int clamp_int(int v, int lo, int hi) {
     return v;
 }
 
+/* Last lens level chosen by the light sensor, kept across boots (3 levels: rare writes). */
+#define LENS_LAST_PATH "/usrdata/opt/var/lens-last"
+static int64_t g_als_manual_until = 0;
+
+static int lens_last_load(void) {
+    int v = -1;
+    FILE *f = fopen(LENS_LAST_PATH, "r");
+    if (f) { if (fscanf(f, "%d", &v) != 1) v = -1; fclose(f); }
+    return (v >= 1 && v <= 253) ? v : -1;
+}
+
+static void lens_last_save(int ec) {
+    static int saved = -2;
+    if (saved == -2) saved = lens_last_load();
+    if (ec < 1 || ec > 253 || ec == saved) return;
+    FILE *f = fopen(LENS_LAST_PATH ".new", "w");
+    if (!f) return;
+    fprintf(f, "%d\n", ec);
+    if (fclose(f) == 0 && rename(LENS_LAST_PATH ".new", LENS_LAST_PATH) == 0) saved = ec;
+}
+
 void hw_load(void) {
     g_hw.brightness      = 500;
     g_hw.dimming         = 253;
     g_hw.volume          = 800;
     g_hw.auto_brightness = 1;
     FILE *f = fopen(GLASSES_CONF_PATH, "r");
-    if (!f) return;
-    char line[128];
-    while (fgets(line, sizeof(line), f)) {
-        if (line[0] == '#') continue;
-        char *eq = strchr(line, '=');
-        if (!eq) continue;
-        *eq = '\0';
-        int val = (int)strtol(eq + 1, NULL, 10);
-        if (!strcmp(line, "brightness")) g_hw.brightness = clamp_int(val, 0, 500);
-        else if (!strcmp(line, "dimming")) g_hw.dimming = clamp_int(val, 1, 253);
-        else if (!strcmp(line, "volume")) g_hw.volume = clamp_int(val, 0, 1000);
-        else if (!strcmp(line, "auto_brightness")) g_hw.auto_brightness = val ? 1 : 0;
+    if (f) {
+        char line[128];
+        while (fgets(line, sizeof(line), f)) {
+            if (line[0] == '#') continue;
+            char *eq = strchr(line, '=');
+            if (!eq) continue;
+            *eq = '\0';
+            int val = (int)strtol(eq + 1, NULL, 10);
+            if (!strcmp(line, "brightness")) g_hw.brightness = clamp_int(val, 0, 500);
+            else if (!strcmp(line, "dimming")) g_hw.dimming = clamp_int(val, 1, 253);
+            else if (!strcmp(line, "volume")) g_hw.volume = clamp_int(val, 0, 1000);
+            else if (!strcmp(line, "auto_brightness")) g_hw.auto_brightness = val ? 1 : 0;
+        }
+        fclose(f);
     }
-    fclose(f);
+    /* Auto brightness: start from the lens level the light sensor chose last time, not
+     * the manual "dimming" setting (often 1 = clear). The camera may not run during the
+     * first minute (phone OTG brown-out), so without this the lenses stayed clear ~60 s. */
+    if (g_hw.auto_brightness && (!g_als_manual_until || hw_now_ms() >= g_als_manual_until)) {
+        int last = lens_last_load();
+        if (last >= 1) g_hw.dimming = last;
+    }
 }
 
 void hw_save(void) {
@@ -267,7 +296,6 @@ static pid_t   g_als_pid = -1;     /* >0 if fallback child, 0 if daemon socket a
 static int     g_als_fd = -1;
 static int64_t g_als_started_at = 0;
 static int64_t g_als_next_probe = 0;
-static int64_t g_als_manual_until = 0;
 static int     g_als_target = -1;
 static int     g_als_ec_target = -1;
 static int     g_als_have_sample = 0;
@@ -359,6 +387,7 @@ static void als_handle_line(const char *buf) {
         }
         if (!g_als_have_sample || ec_target != g_als_ec_target) {
             g_als_ec_target = ec_target;
+            lens_last_save(ec_target);
             if (g_prox_state == 0) g_hw.dimming = g_als_ec_target;
         }
         /* Always re-apply current brightness/EC to hardware when worn (recovers if dpgdc reset pipeline) */
