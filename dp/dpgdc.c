@@ -288,7 +288,23 @@ static int g_phost_taponly = 0;
 static volatile int g_pose_taponly = 0;
 static void phost_start(int taponly) {
     if (g_phost > 0) return;
-    unlink("/dev/shm/xreal_pose");
+    /* Keep the shm file: the launcher (temple taps) and xreal_als map it once and never
+     * reopen, so unlinking it here left them reading a deleted copy after every phost
+     * restart (taps lost after the first menu switch). Mark the old pose stale instead;
+     * the new phost continues the tap sequence. */
+    {
+        int fd = open("/dev/shm/xreal_pose", O_RDWR);
+        if (fd >= 0) {
+            struct xreal_pose_shm *o = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            close(fd);
+            if (o != MAP_FAILED) {
+                o->seq++; __sync_synchronize();
+                o->valid = 0; o->packets = 0;
+                __sync_synchronize(); o->seq++;
+                munmap((void *)o, 4096);
+            }
+        }
+    }
     pid_t pid = fork();
     if (pid == 0) {
         int fd = open("/tmp/posed.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);

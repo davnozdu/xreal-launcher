@@ -292,6 +292,8 @@ int main(int argc, char **argv) {
         int fd = open("/dev/shm/xreal_pose", O_RDWR | O_CREAT, 0666);
         if (fd < 0 || ftruncate(fd, 4096)) { perror("shm"); return 4; }
         struct xreal_pose_shm *sh = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (sh == MAP_FAILED) { perror("mmap"); return 4; }
+        g_tap_seq += sh->tap_seq;   /* readers keep their last seq across phost restarts */
         uint64_t t0 = now_ns();
         while (secs <= 0 || now_ns() - t0 < (uint64_t)secs * 1000000000ull) {
             usleep(20000);   /* 50 Hz: a gesture is published >= 520 ms after its last tap */
@@ -351,6 +353,8 @@ int main(int argc, char **argv) {
             int fd = open("/dev/shm/xreal_pose", O_RDWR | O_CREAT, 0666);
             if (fd < 0 || ftruncate(fd, 4096)) { perror("shm"); return 4; }
             struct xreal_pose_shm *sh = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (sh == MAP_FAILED) { perror("mmap"); return 4; }
+            g_tap_seq += sh->tap_seq;   /* readers keep their last seq across phost restarts */
             int64_t pred = (int64_t)(getenv("PRED_MS") ? atof(getenv("PRED_MS")) * 1e6 : 0);
             printf("pose daemon: shm ok, prediction %lld ns\n", (long long)pred);
             while (secs <= 0 || now_ns() - t0 < (uint64_t)secs * 1000000000ull) {
