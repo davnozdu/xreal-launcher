@@ -228,6 +228,11 @@ static void tap_feed(float ax, float ay, float az, uint64_t mono_ns) {
     }
 }
 
+/* TAPONLY=1 (dpgdc sets it while only the launcher menu is on screen): no 3DoF at all.
+ * libnr_perception is not loaded, IMU samples go only to the temple-tap detector and the
+ * shm carries taps + the packet counter (valid=0, so nobody takes the quaternion). That
+ * drops the EKF at 1 kHz, its tracking thread and the 1 kHz pose queries. */
+static int g_taponly;
 static void live_one(const uint8_t *p) {
     if (p[0] != 2) return;
     uint32_t mask; memcpy(&mask, p + 0x15, 4);
@@ -253,9 +258,11 @@ static void live_one(const uint8_t *p) {
     memcpy(pkt + 0x1c, v, sizeof v);
     for (int i = 0; i < 6; i++) g_dbg[i] = v[i]; g_dbg[6] = v[9];
     tap_feed(v[3], v[4], v[5], t); /* IMU sample time (ns), not batch arrival time */
-    pthread_mutex_lock(&g_mu);
-    imu_cb[g_feed](imu_ctx[g_feed], 2, (long)pkt, 0x80, 0, 0, 0, 0);
-    pthread_mutex_unlock(&g_mu);
+    if (!g_taponly) {
+        pthread_mutex_lock(&g_mu);
+        imu_cb[g_feed](imu_ctx[g_feed], 2, (long)pkt, 0x80, 0, 0, 0, 0);
+        pthread_mutex_unlock(&g_mu);
+    }
     g_live++;
 }
 static volatile int g_batch_len;
@@ -273,6 +280,37 @@ int main(int argc, char **argv) {
     const char *lib = "/usrdata/pilot/bin/libnr_perception.so";
     int secs = argc > 1 ? atoi(argv[1]) : 5;
     const char *only = argc > 2 ? argv[2] : NULL;   /* start only plugins whose index list contains this */
+    if (getenv("TAPONLY") && getenv("LIVE") && getenv("POSED")) {
+        g_taponly = 1;
+        void *li = dlopen("/lib/libimu.so", RTLD_NOW);
+        if (!li) { printf("libimu: %s\n", dlerror()); return 3; }
+        int (*setcb)(void (*)(const uint8_t *, int)) = dlsym(li, "NRImuSetCallback");
+        int (*start)(void) = dlsym(li, "NRImuStart");
+        int cbr = setcb(live_cb);
+        int st = start();
+        printf("tap-only: NRImuSetCallback %d NRImuStart %d\n", cbr, st);
+        int fd = open("/dev/shm/xreal_pose", O_RDWR | O_CREAT, 0666);
+        if (fd < 0 || ftruncate(fd, 4096)) { perror("shm"); return 4; }
+        struct xreal_pose_shm *sh = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        uint64_t t0 = now_ns();
+        while (secs <= 0 || now_ns() - t0 < (uint64_t)secs * 1000000000ull) {
+            usleep(20000);   /* 50 Hz: a gesture is published >= 520 ms after its last tap */
+            uint32_t ts1, ts2, tc, tsd; float tp, th; int tt = 0;
+            do {
+                ts1 = g_tap_seq; __sync_synchronize();
+                tc = g_tap_count; tsd = g_tap_side; tp = g_tap_peak; th = g_tap_hx;
+                __sync_synchronize(); ts2 = g_tap_seq;
+            } while (ts1 != ts2 && ++tt < 4);
+            sh->seq++; __sync_synchronize();
+            sh->valid = 0; sh->mono_ns = now_ns(); sh->packets = g_live;
+            if (ts1 == ts2) {
+                sh->tap_count = tc; sh->tap_side = tsd;
+                sh->tap_peak = tp; sh->tap_hx = th; sh->tap_seq = ts2;
+            }
+            __sync_synchronize(); sh->seq++;
+        }
+        _exit(0);
+    }
     void *h = dlopen(lib, RTLD_NOW | RTLD_GLOBAL);
     if (!h) { printf("dlopen: %s\n", dlerror()); return 2; }
     long (*load)(void *) = dlsym(h, "NRPluginLoad");

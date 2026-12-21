@@ -280,7 +280,13 @@ static int g_follow = 1;
 static volatile int g_vr_cast = 0;
 static volatile uint32_t g_recenter_count = 0; /* user recenters (/tmp/pose_recenter), sent to the VR client */
 static pid_t g_phost = 0;
-static void phost_start(void) {
+/* While only the launcher menu is on screen (follow mode, not anchor) the menu is drawn
+ * head-locked and phost runs as a tap detector only (TAPONLY): no EKF, no 1 kHz pose
+ * queries. Leaving the menu restarts phost with full 3DoF (and recenters).
+ * touch /usrdata/opt/var/pose-menu-full to keep full 3DoF in the menu. */
+static int g_phost_taponly = 0;
+static volatile int g_pose_taponly = 0;
+static void phost_start(int taponly) {
     if (g_phost > 0) return;
     unlink("/dev/shm/xreal_pose");
     pid_t pid = fork();
@@ -289,10 +295,11 @@ static void phost_start(void) {
         if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); close(fd); }
         setenv("LIVE", "1", 1); setenv("POSED", "1", 1);
         setenv("PRED_MS", getenv("PRED_MS") ? getenv("PRED_MS") : "12", 1);
+        if (taponly) setenv("TAPONLY", "1", 1); else unsetenv("TAPONLY");
         execl("/usrdata/opt/phost/phost", "phost", "0", "1", (char *)NULL);
         _exit(127);
     }
-    if (pid > 0) { g_phost = pid; printf("3dof: phost started pid %d\n", (int)pid); }
+    if (pid > 0) { g_phost = pid; g_phost_taponly = taponly; printf("3dof: phost started pid %d%s\n", (int)pid, taponly ? " (taps only, menu)" : ""); }
 }
 static void phost_stop(void) {
     if (g_phost <= 0) return;
@@ -385,7 +392,7 @@ static void vsync_pose_update(int eye) {
         g_static_dirty = 1;
         if (depth_pair_valid) depth_applied++;
     }
-    if (!g_follow || g_vr_cast) {
+    if (!g_follow || g_vr_cast || g_pose_taponly) {
         if (g_static_dirty) {
             double T[9];
             build_T(NULL, T);
@@ -1060,11 +1067,34 @@ static void *pose_thread(void *arg) {
             }
             continue;
         }
-        if (g_phost <= 0 && !getenv("NOPHOST")) {
-            if (sh) { g_pose_shm = NULL; usleep(20000); munmap((void *)sh, 4096); sh = NULL; }
-            g_pose_recenter_req = 1;
-            phost_start();
-            usleep(300000);
+        {   /* menu only on screen -> taps-only phost (see g_phost_taponly) */
+            static int menu_pid = -1, menu_is_launcher = 0;
+            int ap = g_app ? g_app_pid : 0;
+            if (ap != menu_pid) {
+                menu_pid = ap; menu_is_launcher = 0;
+                if (ap > 0) {
+                    char cp[48], cm[32] = {0};
+                    snprintf(cp, sizeof cp, "/proc/%d/comm", ap);
+                    FILE *cf = fopen(cp, "r");
+                    if (cf) { if (fgets(cm, sizeof cm, cf)) menu_is_launcher = !strncmp(cm, "xreal_launcher", 14); fclose(cf); }
+                }
+            }
+            int taponly = menu_is_launcher && g_follow == 1 && !g_vr_cast &&
+                          access("/usrdata/opt/var/pose-menu-full", F_OK) != 0;
+            if (g_phost > 0 && g_phost_taponly != taponly) {
+                g_pose_shm = NULL;
+                usleep(20000);
+                phost_stop();
+                if (sh) { munmap((void *)sh, 4096); sh = NULL; }
+            }
+            if (taponly != g_pose_taponly) { g_pose_taponly = taponly; g_static_dirty = 1; }
+            if (g_phost <= 0 && !getenv("NOPHOST")) {
+                if (sh) { g_pose_shm = NULL; usleep(20000); munmap((void *)sh, 4096); sh = NULL; }
+                g_pose_recenter_req = 1;
+                phost_start(taponly);
+                usleep(300000);
+            }
+            if (taponly) continue;
         }
         if (!sh) {
             int fd = open("/dev/shm/xreal_pose", O_RDONLY);
