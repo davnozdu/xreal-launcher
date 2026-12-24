@@ -116,6 +116,27 @@ static void lens_last_save(int ec) {
     if (fclose(f) == 0 && rename(LENS_LAST_PATH ".new", LENS_LAST_PATH) == 0) saved = ec;
 }
 
+/* Same for the OLED brightness: dpgdc lights the panel at this level too, so auto brightness
+ * no longer starts from the manual setting and climbs a minute later. */
+#define LUM_LAST_PATH "/usrdata/opt/var/lum-last"
+static int lum_last_load(void) {
+    int v = -1;
+    FILE *f = fopen(LUM_LAST_PATH, "r");
+    if (f) { if (fscanf(f, "%d", &v) != 1) v = -1; fclose(f); }
+    return (v >= 100 && v <= 500) ? v : -1;
+}
+
+static void lum_last_save(int lum) {
+    static int saved = -2;
+    if (saved == -2) saved = lum_last_load();
+    int d = lum - saved;
+    if (lum < 100 || lum > 500 || (saved > 0 && d > -30 && d < 30)) return;
+    FILE *f = fopen(LUM_LAST_PATH ".new", "w");
+    if (!f) return;
+    fprintf(f, "%d\n", lum);
+    if (fclose(f) == 0 && rename(LUM_LAST_PATH ".new", LUM_LAST_PATH) == 0) saved = lum;
+}
+
 void hw_load(void) {
     g_hw.brightness      = 500;
     g_hw.dimming         = 253;
@@ -143,6 +164,8 @@ void hw_load(void) {
     if (g_hw.auto_brightness && (!g_als_manual_until || hw_now_ms() >= g_als_manual_until)) {
         int last = lens_last_load();
         if (last >= 1) g_hw.dimming = last;
+        last = lum_last_load();
+        if (last >= 100) g_hw.brightness = last;
     }
 }
 
@@ -239,7 +262,8 @@ int hw_is_worn(void) {
  * The unworn CPU power save is NOT deferred: measured 2026-12-08, keeping 1272 MHz through
  * the boot made a phone's OTG supply brown the glasses out (7 aborted boots in a row),
  * capping to 504 MHz right away boots cleanly. */
-#define POWERSAVE_BOOT_GRACE_S 60
+#define ALS_BOOT_GRACE_S        8
+#define ALS_BOOT_GRACE_RETRY_S 60
 
 static double hw_uptime_s(void) {
     double up = 0;
@@ -249,6 +273,19 @@ static double hw_uptime_s(void) {
         fclose(f);
     }
     return up;
+}
+
+/* The first light measurement comes 8 s after power-on. If the previous boot died early
+ * (boot-guard counter above 1, e.g. a weak phone OTG supply), wait the old minute instead. */
+static int als_boot_grace_over(void) {
+    static int grace = 0;
+    if (!grace) {
+        int n = 0;
+        FILE *f = fopen("/usrdata/opt/var/boot-attempts", "r");
+        if (f) { if (fscanf(f, "%d", &n) != 1) n = 0; fclose(f); }
+        grace = n > 1 ? ALS_BOOT_GRACE_RETRY_S : ALS_BOOT_GRACE_S;
+    }
+    return hw_uptime_s() >= grace;
 }
 
 static void hw_set_powersave(int save) {
@@ -357,6 +394,15 @@ static void als_start_probe(int64_t now_ms) {
     g_als_started_at = now_ms;
 }
 
+/* Room light sitting on a threshold (1.16 / 1.24 around 1.2) made the lenses flip between two
+ * levels on every measurement: leave the current level only when 20 % past the threshold. */
+static int als_ec_steady(double lux) {
+    int cur = g_als_have_sample ? g_als_ec_target : lens_last_load();
+    int t = als_ec_for_lux(lux);
+    if (cur < 1 || t == cur) return t;
+    return als_ec_for_lux(t > cur ? lux / 1.2 : lux * 1.2) == cur ? cur : t;
+}
+
 static void als_handle_line(const char *buf) {
     int target = -1;
     double lux = 0, ym = 0, exp_ms = 0, gain_x = 0;
@@ -369,7 +415,7 @@ static void als_handle_line(const char *buf) {
         gain_x = strtod(p, &p);
     }
     if (target >= 100 && target <= 500) {
-        int ec_target = als_ec_for_lux(lux);
+        int ec_target = als_ec_steady(lux);
         int diff = target - g_hw.brightness;
         if (diff < 0) diff = -diff;
         int changed = !g_als_have_sample || diff >= ALS_HYST_STEP || ec_target != g_als_ec_target;
@@ -383,6 +429,7 @@ static void als_handle_line(const char *buf) {
         if (g_prox_state == 1 && g_als_next_probe > 0) g_als_next_probe = hw_now_ms() + g_als_interval_ms;
         if (!g_als_have_sample || diff >= ALS_HYST_STEP) {
             g_als_target = target;
+            lum_last_save(target);
             if (g_prox_state == 0) g_hw.brightness = g_als_target;
         }
         if (!g_als_have_sample || ec_target != g_als_ec_target) {
@@ -468,7 +515,7 @@ static void als_tick(int64_t now_ms) {
     /* 3. Schedule next periodic probe ONLY when worn (plus one-shot boot pre-probe with retry).
      * No camera during the first minute after boot: its inrush on top of the boot load
      * browns out a phone's OTG supply and the glasses never enumerate (a laptop copes). */
-    if (g_als_pid < 0 && hw_uptime_s() >= POWERSAVE_BOOT_GRACE_S) {
+    if (g_als_pid < 0 && als_boot_grace_over()) {
         static int boot_retries = 0;
         if (!g_als_have_sample && (g_als_next_probe == 0 || (g_als_next_probe > 0 && now_ms >= g_als_next_probe))) {
             als_start_probe(now_ms);
@@ -506,7 +553,7 @@ void hw_apply_active(void) {
         hw_set_screen(0);
         hw_set_powersave(1);
         /* Pre-measure ambient light right after boot while user is about to put glasses on */
-        if (g_hw.auto_brightness && hw_uptime_s() >= POWERSAVE_BOOT_GRACE_S) als_start_probe(now);
+        if (g_hw.auto_brightness && als_boot_grace_over()) als_start_probe(now);
     } else {
         g_prox_state = 1;
         hw_set_powersave(0);
@@ -520,7 +567,7 @@ void hw_apply_active(void) {
             if (rfd >= 0) close(rfd);
         }
         if (g_hw.auto_brightness) {
-            if (hw_uptime_s() >= POWERSAVE_BOOT_GRACE_S) {
+            if (als_boot_grace_over()) {
                 als_start_probe(now);
                 g_als_next_probe = now + ALS_POLL_INTERVAL_MS;
             } else {
@@ -584,6 +631,7 @@ void hw_proximity_tick(int64_t now_ms, int pilot_unloaded) {
     int worn = hw_is_worn();
     if (worn < 0) {
         g_prox_off_since = g_prox_on_since = 0;
+        als_tick(now_ms); /* no word from the sensor until the first touch: still measure the light */
         return;
     }
 

@@ -205,6 +205,7 @@ static void warp_apply(const double T[2][9]) {
 #include <sys/wait.h>
 #include <signal.h>
 #include "xreal_pose.h"
+#include "xreal_screen_az.h"
 #include "xreal_vis_drift.h"
 #include "xreal_frame.h"
 
@@ -375,6 +376,30 @@ static void compute_stereo_T(const double T[9], double TT[2][9]) {
     }
 }
 
+/* R, Rref: head and screen, columns = X right, Y gaze, Z up. The screen's gaze axis in head axes. */
+static void screen_az_publish(const double *R, const double *Rref) {
+    static struct xreal_screen_az *sh;
+    static int tried;
+    if (!sh) {
+        if (tried) return;
+        tried = 1;
+        int fd = open(XREAL_SCREEN_AZ_PATH, O_RDWR | O_CREAT, 0644);
+        if (fd < 0) return;
+        void *m = ftruncate(fd, 4096) == 0 ? mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+        close(fd);
+        if (m == MAP_FAILED) return;
+        sh = m;
+    }
+    double x = R[0] * Rref[1] + R[3] * Rref[4] + R[6] * Rref[7];
+    double y = R[1] * Rref[1] + R[4] * Rref[4] + R[7] * Rref[7];
+    if (x * x + y * y > 0.04) { /* screen straight above or below: keep the last angle */
+        float az = (float)(atan2(x, y) * 180.0 / M_PI);
+        __atomic_store(&sh->az_deg, &az, __ATOMIC_RELAXED);
+    }
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    __atomic_store_n(&sh->mono_ns, (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec, __ATOMIC_RELEASE);
+}
+
 static void vsync_pose_update(int eye) {
     if (!g_3dof) return;
     {
@@ -426,7 +451,7 @@ static void vsync_pose_update(int eye) {
                 /* dq = prev_q^-1 * q */
                 double px = prev_q[0], py = prev_q[1], pz = prev_q[2], pw = prev_q[3];
                 double dqx = pw * q[0] - px * q[3] - py * q[2] + pz * q[1];
-                double dqy = pw * q[1] + px * q[2] - py * q[0] - pz * q[3];
+                double dqy = pw * q[1] + px * q[2] - py * q[3] - pz * q[0];
                 double dqz = pw * q[2] - px * q[1] + py * q[0] - pz * q[3];
                 double dqw = pw * q[3] + px * q[0] + py * q[1] + pz * q[2];
                 if (dqw < 0) { dqx = -dqx; dqy = -dqy; dqz = -dqz; }
@@ -567,7 +592,8 @@ static void vsync_pose_update(int eye) {
             anchor_recentering = 0;
             g_pose_recenter_req = 0;
         }
-        /* In Anchor mode: auto-recenter smoothly if user looks outside 16:9 screen (>28 deg H or >15 deg V) and holds ~1.0 s.
+        /* In Anchor mode: auto-recenter smoothly if the user looks > 40 deg to the side or > 25 deg up/down and
+         * holds it for 2.5 s (a glance at a phone or the keyboard must not move the screen).
          * Disabled while g_anchor_lock is active (e.g. on-screen keyboard). */
         if (g_follow == 2 && !g_anchor_lock) {
             struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -581,17 +607,17 @@ static void vsync_pose_update(int eye) {
             mul3(Rrt, R, D);
             double c = (D[0] + D[4] + D[8] - 1.0) * 0.5; if (c > 1) c = 1; if (c < -1) c = -1;
             double ang_ref = acos(c);
-            /* Decompose gaze offset in display frame (Mt = P*D*P^T for conv&4, else D):
-             * 16:9 screen half-FOV is ~21 deg H x 12.25 deg V -> trigger at >25 deg H or >12 deg V. */
+            /* Decompose gaze offset in display frame (Mt = P*D*P^T for conv&4, else D). The total
+             * angle is not a trigger: it counts head roll, which does not move the gaze. */
             double gx = (g_conv & 4) ? -D[1] : D[2];
             double gy = (g_conv & 4) ? -D[7] : D[5];
             double gz = (g_conv & 4) ?  D[4] : D[8];
             double ang_h = (gz > 0.001) ? atan2(fabs(gx), gz) : 1.57;
             double ang_v = (gz > 0.001) ? atan2(fabs(gy), gz) : 1.57;
-            int out_of_view = (gz <= 0.15) || (ang_ref > 0.44) || (ang_h > 0.44) || (ang_v > 0.21);
+            int out_of_view = (gz <= 0.15) || (ang_h > 40.0 * M_PI / 180) || (ang_v > 25.0 * M_PI / 180);
 
             if (!anchor_recentering) {
-                if (out_of_view) { /* > ~25 deg H or > ~12 deg V away from screen center */
+                if (out_of_view) {
                     if (anchor_still_s == 0.0 || !anchor_have_prev) {
                         memcpy(anchor_prev_R, R, sizeof R);
                         anchor_have_prev = 1;
@@ -605,7 +631,7 @@ static void vsync_pose_update(int eye) {
                         double drift = acos(cp);
                         if (drift < 0.12) { /* head stays within +/- 7 deg cone */
                             anchor_still_s += dt;
-                            if (anchor_still_s >= 0.9) {
+                            if (anchor_still_s >= 2.5) {
                                 anchor_recentering = 1;
                                 anchor_still_s = 0.0;
                                 anchor_have_prev = 0;
@@ -670,6 +696,7 @@ static void vsync_pose_update(int eye) {
                 }
             }
         }
+        if (eye == 0) screen_az_publish(R, Rref);
         double Rt[9], M[9], Mt[9];
         for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) Rt[i * 3 + j] = R[j * 3 + i];
         if (g_conv & 1) { double Rrt[9]; for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) Rrt[i * 3 + j] = Rref[j * 3 + i]; mul3(R, Rrt, M); }
@@ -775,6 +802,7 @@ static void vsync_pose_update(int eye) {
  * lifts every channel near full scale, and a saturated red is low luma, so it is never a
  * highlight but its red subpixel sits in the uncompensated top knot. Cap lower, rise slower,
  * and halve the boost at most on very colourful scenes (gentle: saturation stays). */
+#define HDR_SETTLE_S 8.0   /* uptime; the old 60 s was a guess, phone boots failed on the CPU clock */
 #define HDR_MAX_DUTY 40
 #define HDR_RISE 0.10f
 #define HDR_SAT_CUT 0.5f
@@ -1466,30 +1494,47 @@ static int vo_csc_io(int fd, uint32_t cmd, struct vo_csc *c) {
     struct vo_req r = {cmd, 16, 0, (uint64_t)(uintptr_t)c};
     return ioctl(fd, 0xc018410fUL, &r);
 }
+static void vo_csc_apply(void) {
+    uint32_t want = 4;
+    FILE *vf = fopen("/usrdata/opt/var/vocsc", "r");
+    if (vf) { int v; if (fscanf(vf, "%d", &v) == 1 && v >= 0 && v <= 4) want = (uint32_t)v; fclose(vf); }
+    if (!want) return;
+    int fd = open("/dev/vo", O_RDWR);
+    if (fd < 0) return;
+    for (uint32_t dev = 0; dev < 2; dev++) {
+        struct vo_csc c = {dev, 0, 0, 0};
+        if (vo_csc_io(fd, 1006, &c) == 0 && (c.a != want || c.b != want)) {
+            uint32_t oa = c.a, ob = c.b;
+            struct vo_csc n2 = {dev, 0, want, want};
+            int rc = vo_csc_io(fd, 1005, &n2);
+            printf("vo csc dev %u: %u,%u -> %u rc=%d\n", dev, oa, ob, want, rc);
+        }
+    }
+    close(fd);
+}
 static void *vo_csc_thread(void *arg) {
     (void)arg;
-    sleep(3);
-    for (;;) {
-        uint32_t want = 4;
-        FILE *vf = fopen("/usrdata/opt/var/vocsc", "r");
-        if (vf) { int v; if (fscanf(vf, "%d", &v) == 1 && v >= 0 && v <= 4) want = (uint32_t)v; fclose(vf); }
-        if (!want) { sleep(3); continue; }
-        int fd = open("/dev/vo", O_RDWR);
-        if (fd >= 0) {
-            for (uint32_t dev = 0; dev < 2; dev++) {
-                struct vo_csc c = {dev, 0, 0, 0};
-                if (vo_csc_io(fd, 1006, &c) == 0 && (c.a != want || c.b != want)) {
-                    uint32_t oa = c.a, ob = c.b;
-                    struct vo_csc n2 = {dev, 0, want, want};
-                    int rc = vo_csc_io(fd, 1005, &n2);
-                    printf("vo csc dev %u: %u,%u -> %u rc=%d\n", dev, oa, ob, want, rc);
-                }
-            }
-            close(fd);
-        }
-        sleep(3);
-    }
+    for (;;) { sleep(3); vo_csc_apply(); }
     return NULL;
+}
+/* the brightness the launcher keeps for the user: light the panel at it, not at 500 */
+static int start_luminance(void) {
+    int out = 200, autob = 1;
+    if (getenv("LUM")) return atoi(getenv("LUM"));
+    FILE *gf = fopen("/usrdata/opt/var/glasses.conf", "r");
+    if (gf) {
+        char gl[64];
+        while (fgets(gl, sizeof gl, gf))
+            if (!strncmp(gl, "brightness=", 11)) { int v = atoi(gl + 11); if (v >= 50 && v <= 500) out = v; }
+            else if (!strncmp(gl, "auto_brightness=", 16)) autob = atoi(gl + 16);
+        fclose(gf);
+    }
+    if (autob && (gf = fopen("/usrdata/opt/var/lum-last", "r"))) { /* last light-sensor choice */
+        int v;
+        if (fscanf(gf, "%d", &v) == 1 && v >= 100 && v <= 500) out = v;
+        fclose(gf);
+    }
+    return out;
 }
 /* app frames: /dev/shm/xreal_frame (see xreal_frame.h); polled every 4 ms */
 static void *app_thread(void *arg) {
@@ -1752,6 +1797,7 @@ int main(void) {
             int v;
             if (sscanf(line, "color_tone=%d", &v) == 1 && v >= 0 && v <= 2) g_color_tone = v;
             if (sscanf(line, "dp_profile=%d", &v) == 1 && v >= 0 && v <= 5) g_dp_profile = v;
+            if (sscanf(line, "dp_hdr=%d", &v) == 1) g_dp_hdr = v;
         }
         fclose(startup);
     }
@@ -2054,7 +2100,11 @@ int main(void) {
                 }
                 /* dynamic HDR: films in our player and DP sources (games); not the launcher menu */
                 if (g_dp_hdr && active_disp && (is_player || (!g_app && !paused))) want = 1;
-                if (want != boost_on) { boost_on = want; g_dp_profile_dirty = 1; }
+                if (want != boost_on) {
+                    /* duty only: rewriting the unchanged white point here was a visible extra step */
+                    boost_on = want;
+                    if (!want && set_duty) (void)set_duty(DP_FACTORY_DUTY);
+                }
             }
             /* Keep expensive HDR work out of the phone OTG startup window. */
             static int settled = 0;
@@ -2064,7 +2114,7 @@ int main(void) {
                 double up = 0;
                 FILE *uf = fopen("/proc/uptime", "r");
                 if (uf) { if (fscanf(uf, "%lf", &up) != 1) up = 0; fclose(uf); }
-                if (up >= 60.0) {
+                if (up >= HDR_SETTLE_S) {
                     settled = 1;
                 }
             }
@@ -2147,22 +2197,11 @@ int main(void) {
         }
         if (!screen_done && g_app && !getenv("NOSCREEN")) {
             screen_done = 1;
+            vo_csc_apply();
+            int v = start_luminance();
+            if (lum) printf("NRDisplaySetLuminanceValue(%d) [app] rc=%d\n", v, lum(v));
             if (scr) printf("NRDisplaySetScreenEnableBsp(1) [app] rc=%d\n", scr(1));
-            if (lum) {
-                int init_lum = 200;
-                FILE *gf = fopen("/usrdata/opt/var/glasses.conf", "r");
-                if (gf) {
-                    char gl[64];
-                    while (fgets(gl, sizeof gl, gf)) {
-                        if (!strncmp(gl, "brightness=", 11)) {
-                            int v = atoi(gl + 11);
-                            if (v >= 50 && v <= 500) init_lum = v;
-                        }
-                    }
-                    fclose(gf);
-                }
-                printf("NRDisplaySetLuminanceValue(%d) [app] rc=%d\n", init_lum, lum(init_lum));
-            }
+            if (lum) (void)lum(v);
         }
         if (paused) { usleep(100000); continue; }
         uint8_t *f = fr[head];
@@ -2211,10 +2250,13 @@ int main(void) {
         window++;
         if (!screen_done && frames == 3 && !getenv("NOSCREEN")) {
             screen_done = 1;
+            /* brightness, duty and black level first, the panel last: nothing changes in view */
+            vo_csc_apply();
+            { int (*duty)(int) = dlsym(lib, "NRDisplaySetDutyValue"); if (duty) printf("duty rc=%d\n", duty(DP_FACTORY_DUTY)); }
+            int v = start_luminance();
+            if (lum) printf("NRDisplaySetLuminanceValue(%d) rc=%d\n", v, lum(v));
             if (scr) printf("NRDisplaySetScreenEnableBsp(1) rc=%d\n", scr(1));
-            { int (*duty)(int) = dlsym(lib, "NRDisplaySetDutyValue"); if (duty) printf("duty rc=%d\n", duty(26)); }
-            if (lum) printf("NRDisplaySetLuminanceValue(%d) rc=%d\n", getenv("LUM") ? atoi(getenv("LUM")) : 500,
-                            lum(getenv("LUM") ? atoi(getenv("LUM")) : 500));
+            if (lum) (void)lum(v); /* again: the first one may be dropped while the panel is off */
         }
         head = (head + 1) % ring;
         if (held < hold) held++;

@@ -131,9 +131,13 @@ static int dp_spatial_requested(void) {
          strstr(buf, "channels: 2\n") && strstr(buf, "rate: 48000 ");
 }
 
+#include "screen_yaw.h"
+#include <sched.h>
+
 struct dp_audio {
   struct xreal_spatial spatial;
-  int enabled, mix, poll_in;
+  struct screen_yaw yaw;
+  int enabled, mix, poll_in, rt;
 };
 
 static void dp_process(struct dp_audio *a, int32_t *pcm, long frames) {
@@ -142,7 +146,8 @@ static void dp_process(struct dp_audio *a, int32_t *pcm, long frames) {
     int n = frames > BLOCK ? BLOCK : (int)frames;
     int32_t wet[2*BLOCK];
     memcpy(wet, pcm, n*8);
-    spatial_render(&a->spatial, wet, n, 2, 0);
+    int yaw = screen_yaw_step(&a->yaw, n);
+    spatial_render(&a->spatial, wet, n, 2, yaw, !a->yaw.tracked);
     for (int i = 0; i < n; i++) {
       if (a->enabled && a->mix < FADE) a->mix++;
       if (!a->enabled && a->mix) a->mix--;
@@ -165,7 +170,7 @@ long snd_pcm_readi(void *pcm, void *buf, unsigned long frames) {
   long n = real_read(pcm, buf, frames);
   if (__builtin_return_address(0) != (void *)0x40f30c) return n;
   if (n <= 0) {
-    if (n == -EPIPE || n == -ESTRPIPE) memset(&a, 0, sizeof(a));
+    if (n == -EPIPE || n == -ESTRPIPE) memset(&a, 0, sizeof(a)); /* rt is set again, harmless */
     return n;
   }
   int saved = errno;
@@ -174,6 +179,14 @@ long snd_pcm_readi(void *pcm, void *buf, unsigned long frames) {
     a.poll_in = 12000;
   }
   a.poll_in -= n;
+  if (a.enabled && !a.rt) {
+    /* The capture buffer holds 10.7 ms. At normal priority video work kept us off the CPU
+     * longer than that and sound was lost (7 times in 7 s, 2026-12-24). Below the display
+     * and interrupt threads (50+), above the rest. */
+    struct sched_param sp = {.sched_priority = 30};
+    sched_setscheduler(0, SCHED_FIFO, &sp);
+    a.rt = 1;
+  }
   dp_process(&a, buf, n);
   errno = saved;
   return n;
