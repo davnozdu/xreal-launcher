@@ -44,6 +44,7 @@ if wait_clk 10; then
     log "link up with $ID"; rc=0
 else
     log "no link with $ID in 10 s -> $FB"
+    rm -f /tmp/dp_wide      # the wide screen went with that EDID
     "$T" set "$FB" >> "$LOG" 2>&1
     usleep 1500000
     if wait_clk 15; then rc=1; else log "no link with $FB either: fps stays masked"; mounted=0; rc=2; fi

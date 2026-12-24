@@ -48,7 +48,7 @@ jobs:
         run: |
           set -eux
           python3 build.py --clang clang --target launcher --output dist/xreal_launcher
-          for t in mouse:xrealmouse vbtool:vbtool audiod:xreal_audiod timesync:xreal_timesync als:xreal_als; do
+          for t in mouse:xrealmouse vbtool:vbtool audiod:xreal_audiod timesync:xreal_timesync; do
             python3 build.py --clang clang --target ${t%%:*} --output dist/${t##*:}
           done
           python3 build_audq.py --clang clang --output dist/audq
@@ -57,6 +57,8 @@ jobs:
           $Z -O2 -o dist/edidtool dp/edidtool.c -ldl
           $Z -O2 -Wall -Wextra -Werror -o dist/xreal_fpsguard src/fpsguard.c
           $Z -O1 -o dist/phost dp/phost.c -ldl -lm -lpthread
+          $Z -O2 -s -w -o dist/sixd dp/sixd.c -ldl -lm -lpthread
+          $Z -std=gnu17 -O2 -Wall -Wextra -Werror -Wl,--disable-new-dtags,-rpath,/usrdata/pilot/bin:/lib:/usr/lib -o dist/xreal_als src/xreal_als.c -ldl -lm
           $Z -O2 -shared -fPIC -o dist/libgdchook.so dp/pilot-hook/gdchook.c -ldl -lpthread
           $Z -O2 -shared -fPIC -o dist/libxrealcomp.so dp/libxrealcomp.c -ldl -lpthread
           $Z -O2 -Wall -o dist/xrealkbd src/xrealkbd.c
@@ -76,7 +78,7 @@ jobs:
           mkdir -p dist/pkg/xreal-device-scripts && cp -R device/. dist/pkg/xreal-device-scripts/
           (cd dist/pkg && tar czf "../$label.tar.gz" xreal-device-scripts)
           cd dist && sha256sum xreal-launcher.tar.gz xreal_launcher xrealmouse vbtool audq xreal_audiod xreal_timesync xreal_als \
-            xrealkbd setlo dpgdc edidtool phost xreal_fpsguard xreal_audio_shim.so libgdchook.so libxrealcomp.so xreal-console-tools.tar.gz "$label.tar.gz" > SHA256SUMS.txt
+            xrealkbd setlo dpgdc edidtool phost sixd xreal_fpsguard xreal_audio_shim.so libgdchook.so libxrealcomp.so xreal-console-tools.tar.gz "$label.tar.gz" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - uses: softprops/action-gh-release@v2
@@ -97,6 +99,7 @@ jobs:
             dist/dpgdc
             dist/edidtool
             dist/phost
+            dist/sixd
             dist/xreal_fpsguard
             dist/xreal_audio_shim.so
             dist/libgdchook.so

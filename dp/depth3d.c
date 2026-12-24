@@ -191,12 +191,29 @@ void depth3d_close(struct depth3d *c)
 }
 
 /* ---- source frame -> 480x272 planar YUV420 input ---------------------- */
+#ifndef PREFETCH_AHEAD
+#define PREFETCH_AHEAD 128
+#endif
+/* Sum of four neighbours in four rows, two output pixels per 8 source bytes. Eight output
+ * pixels at a time, whole cache lines, with the next lines requested early: the source is
+ * a 2 MB frame that is never in the cache, so waiting for memory was most of the cost. */
+static inline uint8x8_t quarter4(const uint8_t *r0, const uint8_t *r1,
+                                 const uint8_t *r2, const uint8_t *r3)
+{
+    uint16x8_t a = vpaddlq_u8(vld1q_u8(r0)), b = vpaddlq_u8(vld1q_u8(r0 + 16));
+    a = vpadalq_u8(a, vld1q_u8(r1)); b = vpadalq_u8(b, vld1q_u8(r1 + 16));
+    a = vpadalq_u8(a, vld1q_u8(r2)); b = vpadalq_u8(b, vld1q_u8(r2 + 16));
+    a = vpadalq_u8(a, vld1q_u8(r3)); b = vpadalq_u8(b, vld1q_u8(r3 + 16));
+    return vshrn_n_u16(vpaddq_u16(a, b), 4);
+}
+
 static void downscale(struct depth3d *c, const uint8_t *y, const uint8_t *u, const uint8_t *v,
                       int ys, int us, int vs, int w, int h)
 {
     uint8_t *dy = c->in_ptr;
     uint8_t *du = dy + DEPTH_W * DEPTH_H;
     uint8_t *dv = du + DEPTH_W * DEPTH_H / 4;
+    (void)w;
     for (int yy = 0; yy < DEPTH_H; yy++) {
         int sy0 = (int)(((int64_t)yy * h) / DEPTH_H);
         if (sy0 > h - 1) sy0 = h - 1;
@@ -207,30 +224,23 @@ static void downscale(struct depth3d *c, const uint8_t *y, const uint8_t *u, con
         const uint8_t *r2 = y + (size_t)(sy0 + 2 <= sy3 ? sy0 + 2 : sy3) * ys;
         const uint8_t *r3 = y + (size_t)sy3 * ys;
         uint8_t *oy = dy + yy * DEPTH_W;
-        for (int xx = 0; xx < DEPTH_W; xx += 8) {
+        for (int xx = 0; xx < DEPTH_W; xx += 16) {
             int sx = xx * 4;
-            for (int half = 0; half < 2; half++) {
-                int off = sx + half * 16;
-                uint8x16_t a0 = vld1q_u8(r0 + off), a1 = vld1q_u8(r1 + off);
-                uint8x16_t a2 = vld1q_u8(r2 + off), a3 = vld1q_u8(r3 + off);
-                uint16x8_t lo = vaddq_u16(vaddq_u16(vmovl_u8(vget_low_u8(a0)), vmovl_u8(vget_low_u8(a1))),
-                                           vaddq_u16(vmovl_u8(vget_low_u8(a2)), vmovl_u8(vget_low_u8(a3))));
-                uint16x8_t hi = vaddq_u16(vaddq_u16(vmovl_u8(vget_high_u8(a0)), vmovl_u8(vget_high_u8(a1))),
-                                           vaddq_u16(vmovl_u8(vget_high_u8(a2)), vmovl_u8(vget_high_u8(a3))));
-                uint16x8_t p = vpaddq_u16(lo, hi);
-                uint16x8_t q = vpaddq_u16(p, p);
-                uint8x8_t res = vshrn_n_u16(q, 4);
-                uint32_t val = vget_lane_u32(vreinterpret_u32_u8(res), 0);
-                memcpy(oy + xx + half * 4, &val, 4);
-            }
+            __builtin_prefetch(r0 + sx + PREFETCH_AHEAD); __builtin_prefetch(r1 + sx + PREFETCH_AHEAD);
+            __builtin_prefetch(r2 + sx + PREFETCH_AHEAD); __builtin_prefetch(r3 + sx + PREFETCH_AHEAD);
+            vst1_u8(oy + xx, quarter4(r0 + sx, r1 + sx, r2 + sx, r3 + sx));
+            vst1_u8(oy + xx + 8, quarter4(r0 + sx + 32, r1 + sx + 32, r2 + sx + 32, r3 + sx + 32));
         }
         if ((yy & 1) == 0) {
             int cy = yy >> 1;
             const uint8_t *su = u + (size_t)sxc * us, *sv = v + (size_t)sxc * vs;
-            for (int cx = 0; cx < DEPTH_W / 2; cx++) {
-                int cxs = cx * 4 + 1; if (cxs > w / 2 - 2) cxs = w / 2 - 2;
-                du[cy * (DEPTH_W / 2) + cx] = (uint8_t)((su[cxs] + su[cxs + 1]) >> 1);
-                dv[cy * (DEPTH_W / 2) + cx] = (uint8_t)((sv[cxs] + sv[cxs + 1]) >> 1);
+            uint8_t *ou = du + cy * (DEPTH_W / 2), *ov = dv + cy * (DEPTH_W / 2);
+            for (int cx = 0; cx < DEPTH_W / 2; cx += 8) {   /* the middle two of every four */
+                __builtin_prefetch(su + cx * 4 + PREFETCH_AHEAD);
+                __builtin_prefetch(sv + cx * 4 + PREFETCH_AHEAD);
+                uint8x8x4_t a = vld4_u8(su + cx * 4), b = vld4_u8(sv + cx * 4);
+                vst1_u8(ou + cx, vhadd_u8(a.val[1], a.val[2]));
+                vst1_u8(ov + cx, vhadd_u8(b.val[1], b.val[2]));
             }
         }
     }
@@ -238,15 +248,25 @@ static void downscale(struct depth3d *c, const uint8_t *y, const uint8_t *u, con
 /* ---- depth map preprocessing ----------------------------------------- */
 static void smooth3x3(const uint8_t *src, uint8_t *dst)
 {
+    uint16_t col[DEPTH_W + 2];   /* sums of three rows, edge columns repeated */
     for (int y = 0; y < DEPTH_H; y++) {
         const uint8_t *r0 = src + (y > 0 ? y - 1 : 0) * DEPTH_W;
         const uint8_t *r1 = src + y * DEPTH_W;
         const uint8_t *r2 = src + (y < DEPTH_H - 1 ? y + 1 : DEPTH_H - 1) * DEPTH_W;
         uint8_t *o = dst + y * DEPTH_W;
-        for (int x = 0; x < DEPTH_W; x++) {
-            int x0 = x > 0 ? x - 1 : 0, x1 = x < DEPTH_W - 1 ? x + 1 : DEPTH_W - 1;
-            int s = r0[x0] + r0[x] + r0[x1] + r1[x0] + r1[x] + r1[x1] + r2[x0] + r2[x] + r2[x1];
-            o[x] = (uint8_t)((s + 4) / 9);
+        for (int x = 0; x < DEPTH_W; x += 16) {
+            uint8x16_t a = vld1q_u8(r0 + x), b = vld1q_u8(r1 + x), c = vld1q_u8(r2 + x);
+            vst1q_u16(col + 1 + x, vaddw_u8(vaddl_u8(vget_low_u8(a), vget_low_u8(b)), vget_low_u8(c)));
+            vst1q_u16(col + 9 + x, vaddw_u8(vaddl_u8(vget_high_u8(a), vget_high_u8(b)), vget_high_u8(c)));
+        }
+        col[0] = col[1]; col[DEPTH_W + 1] = col[DEPTH_W];
+        const uint16x4_t ninth = vdup_n_u16(7282);   /* n*7282>>16 == n/9 for every n <= 2299 */
+        for (int x = 0; x < DEPTH_W; x += 8) {
+            uint16x8_t s = vaddq_u16(vaddq_u16(vld1q_u16(col + x), vld1q_u16(col + x + 1)),
+                                     vaddq_u16(vld1q_u16(col + x + 2), vdupq_n_u16(4)));
+            uint16x4_t lo = vshrn_n_u32(vmull_u16(vget_low_u16(s), ninth), 16);
+            uint16x4_t hi = vshrn_n_u32(vmull_u16(vget_high_u16(s), ninth), 16);
+            vst1_u8(o + x, vmovn_u16(vcombine_u16(lo, hi)));
         }
     }
 }
@@ -303,12 +323,9 @@ static void update_range(struct depth3d *c, float lo, float hi)
 static void normalize_depth(struct depth3d *c, int invert, int new_output)
 {
     if (c->model == 0) {
-        const int8_t *q = (const int8_t *)c->out_ptr;
+        const uint8_t *q = c->out_ptr, flip = invert ? 0x7f : 0x80;   /* v = q + 128 or 255 - v */
         for (int i = 0; i < DEPTH_W * DEPTH_H; i++) {
-            int v = (int)q[i] + 128;
-            if (v < 0) v = 0;
-            if (v > 255) v = 255;
-            c->dmap[i] = (uint8_t)(invert ? 255 - v : v);
+            c->dmap2[i] = q[i] ^ flip;
         }
     } else {
         const float *f = (const float *)c->out_ptr;
@@ -324,11 +341,10 @@ static void normalize_depth(struct depth3d *c, int invert, int new_output)
             if (!(v > 0)) v = 0;   /* also NaN */
             if (v > 1) v = 1;
             int q = (int)(v * 255.0f + 0.5f);
-            c->dmap[i] = (uint8_t)(invert ? 255 - q : q);
+            c->dmap2[i] = (uint8_t)(invert ? 255 - q : q);
         }
     }
-    smooth3x3(c->dmap, c->dmap2);
-    memcpy(c->dmap, c->dmap2, sizeof(c->dmap));
+    smooth3x3(c->dmap2, c->dmap);
 }
 
 /* ---- picture layout: black bars and subtitles ------------------------- */
@@ -519,6 +535,14 @@ int depth3d_infer(struct depth3d *c, int level, int invert, float *tiles, int ro
     int y_lo = top, y_hi = DEPTH_H - 1 - bot;
     c->bar_top = top; c->bar_bot = bot;
     const float cw = (float)DEPTH_W / (float)cols, ch = (float)DEPTH_H / (float)rows;
+    int col_ix[cols][3];   /* the sampled map columns do not depend on the row */
+    for (int col = 0; col < cols; col++) {
+        float fx = ((float)col + 0.5f) * cw - 0.5f;
+        for (int i = -1; i <= 1; i++) {
+            int ix = (int)(fx + (float)i * cw / 3.0f + 0.5f);
+            col_ix[col][i + 1] = ix < 0 ? 0 : ix > DEPTH_W - 1 ? DEPTH_W - 1 : ix;
+        }
+    }
     for (int r = 0; r < rows; r++) {
         float fy = ((float)r + 0.5f) * ch - 0.5f;
         for (int col = 0; col < cols; col++) {
@@ -542,10 +566,7 @@ int depth3d_infer(struct depth3d *c, int level, int invert, float *tiles, int ro
                 const uint8_t *row = c->dmap + iy * DEPTH_W;
                 for (int i = -1; i <= 1; i++) {
                     if (!i && !j) continue;
-                    int ix = (int)(fx + (float)i * cw / 3.0f + 0.5f);
-                    if (ix < 0) ix = 0;
-                    if (ix > DEPTH_W - 1) ix = DEPTH_W - 1;
-                    float v = row[ix];
+                    float v = row[col_ix[col][i + 1]];
                     sum += v;
                     if (v > near) near = v;
                 }

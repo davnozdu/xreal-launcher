@@ -68,6 +68,8 @@ static long stub_common(int id, long a, long b, long c, long d, long e, long f, 
         printf("CONFIG %.8s.%d -> %s (%ld bytes)\n", gid, fn, f, n2);
         return buf ? 0 : 4;
     }
+    /* GetDeviceType(ctx, int *out): without it the SLAM has no per-model settings. Trial host only. */
+    if (!strncmp(gid, "6cf29e17", 8) && fn == 7 && getenv("DEVTYPE")) { *(int32_t *)b = atoi(getenv("DEVTYPE")); return 0; }
     if (!strncmp(gid, "6cf29e17", 8) && (fn == 2 || fn == 14 || fn == 17 || fn == 8)) ret = 4;
     if (getenv("RET")) { /* RET="6cf29e17.3=1,..." overrides */
         char key[32]; snprintf(key, sizeof key, "%.8s.%d=", gid, fn);
@@ -128,6 +130,9 @@ static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,
 #include <fcntl.h>
 #include <sys/mman.h>
 #include "xreal_pose.h"
+#include "head_lite.h"
+#include "imu_ring.h"
+static struct imu_ring *g_ring;
 static volatile uint64_t g_last_mono;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_feed = -1;           /* index of the subscriber fed with IMU */
@@ -228,6 +233,20 @@ static void tap_feed(float ax, float ay, float az, uint64_t mono_ns) {
     }
 }
 
+/* TAPONLY=1 (dpgdc sets it while only the launcher menu is on screen): no 3DoF at all.
+ * libnr_perception is not loaded, IMU samples go only to the temple-tap detector and the
+ * shm carries taps + the packet counter (valid=0, so nobody takes the quaternion). That
+ * drops the EKF at 1 kHz, its tracking thread and the 1 kHz pose queries. */
+static int g_taponly;
+/* The vendor EKF drives the screen by default.
+ * touch /usrdata/opt/var/pose-lite   = light 3DoF: head_lite.h instead, no libnr_perception, no tracking
+ * thread and no pose thread; the IMU callback itself writes the shm.
+ * touch /usrdata/opt/var/pose-shadow = the EKF drives the screen, the light one runs beside
+ *                                      it and the difference goes to /tmp/pose-shadow.log */
+static int g_lite, g_shadow;
+static struct head_lite g_hl;
+static struct xreal_pose_shm *g_lite_shm;
+static double g_lite_pred_s;
 static void live_one(const uint8_t *p) {
     if (p[0] != 2) return;
     uint32_t mask; memcpy(&mask, p + 0x15, 4);
@@ -251,18 +270,88 @@ static void live_one(const uint8_t *p) {
     }
     v[6] = v[7] = v[8] = -3200; v[9] = (float)((int16_t)r[6] / 128.0 + 25.0);
     memcpy(pkt + 0x1c, v, sizeof v);
+    if (g_ring) imu_ring_put(g_ring, pkt);
     for (int i = 0; i < 6; i++) g_dbg[i] = v[i]; g_dbg[6] = v[9];
     tap_feed(v[3], v[4], v[5], t); /* IMU sample time (ns), not batch arrival time */
-    pthread_mutex_lock(&g_mu);
-    imu_cb[g_feed](imu_ctx[g_feed], 2, (long)pkt, 0x80, 0, 0, 0, 0);
-    pthread_mutex_unlock(&g_mu);
+    if (g_lite || g_shadow) {
+        if (g_shadow) pthread_mutex_lock(&g_mu);
+        head_lite_feed(&g_hl, v, v + 3, t);
+        if (g_shadow) pthread_mutex_unlock(&g_mu);
+    }
+    if (!g_taponly && !g_lite) {
+        pthread_mutex_lock(&g_mu);
+        imu_cb[g_feed](imu_ctx[g_feed], 2, (long)pkt, 0x80, 0, 0, 0, 0);
+        pthread_mutex_unlock(&g_mu);
+    }
     g_live++;
+}
+static void copy_taps(struct xreal_pose_shm *sh) {
+    uint32_t ts1, ts2, tc, tsd; float tp, th; int tt = 0;
+    do {
+        ts1 = g_tap_seq; __sync_synchronize();
+        tc = g_tap_count; tsd = g_tap_side; tp = g_tap_peak; th = g_tap_hx;
+        __sync_synchronize(); ts2 = g_tap_seq;
+    } while (ts1 != ts2 && ++tt < 4);
+    if (ts1 == ts2) {
+        sh->tap_count = tc; sh->tap_side = tsd;
+        sh->tap_peak = tp; sh->tap_hx = th; sh->tap_seq = ts2;
+    }
+}
+/* Once per delivered batch, on the IMU thread: the newest pose, `pred` ahead. */
+static void lite_publish(void) {
+    struct xreal_pose_shm *sh = g_lite_shm;
+    if (!sh || !g_hl.started) return;
+    float q[4];
+    head_lite_pose(&g_hl, (float)g_lite_pred_s, q);
+    sh->seq++; __sync_synchronize();
+    memcpy((void *)sh->q, q, 16); memset((void *)sh->pos, 0, 12);
+    sh->t_ns = g_last_t + (uint64_t)(g_lite_pred_s * 1e9); sh->mono_ns = now_ns();
+    sh->packets = g_live; sh->valid = 1;
+    copy_taps(sh);
+    __sync_synchronize(); sh->seq++;
 }
 static volatile int g_batch_len;
 static void live_cb(const uint8_t *buf, int len) {
     if (!g_batch_len) g_batch_len = len;
     if (len >= 0x34 + 128) { int n = (len - 0x34) / 128; for (int i = 0; i < n; i++) live_one(buf + 0x34 + i * 128); }
     else if (len >= 128) live_one(buf);
+    if (g_lite) lite_publish();
+}
+/* EKF against the light one: turn over 48 ms (what the eye sees), over 1 s, and tilt. */
+static void shadow_compare(const float *e, float ahead) {
+    static float he[21][4], hl[21][4]; static int k; static uint64_t next; static FILE *fo;
+    static double s48, m48, s1, m1, mt; static int n;
+    if (!fo) { fo = fopen("/tmp/pose-shadow.log", "w"); if (!fo) return; }
+    if (now_ns() < next) return;
+    next = now_ns() + 48000000ull;
+    int i = k % 21; k++;
+    memcpy(he[i], e, 16); head_lite_pose(&g_hl, ahead, hl[i]);
+    if (k <= 21) return;
+    for (int w = 0; w < 2; w++) {
+        int j = (i + 21 - (w ? 20 : 1)) % 21; float r[2][4];
+        for (int c = 0; c < 2; c++) {
+            const float *a = c ? hl[j] : he[j], *b = c ? hl[i] : he[i];
+            r[c][0] = a[3]*b[0] - a[0]*b[3] - a[1]*b[2] + a[2]*b[1];
+            r[c][1] = a[3]*b[1] + a[0]*b[2] - a[1]*b[3] - a[2]*b[0];
+            r[c][2] = a[3]*b[2] - a[0]*b[1] + a[1]*b[0] - a[2]*b[3];
+            r[c][3] = a[3]*b[3] + a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+        }
+        float d = fabsf(r[0][0]*r[1][0] + r[0][1]*r[1][1] + r[0][2]*r[1][2] + r[0][3]*r[1][3]);
+        double g = 2 * acos(d > 1 ? 1 : d) * 57.29578;
+        if (w) { s1 += g; if (g > m1) m1 = g; } else { s48 += g; if (g > m48) m48 = g; }
+    }
+    float u[2][3];
+    for (int c = 0; c < 2; c++) {
+        const float *q = c ? hl[i] : he[i];
+        u[c][0] = 2*(q[0]*q[1] + q[3]*q[2]); u[c][1] = 1 - 2*(q[0]*q[0] + q[2]*q[2]); u[c][2] = 2*(q[1]*q[2] - q[3]*q[0]);
+    }
+    float d = u[0][0]*u[1][0] + u[0][1]*u[1][1] + u[0][2]*u[1][2];
+    double tilt = acos(d > 1 ? 1 : d) * 57.29578; if (tilt > mt) mt = tilt;
+    if (++n == 42) {
+        fprintf(fo, "48ms mean %.3f max %.3f | 1s mean %.3f max %.3f | tilt max %.2f deg | zero %.4f %.4f %.4f rests %d\n",
+                s48/n, m48, s1/n, m1, mt, g_hl.b[0], g_hl.b[1], g_hl.b[2], g_hl.rests);
+        fflush(fo); n = 0; s48 = m48 = s1 = m1 = mt = 0;
+    }
 }
 static void *g_reg[32];
 int main(int argc, char **argv) {
@@ -271,8 +360,76 @@ int main(int argc, char **argv) {
     sa.sa_sigaction = on_fault; sa.sa_flags = SA_SIGINFO;
     sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL); sigaction(SIGILL, &sa, NULL); sigaction(SIGABRT, &sa, NULL);
     const char *lib = "/usrdata/pilot/bin/libnr_perception.so";
+    if (getenv("LIVE")) g_ring = imu_ring_map(1);
     int secs = argc > 1 ? atoi(argv[1]) : 5;
     const char *only = argc > 2 ? argv[2] : NULL;   /* start only plugins whose index list contains this */
+    if (getenv("TAPONLY") && getenv("LIVE") && getenv("POSED")) {
+        g_taponly = 1;
+        void *li = dlopen("/lib/libimu.so", RTLD_NOW);
+        if (!li) { printf("libimu: %s\n", dlerror()); return 3; }
+        int (*setcb)(void (*)(const uint8_t *, int)) = dlsym(li, "NRImuSetCallback");
+        int (*start)(void) = dlsym(li, "NRImuStart");
+        int cbr = setcb(live_cb);
+        int st = start();
+        printf("tap-only: NRImuSetCallback %d NRImuStart %d\n", cbr, st);
+        int fd = open("/dev/shm/xreal_pose", O_RDWR | O_CREAT, 0666);
+        if (fd < 0 || ftruncate(fd, 4096)) { perror("shm"); return 4; }
+        struct xreal_pose_shm *sh = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (sh == MAP_FAILED) { perror("mmap"); return 4; }
+        g_tap_seq += sh->tap_seq;   /* readers keep their last seq across phost restarts */
+        uint64_t t0 = now_ns();
+        while (secs <= 0 || now_ns() - t0 < (uint64_t)secs * 1000000000ull) {
+            usleep(20000);   /* 50 Hz: a gesture is published >= 520 ms after its last tap */
+            uint32_t ts1, ts2, tc, tsd; float tp, th; int tt = 0;
+            do {
+                ts1 = g_tap_seq; __sync_synchronize();
+                tc = g_tap_count; tsd = g_tap_side; tp = g_tap_peak; th = g_tap_hx;
+                __sync_synchronize(); ts2 = g_tap_seq;
+            } while (ts1 != ts2 && ++tt < 4);
+            sh->seq++; __sync_synchronize();
+            sh->valid = 0; sh->mono_ns = now_ns(); sh->packets = g_live;
+            if (ts1 == ts2) {
+                sh->tap_count = tc; sh->tap_side = tsd;
+                sh->tap_peak = tp; sh->tap_hx = th; sh->tap_seq = ts2;
+            }
+            __sync_synchronize(); sh->seq++;
+        }
+        _exit(0);
+    }
+    if (getenv("LIVE") && getenv("POSED")) {
+        g_shadow = access("/usrdata/opt/var/pose-shadow", F_OK) == 0;
+        g_lite = !g_shadow && access("/usrdata/opt/var/pose-lite", F_OK) == 0;
+    }
+    if (g_lite || g_shadow) {
+        static char js[262144];
+        FILE *cf = fopen("/usrdata/opt/phost/calib.json", "r");
+        if (cf) { js[fread(js, 1, sizeof js - 1, cf)] = 0; fclose(cf); head_lite_factory_zero(&g_hl, js); }
+        printf("light 3DoF: factory zero %.4f %.4f %.4f rad/s\n", g_hl.b[0], g_hl.b[1], g_hl.b[2]);
+    }
+    if (g_lite) {
+        void *li = dlopen("/lib/libimu.so", RTLD_NOW);
+        if (!li) { printf("libimu: %s\n", dlerror()); return 3; }
+        int (*setcb)(void (*)(const uint8_t *, int)) = dlsym(li, "NRImuSetCallback");
+        int (*start)(void) = dlsym(li, "NRImuStart");
+        if (!setcb || !start) { printf("libimu: symbols missing\n"); return 3; }
+        int fd = open("/dev/shm/xreal_pose", O_RDWR | O_CREAT, 0666);
+        if (fd < 0 || ftruncate(fd, 4096)) { perror("shm"); return 4; }
+        struct xreal_pose_shm *sh = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (sh == MAP_FAILED) { perror("mmap"); return 4; }
+        g_tap_seq += sh->tap_seq;   /* readers keep their last seq across phost restarts */
+        if (sh->seq & 1) sh->seq++; /* the previous phost was killed inside a write */
+        g_lite_pred_s = getenv("PRED_MS") ? atof(getenv("PRED_MS")) * 1e-3 : 0;
+        g_lite_shm = sh;
+        int cbr = setcb(live_cb), st = start();
+        printf("light 3DoF: NRImuSetCallback %d NRImuStart %d prediction %.0f ms\n", cbr, st, g_lite_pred_s * 1e3);
+        for (int i = 0; secs <= 0 || i < secs; i++) {
+            sleep(1);
+            if (i == 10 || i % 300 == 299)
+                printf("light 3DoF: %llu samples, zero %.4f %.4f %.4f rad/s from %d rests\n",
+                       (unsigned long long)g_live, g_hl.b[0], g_hl.b[1], g_hl.b[2], g_hl.rests);
+        }
+        _exit(0);
+    }
     void *h = dlopen(lib, RTLD_NOW | RTLD_GLOBAL);
     if (!h) { printf("dlopen: %s\n", dlerror()); return 2; }
     long (*load)(void *) = dlsym(h, "NRPluginLoad");
@@ -313,6 +470,8 @@ int main(int argc, char **argv) {
             int fd = open("/dev/shm/xreal_pose", O_RDWR | O_CREAT, 0666);
             if (fd < 0 || ftruncate(fd, 4096)) { perror("shm"); return 4; }
             struct xreal_pose_shm *sh = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (sh == MAP_FAILED) { perror("mmap"); return 4; }
+            g_tap_seq += sh->tap_seq;   /* readers keep their last seq across phost restarts */
             int64_t pred = (int64_t)(getenv("PRED_MS") ? atof(getenv("PRED_MS")) * 1e6 : 0);
             printf("pose daemon: shm ok, prediction %lld ns\n", (long long)pred);
             while (secs <= 0 || now_ns() - t0 < (uint64_t)secs * 1000000000ull) {
@@ -322,6 +481,7 @@ int main(int argc, char **argv) {
                 float out[64]; memset(out, 0, sizeof out);
                 pthread_mutex_lock(&g_mu);
                 long rc = pose_desc[g_feed][0](pose_ctx[g_feed], (long)out, (long)tq, 1, 0, 0, 0, 0);
+                if (g_shadow && !rc) shadow_compare(out + 3, (float)((now_ns() - g_last_mono + pred) * 1e-9));
                 pthread_mutex_unlock(&g_mu);
                 if (rc != 0) continue;
                 sh->seq++; __sync_synchronize();

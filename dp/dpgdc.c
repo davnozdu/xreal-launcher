@@ -31,6 +31,8 @@
 
 #include "gdc_templates.h"
 #include "depth3d.h"
+#include "dp_sharp.h"
+#include "dp_still.h"
 
 #define LIB "/lib/libdisplayservice.so"
 #define OFF_GETFRAME 0x7928
@@ -124,8 +126,38 @@ _Static_assert(DQ_SIZE == WARP_MATS, "GDC grid");
 #include "depth_controls.h"
 static _Atomic int controls[DC_COUNT];
 static _Atomic int g_depth_bypass;
+static float g_mesh[2][WARP_MATS * 2];   /* lens-corrected vertex positions, x y */
+static int g_mesh_ok[2];
+/* The table (61x35 matrices, 0.4 ms per eye with depth) was rebuilt 120 times a second even
+ * with the head at rest. Keep the table on screen while the picture would move by less than
+ * WARP_SKIP_PX anywhere since the last one BUILT (so small steps cannot add up) and nothing
+ * else that goes into it has changed. */
+#define WARP_SKIP_PX 0.15
+static unsigned g_depth_gen;                 /* +1 for each latched depth map */
+static unsigned g_warp_built[2], g_warp_kept[2];
+static int warp_same(int e, const double T[9]) {
+    static double last[2][9];
+    static unsigned gen[2];
+    static int key[2] = {-1, -1};
+    int k = (depth_pair_valid ? 1 : 0) | (controls[DC_FILTER] << 1) | (g_depth_bypass ? 16 : 0) |
+            (g_mesh_ok[e] ? 32 : 0) | (controls[DC_BORDER] << 6);
+    int same = g_warp_reg[e] && k == key[e] && gen[e] == g_depth_gen;
+    for (int c = 0; same && c < 4; c++) {
+        double x = c & 1 ? 1920 : 0, y = c & 2 ? 1080 : 0;
+        double w0 = last[e][6]*x + last[e][7]*y + last[e][8], w1 = T[6]*x + T[7]*y + T[8];
+        if (!(w0 > 0.05 && w1 > 0.05)) { same = !memcmp(last[e], T, sizeof last[e]); break; }
+        double dx = (T[0]*x + T[1]*y + T[2])/w1 - (last[e][0]*x + last[e][1]*y + last[e][2])/w0;
+        double dy = (T[3]*x + T[4]*y + T[5])/w1 - (last[e][3]*x + last[e][4]*y + last[e][5])/w0;
+        same = fabs(dx) < WARP_SKIP_PX && fabs(dy) < WARP_SKIP_PX;
+    }
+    if (same) { g_warp_kept[e]++; return 1; }
+    memcpy(last[e], T, sizeof last[e]); key[e] = k; gen[e] = g_depth_gen;
+    g_warp_built[e]++;
+    return 0;
+}
 static void warp_apply_eye(int e, const double T[9]) {
     if (!g_warp_base[e] || g_warp_n < WARP_MATS * 9) return;
+    if (warp_same(e, T)) return;
     int nb = g_warp_reg[e] ? ((g_warp_buf[e] + 1) % WARP_RING) : 0;
     float *dst = g_warp_va[e][nb];
     if (!dst) return;
@@ -179,7 +211,9 @@ static void warp_apply_eye(int e, const double T[9]) {
         }
     }
     if (quality) {
-        for (int m=0; m<WARP_MATS; ++m)
+        if (g_mesh_ok[e])
+            depth_warp_mesh(table, g_mesh[e], depth_pair, e ? 1.f : -1.f, border);
+        else for (int m=0; m<WARP_MATS; ++m)
             depth_warp_plane(table + 9*m, depth_pair, m, e ? 1.f : -1.f, border);
     }
     if (g_mmz_flush) g_mmz_flush(g_warp_pa[e][nb], g_warp_va[e][nb], (uint32_t)(WARP_MATS * 9 * sizeof(float)));
@@ -208,6 +242,11 @@ static void warp_apply(const double T[2][9]) {
 #include "xreal_screen_az.h"
 #include "xreal_vis_drift.h"
 #include "xreal_frame.h"
+#include "dp_pos.h"
+#include "dp_wide.h"
+#include "dp_lying.h"
+#include "dp_center.h"
+#include <sys/prctl.h>
 
 /* Publish the latest live DP frame physical addresses into /dev/shm/xreal_dp_frame
  * so screenshot tools (xreal-cap) can read it via AR_MPI_SYS_Mmap without touching
@@ -281,19 +320,42 @@ static int g_follow = 1;
 static volatile int g_vr_cast = 0;
 static volatile uint32_t g_recenter_count = 0; /* user recenters (/tmp/pose_recenter), sent to the VR client */
 static pid_t g_phost = 0;
-static void phost_start(void) {
+/* While only the launcher menu is on screen (follow mode, not anchor) the menu is drawn
+ * head-locked and phost runs as a tap detector only (TAPONLY): no EKF, no 1 kHz pose
+ * queries. Leaving the menu restarts phost with full 3DoF (and recenters).
+ * touch /usrdata/opt/var/pose-menu-full to keep full 3DoF in the menu. */
+static int g_phost_taponly = 0;
+static volatile int g_pose_taponly = 0;
+static void phost_start(int taponly) {
     if (g_phost > 0) return;
-    unlink("/dev/shm/xreal_pose");
+    /* Keep the shm file: the launcher (temple taps) and xreal_als map it once and never
+     * reopen, so unlinking it here left them reading a deleted copy after every phost
+     * restart (taps lost after the first menu switch). Mark the old pose stale instead;
+     * the new phost continues the tap sequence. */
+    {
+        int fd = open("/dev/shm/xreal_pose", O_RDWR);
+        if (fd >= 0) {
+            struct xreal_pose_shm *o = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            close(fd);
+            if (o != MAP_FAILED) {
+                o->seq++; __sync_synchronize();
+                o->valid = 0; o->packets = 0;
+                __sync_synchronize(); o->seq++;
+                munmap((void *)o, 4096);
+            }
+        }
+    }
     pid_t pid = fork();
     if (pid == 0) {
         int fd = open("/tmp/posed.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); close(fd); }
         setenv("LIVE", "1", 1); setenv("POSED", "1", 1);
         setenv("PRED_MS", getenv("PRED_MS") ? getenv("PRED_MS") : "12", 1);
+        if (taponly) setenv("TAPONLY", "1", 1); else unsetenv("TAPONLY");
         execl("/usrdata/opt/phost/phost", "phost", "0", "1", (char *)NULL);
         _exit(127);
     }
-    if (pid > 0) { g_phost = pid; printf("3dof: phost started pid %d\n", (int)pid); }
+    if (pid > 0) { g_phost = pid; g_phost_taponly = taponly; printf("3dof: phost started pid %d%s\n", (int)pid, taponly ? " (taps only, menu)" : ""); }
 }
 static void phost_stop(void) {
     if (g_phost <= 0) return;
@@ -309,6 +371,11 @@ static void phost_stop(void) {
 static struct xreal_pose_shm *volatile g_pose_shm = NULL;
 static struct xreal_vis_drift_shm *volatile g_vis_drift_shm = NULL;
 static volatile int g_pose_recenter_req = 1;
+/* dp_6dof=1: the anchored screen also answers to the head's position (sixd). */
+static volatile int g_dp_6dof = 0;
+static struct xreal_pos_shm *volatile g_pos_shm = NULL;
+static struct pos_view g_pos_view;
+static double g_pos_k = 1.0;    /* distance to the screen now / Screen Distance */
 static volatile int g_anchor_lock = 0; /* 1 when /tmp/anchor_lock exists (e.g. keyboard open) */
 static volatile int g_static_dirty = 1;
 static double g_vsync_TT[2][9];
@@ -347,7 +414,13 @@ static int (*g_depth_munmap)(void *, uint32_t);
  * that makes the eyes diverge. */
 static volatile int g_dp_3d_depth = 0;
 static int g_s3d_cur = 0;   /* stereo layout baked into g_vsync_TT */
+static volatile int g_auto_center = 1;               /* 0 off, 1 soft, 2 fast: see dp_center.h */
+static volatile int g_lying_mode = 1;                /* see dp_lying.h */
+static volatile int g_dp_wide, g_dp_mini, g_night;   /* see dp_wide.h */
+static int g_wide_cur, g_mini_cur;                   /* what the warp table on screen was built for */
+static int wide_now(void) { return !g_app && wide_is(g_dp_wide, g_dims[0], g_dims[1]); }
 static int stereo_now(void) {
+    if (wide_now()) return 0;
     if (!g_app && g_dims[0] >= 3000 && g_dims[1] >= 360) return 3; /* Full-SBS (3840x1080 -> 2x1920x1080) */
     return (!g_app && g_dims[0] >= 640 && g_dims[1] >= 360) ? g_dp_3d : 0;
 }
@@ -357,7 +430,7 @@ static void compute_stereo_T(const double T[9], double TT[2][9]) {
     /* 2D: the screen distance moves the screen's stereo plane. 3D: the film's zero-parallax
      * plane stays at 4 m (the captured optics; where the eyes focus) so the film's own depth
      * does not fight the lens focus; Screen Distance then only changes the screen size. */
-    double d = (g_s3d_cur || depth_pair_valid) ? 0.0 : g_disp_sign * (80.06 / g_dist_m - 80.06 / 4.0);
+    double d = (g_s3d_cur || depth_pair_valid) ? 0.0 : g_disp_sign * (80.06 / (g_dist_m * g_pos_k) - 80.06 / 4.0);
     double hit = g_s3d_cur ? g_dp_3d_depth / 2.0 : 0.0;
     for (int e = 0; e < 2; e++) {
         /* content right for the left eye: source x - d; depth > 0 moves the left eye's
@@ -405,15 +478,22 @@ static void vsync_pose_update(int eye) {
     {
         int s = stereo_now();
         if (s != g_s3d_cur) { g_s3d_cur = s; g_static_dirty = 1; }
+        int wd = wide_now(), mi = !g_app && !wd && g_dp_active_display ? g_dp_mini : 0;
+        if (wd != g_wide_cur) { g_wide_cur = wd; g_static_dirty = 1; if (wd) g_pose_recenter_req = 1; }
+        if (mi != g_mini_cur) { if (!mi) g_pose_recenter_req = 1; g_mini_cur = mi; g_static_dirty = 1; }
     }
     if (eye == 0 && depth_latch()) {
         g_static_dirty = 1;
+        g_depth_gen++;
         if (depth_pair_valid) depth_applied++;
     }
-    if (!g_follow || g_vr_cast) {
+    /* tables are built for a 1920x1080 source: shift to the middle of a larger one */
+    double wide_dx = g_wide_cur ? g_dims[0] / 2.0 - 960 : 0, wide_dy = g_wide_cur ? g_dims[1] / 2.0 - 540 : 0;
+    if (!g_follow || g_vr_cast || g_pose_taponly || g_mini_cur) {
         if (g_static_dirty) {
             double T[9];
-            build_T(NULL, T);
+            if (g_mini_cur) mini_T(g_mini_cur, T); else build_T(NULL, T);
+            T[2] += wide_dx; T[5] += wide_dy;
             compute_stereo_T(T, g_vsync_TT);
             g_vsync_TT_valid = 1;
             g_static_dirty = 0;
@@ -442,7 +522,8 @@ static void vsync_pose_update(int eye) {
         static double anchor_prev_R[9];
         static int anchor_have_prev = 0;
         static double anchor_still_s = 0.0;
-        static int anchor_recentering = 0;
+        static struct center cen;
+        double glide_f = 0;                 /* part of the way an automatic glide covers in this frame */
 
         /* Estimate smoothed angular velocity (rad/s) for latency prediction */
         if (prev_mono > 0 && mono_ns > prev_mono) {
@@ -584,16 +665,18 @@ static void vsync_pose_update(int eye) {
                 R[i * 3 + 2] = -ms * y + mc * z;
             }
         }
+        int pos_recenter = !have_ref || g_pose_recenter_req;
         if (!have_ref || g_pose_recenter_req) {
             memcpy(Rref, R, sizeof R);
             have_ref = 1;
             last_slerp_t = 0;
             anchor_still_s = 0.0;
-            anchor_recentering = 0;
+            center_reset(&cen);
             g_pose_recenter_req = 0;
         }
-        /* In Anchor mode: auto-recenter smoothly if the user looks > 40 deg to the side or > 25 deg up/down and
-         * holds it for 2.5 s (a glance at a phone or the keyboard must not move the screen).
+        /* In Anchor mode the screen centres itself (auto_center, dp_center.h): a rest off the screen
+         * starts a soft glide, the sooner the further away; a look into a corner of the screen or a glance at
+         * a phone or the keyboard must not move it; smaller offsets are taken back unnoticed.
          * Disabled while g_anchor_lock is active (e.g. on-screen keyboard). */
         if (g_follow == 2 && !g_anchor_lock) {
             struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -605,8 +688,6 @@ static void vsync_pose_update(int eye) {
             double Rrt[9], D[9];
             for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) Rrt[i * 3 + j] = Rref[j * 3 + i];
             mul3(Rrt, R, D);
-            double c = (D[0] + D[4] + D[8] - 1.0) * 0.5; if (c > 1) c = 1; if (c < -1) c = -1;
-            double ang_ref = acos(c);
             /* Decompose gaze offset in display frame (Mt = P*D*P^T for conv&4, else D). The total
              * angle is not a trigger: it counts head roll, which does not move the gaze. */
             double gx = (g_conv & 4) ? -D[1] : D[2];
@@ -614,14 +695,34 @@ static void vsync_pose_update(int eye) {
             double gz = (g_conv & 4) ?  D[4] : D[8];
             double ang_h = (gz > 0.001) ? atan2(fabs(gx), gz) : 1.57;
             double ang_v = (gz > 0.001) ? atan2(fabs(gy), gz) : 1.57;
-            int out_of_view = (gz <= 0.15) || (ang_h > 40.0 * M_PI / 180) || (ang_v > 25.0 * M_PI / 180);
+            double hold = 0; int out_of_view = 0;
+            static struct lying lie;
+            if (g_lying_mode) {
+                struct xreal_pos_shm *ps = g_pos_shm;       /* one aligned float: no seqlock needed */
+                int yk = ps && g_dp_6dof && ps->valid && now - ps->mono_ns * 1e-9 < 0.2;
+                if (lying_step(&lie, R[4], R[3], yk ? ps->p[1] : 0, yk, yk ? ps->epoch : 0, dt)) {
+                    printf("3dof: %s\n", lie.on ? "lying down" : "sitting up");
+                    center_glide_start(&cen, R, Rref, 2.0); anchor_still_s = 0; anchor_have_prev = 0;
+                }
+            } else lie.on = 0;
+            if (lie.on && gz > 0.15) {
+                double up = (g_conv & 4) ? D[7] : -D[5];
+                hold = lying_hold(ang_h, atan2(up, gz), g_wide_cur ? wide_dx / g_f : 0, g_wide_cur ? wide_dy / g_f : 0);
+                out_of_view = hold > 0;
+            }
+            int ac = g_auto_center;
+            const struct center_cfg *cc = &k_center[ac == 2];
+            if (!lie.on) {
+                hold = ac ? center_hold_gaze(cc, gx, gy, gz, (960 + wide_dx) * g_zoom / g_f, (540 + wide_dy) * g_zoom / g_f) : 0;
+                out_of_view = hold > 0;
+            }
 
-            if (!anchor_recentering) {
+            if (!cen.gliding) {
                 if (out_of_view) {
                     if (anchor_still_s == 0.0 || !anchor_have_prev) {
                         memcpy(anchor_prev_R, R, sizeof R);
                         anchor_have_prev = 1;
-                        anchor_still_s = dt;
+                        anchor_still_s = dt / hold;       /* share of the wait: seconds in a corner count little further out */
                     } else {
                         /* Angle from the start of the hold (ignores micro-jitter / gyro noise) */
                         double Rpt[9], Dp[9];
@@ -629,10 +730,10 @@ static void vsync_pose_update(int eye) {
                         mul3(Rpt, R, Dp);
                         double cp = (Dp[0] + Dp[4] + Dp[8] - 1.0) * 0.5; if (cp > 1) cp = 1; if (cp < -1) cp = -1;
                         double drift = acos(cp);
-                        if (drift < 0.12) { /* head stays within +/- 7 deg cone */
-                            anchor_still_s += dt;
-                            if (anchor_still_s >= 2.5) {
-                                anchor_recentering = 1;
+                        if (drift < (hold <= cc->far_hold ? 0.26 : 0.12)) { /* 7 deg cone; 15 deg when the screen is out of sight anyway */
+                            anchor_still_s += dt / hold;
+                            if (anchor_still_s >= 1) {
+                                center_glide_start(&cen, R, Rref, lie.on ? 2.0 : cc->glide);
                                 anchor_still_s = 0.0;
                                 anchor_have_prev = 0;
                                 printf("3dof: anchor auto-recenter (H=%.0f V=%.0f deg)\n",
@@ -649,28 +750,9 @@ static void vsync_pose_update(int eye) {
                     anchor_have_prev = 0;
                 }
             }
-            if (anchor_recentering) {
-                if (ang_ref < 0.01) {
-                    memcpy(Rref, R, sizeof R);
-                    anchor_recentering = 0;
-                    anchor_still_s = 0.0;
-                    anchor_have_prev = 0;
-                } else {
-                    double a = 1.0 - exp(-dt / 0.16); /* smooth ~0.5 s glide */
-                    double ax = D[7] - D[5], ay = D[2] - D[6], az = D[3] - D[1], n2 = sqrt(ax * ax + ay * ay + az * az);
-                    if (n2 > 1e-9) {
-                        ax /= n2; ay /= n2; az /= n2;
-                        double t = ang_ref * a, ct = cos(t), st = sin(t), vt = 1 - ct;
-                        double S[9] = {ct + ax * ax * vt, ax * ay * vt - az * st, ax * az * vt + ay * st,
-                                       ay * ax * vt + az * st, ct + ay * ay * vt, ay * az * vt - ax * st,
-                                       az * ax * vt - ay * st, az * ay * vt + ax * st, ct + az * az * vt};
-                        double nr[9]; mul3(Rref, S, nr); memcpy(Rref, nr, sizeof nr);
-                    } else {
-                        memcpy(Rref, R, sizeof R);
-                        anchor_recentering = 0;
-                    }
-                }
-            }
+            if (cen.gliding) glide_f = center_glide(&cen, R, Rref, dt);
+            else if (ac && !lie.on && !g_wide_cur && !out_of_view) center_drift(&cen, cc, R, Rref, dt);
+            else cen.have = 0;
         }
         if (g_follow == 1 && !g_anchor_lock && g_tau > 0) {
             struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -723,6 +805,25 @@ static void vsync_pose_update(int eye) {
                 MAP(cx, cy, p0); MAP(cx + e, cy, px); MAP(cx, cy + e, py);
                 double a = atan2(px[1] - p0[1], px[0] - p0[0]);
                 if (g_conv & 16) a = 0; else if (g_conv & 32) a = -a;
+                if (g_wide_cur) wide_bend(cx, cy, g_f / g_zoom, wide_dy > 0, &p0[0], &p0[1]);
+                {   /* head position: where the gaze meets the screen, and how close it is */
+                    struct xreal_pos_shm *ps = g_pos_shm; float pp[3] = {0}; uint32_t ep = 0, a1, a2; int pok = 0, pt = 0;
+                    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+                    uint64_t nn = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec, pm = 0;
+                    static uint64_t pn;
+                    if (ps && g_dp_6dof && g_follow == 2) {
+                        do { a1 = ps->seq; __sync_synchronize(); pok = ps->valid; ep = ps->epoch; pm = ps->mono_ns; for (int i = 0; i < 3; i++) pp[i] = ps->p[i]; __sync_synchronize(); a2 = ps->seq; } while ((a1 != a2 || (a1 & 1)) && ++pt < 4);
+                        if (pt >= 4) { pok = g_pos_view.have; for (int i = 0; i < 3; i++) pp[i] = (float)(g_pos_view.ref[i] + g_pos_view.e[i]); ep = g_pos_view.epoch; pm = nn; }
+                        if (nn > pm && nn - pm > 200000000ull) pok = 0;     /* sixd is gone */
+                    }
+                    if (glide_f > 0 && g_pos_view.have) {   /* the middle of the head's position comes along, softly too */
+                        double k = glide_f < 0.05 ? glide_f : 0.05;
+                        for (int i = 0; i < 3; i++) g_pos_view.ref[i] += (pp[i] - g_pos_view.ref[i]) * k;
+                    }
+                    pos_view_step(&g_pos_view, pp, pok, ep, pos_recenter, pn ? (double)(nn - pn) * 1e-9 : 0);
+                    pn = nn;
+                    g_pos_k = pos_parallax(g_pos_view.e, Rref, g_dist_m, 1.0 / g_zoom, g_f, cx, cy, &p0[0], &p0[1]);
+                }
                 double c = cos(a), sn = sin(a);
                 double ltarget = g_dp_active_display ? g_loupe_target : 1.0;
                 g_loupe_cur += (ltarget - g_loupe_cur) * 0.14;
@@ -730,7 +831,7 @@ static void vsync_pose_update(int eye) {
                 double eff_zoom = g_zoom * g_loupe_cur;
                 if (eff_zoom < 0.25) eff_zoom = 0.25;
                 if (eff_zoom > 4.0) eff_zoom = 4.0;
-                double iz = 1.0 / eff_zoom;
+                double iz = g_pos_k / eff_zoom;
                 double tx = p0[0] - iz * (c * cx - sn * cy);
                 double ty = p0[1] - iz * (sn * cx + c * cy);
                 /* 1-Euro adaptive filter on (tx, ty): eliminates micro-jitter / display shimmer
@@ -772,8 +873,8 @@ static void vsync_pose_update(int eye) {
                 } else {
                     have_snap = 0;
                 }
-                T[0] = iz * c; T[1] = -iz * sn; T[2] = tx;
-                T[3] = iz * sn; T[4] = iz * c;  T[5] = ty;
+                T[0] = iz * c; T[1] = -iz * sn; T[2] = tx + wide_dx;
+                T[3] = iz * sn; T[4] = iz * c;  T[5] = ty + wide_dy;
                 T[6] = 0; T[7] = 0; T[8] = 1;
                 (void)py;
             }
@@ -846,6 +947,10 @@ static void hdr_maps_clear(void) {
     pthread_mutex_unlock(&g_hdr_map_lock);
 }
 
+static volatile int g_pixel_shift;  /* pixel_shift=1: move the OLED scan window against burn-in */
+static volatile unsigned g_shift_req;   /* counts the shifts asked for by dp_still_feed */
+static volatile int g_dp_active_display;
+
 static void *hdr_scene_thread(void *arg) {
     (void)arg;
     float lin[256];
@@ -853,8 +958,12 @@ static void *hdr_scene_thread(void *arg) {
     float gain = 1.0f, last_apl = 0;
     int64_t log_ms = 0;
     for (;;) {
-        if (!g_hdr_want || !g_have_frame) { gain = 1.0f; g_hdr_scene_duty = 0; usleep(500000); continue; }
-        usleep(250000);
+        int hdr = g_hdr_want;
+        if (!hdr) { gain = 1.0f; g_hdr_scene_duty = 0; }
+        if (!g_have_frame || (!hdr && !(g_pixel_shift && g_dp_active_display))) { usleep(500000); continue; }
+        usleep(hdr ? 250000 : 1000000);   /* without HDR only the still-picture check needs it */
+        static struct dp_still still;
+        static uint8_t grid[STILL_N];
         enum { GX = 64, GY = 36 };
         int hist[64] = {0}, nbright = 0, nsat = 0;
         double sum = 0;
@@ -892,6 +1001,7 @@ static void *hdr_scene_thread(void *arg) {
             for (int gx = 0; gx < GX; gx++) {
                 int xx = (w * (2 * gx + 1)) / (2 * GX);
                 uint8_t v = row[xx];
+                grid[gy * GX + gx] = v;
                 sum += lin[v];
                 hist[v >> 2]++;
                 if (v >= 191) nbright++;   /* >= 80 % of the video range: a highlight */
@@ -906,6 +1016,8 @@ static void *hdr_scene_thread(void *arg) {
             }
         }
         pthread_mutex_unlock(&g_hdr_map_lock);
+        if (g_pixel_shift && dp_still_feed(&still, grid, now_ms_dp())) g_shift_req++;
+        if (!hdr) continue;
         float satf = (float)nsat / (GX * GY);
         float apl = (float)(sum / (GX * GY));
         int top = GX * GY / 100, acc = 0, b = 63;   /* 99th percentile */
@@ -989,6 +1101,39 @@ static void *ct_baseline_log_thread(void *lib) {
     return NULL;
 }
 
+/* sixd lifecycle. It holds the gray camera: SIGTERM only, a killed client stays in
+ * media_service until reboot. */
+static pid_t g_sixd = 0;
+static void sixd_tick(int want) {
+    static double next_t, term_t; static int fails;
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); double t = ts.tv_sec + ts.tv_nsec * 1e-9;
+    if (g_sixd > 0) {
+        int st;
+        if (waitpid(g_sixd, &st, WNOHANG) == g_sixd) {
+            int rc = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+            printf("6dof: sixd ended (%d)\n", rc);
+            g_sixd = 0; term_t = 0;
+            fails = rc ? fails + 1 : 0;
+            next_t = t + (rc == 5 ? 2 : fails > 3 ? 120 : 10);
+        } else if (!want && t - term_t > 5) { kill(g_sixd, SIGTERM); term_t = t; }
+        return;
+    }
+    if (!want) { fails = 0; next_t = 0; return; }
+    if (t < next_t || t < 60) return;                       /* CLOCK_MONOTONIC = uptime: not during boot */
+    if (access("/dev/shm/xreal_imu", F_OK) != 0) return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        int fd = open("/tmp/sixd.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); close(fd); }
+        for (int i = 3; i < 256; i++) close(i);
+        execl("/usrdata/opt/phost/sixd", "sixd", "0", "d", (char *)NULL);
+        _exit(127);
+    }
+    if (pid > 0) { g_sixd = pid; printf("6dof: sixd started pid %d\n", (int)pid); }
+}
+static volatile int g_dp_sharp;     /* dp_sharp=0..4, see dp_sharp.h */
+
 static void *pose_thread(void *arg) {
     (void)arg;
     struct xreal_pose_shm *sh = NULL;
@@ -996,17 +1141,31 @@ static void *pose_thread(void *arg) {
         usleep(40000); /* 25 Hz housekeeping: config, phost lifecycle, recenter flag, watchdog */
         if (!g_3dof) continue;
         if (g_phost > 0 && waitpid(g_phost, NULL, WNOHANG) == g_phost) { printf("3dof: phost died\n"); g_phost = 0; }
+        sixd_tick(g_dp_6dof && g_follow == 2 && !g_mini_cur && !g_vr_cast && g_phost > 0 && !g_phost_taponly && g_dp_active_display);
+        if (g_dp_6dof && !g_pos_shm) {
+            int pfd = open("/dev/shm/xreal_pos", O_RDONLY);
+            if (pfd >= 0) { void *pmap = mmap(0, 4096, PROT_READ, MAP_SHARED, pfd, 0); close(pfd); if (pmap != MAP_FAILED) g_pos_shm = pmap; }
+        }
         { /* follow speed from the launcher config, re-read every ~0.5 s */
             static unsigned tick; static time_t mt; static ino_t mino;
             if ((tick++ % 12) == 0) {
                 struct stat st;
+                {   /* flags that must not outlive a reboot: "0".."3" in /tmp */
+                    int v[2] = {0, 0};
+                    for (int k = 0; k < 2; k++) {
+                        FILE *ff = fopen(k ? "/tmp/dp_mini" : "/tmp/dp_wide", "r");
+                        if (ff) { if (fscanf(ff, "%d", &v[k]) != 1 || v[k] < 0 || v[k] > 3 - k) v[k] = 0; fclose(ff); }
+                    }
+                    if (v[0] != g_dp_wide) { g_dp_wide = v[0]; mt = 0; printf("dp: wide %d\n", v[0]); }
+                    if (v[1] != g_dp_mini) { g_dp_mini = v[1]; printf("dp: mini %d\n", v[1]); }
+                }
                 /* the launcher rewrites the file via rename: a new inode even within the same second */
                 if (!stat("/usrdata/xreal_launcher.conf", &st) && (st.st_mtime != mt || st.st_ino != mino)) {
                     mt = st.st_mtime; mino = st.st_ino;
                     FILE *cf = fopen("/usrdata/xreal_launcher.conf", "r");
                     if (cf) {
                         char l[128]; int mode = 1, prof = 0, hdr = 0, tone = 0; double tau = 1.2, dist = 400;
-                        int s3d = 0, s3swap = 0, s3m = 0, s3depth = 0;
+                        int s3d = 0, s3swap = 0, s3m = 0, s3depth = 0, sharp = 0, shift = 0, six = 0, night = 0, lying = 1, acen = 1;
                         int dep3d = 0, depmodel = 0, depinv = 0;
                         int ctl[DC_COUNT];
                         for (int k=0;k<DC_COUNT;k++) ctl[k]=depth_ctl[k].def;
@@ -1030,7 +1189,20 @@ static void *pose_thread(void *arg) {
                             else if (!strncmp(l, "dp_profile=", 11)) prof = atoi(l + 11);
                             else if (!strncmp(l, "dp_hdr=", 7)) hdr = atoi(l + 7);
                             else if (!strncmp(l, "color_tone=", 11)) tone = atoi(l + 11);
+                            else if (!strncmp(l, "dp_sharp=", 9)) sharp = atoi(l + 9);
+                            else if (!strncmp(l, "pixel_shift=", 12)) shift = atoi(l + 12);
+                            else if (!strncmp(l, "dp_6dof=", 8)) six = atoi(l + 8);
+                            else if (!strncmp(l, "night_filter=", 13)) night = atoi(l + 13);
+                            else if (!strncmp(l, "lying_mode=", 11)) lying = atoi(l + 11);
+                            else if (!strncmp(l, "auto_center=", 12)) acen = atoi(l + 12);
                         }
+                        g_dp_sharp = sharp > 0 && sharp < DP_SHARP_LEVELS ? sharp : 0;
+                        g_pixel_shift = shift == 1;
+                        g_lying_mode = lying != 0;
+                        if (acen < 0 || acen > 2) acen = 1;
+                        if (acen != g_auto_center) { g_auto_center = acen; printf("3dof: auto center %d\n", acen); }
+                        if ((six == 1) != g_dp_6dof) printf("6dof: %s\n", six == 1 ? "on" : "off");
+                        g_dp_6dof = six == 1;
                         if (s3d < 0 || s3d > 2) s3d = 0;
                         if (s3d != g_dp_3d || (s3swap != 0) != g_dp_3d_swap || (s3m == 1) != g_dp_3d_method)
                             printf("dp: 3d=%s swap=%d method=%s\n", s3d == 1 ? "SBS" : s3d == 2 ? "TB" : "off",
@@ -1054,6 +1226,8 @@ static void *pose_thread(void *arg) {
                         if (prof < 0 || prof > 5) prof = 0;
                         hdr = hdr ? 1 : 0;
                         if (tone < 0 || tone > 2) tone = 0;
+                        if (night < 0 || night >= NIGHT_LEVELS) night = 0;
+                        if (night != g_night) { g_night = night; g_dp_profile_dirty = 1; printf("dp: night filter %d\n", night); }
                         if (prof != g_dp_profile || hdr != g_dp_hdr || tone != g_color_tone) {
                             g_dp_profile = prof;
                             g_dp_hdr = hdr;
@@ -1068,7 +1242,7 @@ static void *pose_thread(void *arg) {
                         fclose(cf);
                         if (tau < 0.05) tau = 0.05; if (tau > 10) tau = 10;
                         g_tau = tau;
-                        int new_follow = (mode == 2) ? 2 : (mode ? 1 : 0);
+                        int new_follow = (mode == 2 || g_dp_wide) ? 2 : (mode ? 1 : 0);   /* the ends of a wide screen are reached by turning the head */
                         if (new_follow == 2 && g_follow != 2) g_pose_recenter_req = 1;
                         g_follow = new_follow;
                         g_static_dirty = 1;
@@ -1088,11 +1262,44 @@ static void *pose_thread(void *arg) {
             }
             continue;
         }
-        if (g_phost <= 0 && !getenv("NOPHOST")) {
-            if (sh) { g_pose_shm = NULL; usleep(20000); munmap((void *)sh, 4096); sh = NULL; }
-            g_pose_recenter_req = 1;
-            phost_start();
-            usleep(300000);
+        {   /* menu only on screen -> taps-only phost (see g_phost_taponly) */
+            static int menu_pid = -1, menu_is_launcher = 0;
+            int ap = g_app ? g_app_pid : 0;
+            if (ap != menu_pid) {
+                menu_pid = ap; menu_is_launcher = 0;
+                if (ap > 0) {
+                    char cp[48], cm[32] = {0};
+                    snprintf(cp, sizeof cp, "/proc/%d/comm", ap);
+                    FILE *cf = fopen(cp, "r");
+                    if (cf) { if (fgets(cm, sizeof cm, cf)) menu_is_launcher = !strncmp(cm, "xreal_launcher", 14); fclose(cf); }
+                }
+            }
+            /* Boot exactly as before: no IMU restart in the first 60 s of uptime (the
+             * vendor IMU driver wedges when reconfigured during boot, see sensors-follow.sh
+             * BOOT_GRACE, and a phone host may drop the USB link under extra boot load). */
+            static int boot_grace = 1;
+            if (boot_grace) {
+                double up = 0;
+                FILE *uf = fopen("/proc/uptime", "r");
+                if (uf) { if (fscanf(uf, "%lf", &up) != 1) up = 0; fclose(uf); }
+                if (up >= 60.0) boot_grace = 0;
+            }
+            int taponly = !boot_grace && menu_is_launcher && g_follow == 1 && !g_vr_cast &&
+                          access("/usrdata/opt/var/pose-menu-full", F_OK) != 0;
+            if (g_phost > 0 && g_phost_taponly != taponly) {
+                g_pose_shm = NULL;
+                usleep(20000);
+                phost_stop();
+                if (sh) { munmap((void *)sh, 4096); sh = NULL; }
+            }
+            if (taponly != g_pose_taponly) { g_pose_taponly = taponly; g_static_dirty = 1; }
+            if (g_phost <= 0 && !getenv("NOPHOST")) {
+                if (sh) { g_pose_shm = NULL; usleep(20000); munmap((void *)sh, 4096); sh = NULL; }
+                g_pose_recenter_req = 1;
+                phost_start(taponly);
+                usleep(300000);
+            }
+            if (taponly) continue;
         }
         if (!sh) {
             int fd = open("/dev/shm/xreal_pose", O_RDONLY);
@@ -1383,10 +1590,11 @@ static int vo_cb(int is_vo0, int event, void *info, int size) {
     uint32_t sw = sn.d[0], shh = sn.d[1];
     uint32_t pa_y = sn.pa[0], pa_u = sn.pa[1], pa_v = sn.pa[2];
     int s3d = g_s3d_cur;
-    int s_now = (!g_app && sn.d[0] >= 3000 && sn.d[1] >= 360) ? 3
+    int s_now = (!g_app && wide_is(g_dp_wide, sn.d[0], sn.d[1])) ? 0
+              : (!g_app && sn.d[0] >= 3000 && sn.d[1] >= 360) ? 3
               : (!g_app && sn.d[0] >= 640 && sn.d[1] >= 360) ? g_dp_3d : 0;
     if (s_now == 3) {
-        /* Full-SBS (3840x1080): always split into two 1920x1080 eyes (GDC max input width is 1920) */
+        /* Full-SBS (3840x1080): always split into two 1920x1080 eyes */
         int right = eye_is_right(eye);
         sw /= 2;
         if (right) { pa_y += sw; pa_u += sw / 2; pa_v += sw / 2; }
@@ -1407,6 +1615,7 @@ static int vo_cb(int is_vo0, int event, void *info, int size) {
         /* E-INK mode (profile 3): feed neutral 0x80 U/V plane -> pure 1920x1080 luma, 0% CPU, 0 text rainbow */
         pa_u = g_gray_uv_pa;
         pa_v = g_gray_uv_pa;
+        if (sw > 1920 || shh > 1080) { pa_u = sn.pa[1]; pa_v = sn.pa[2]; }   /* the neutral plane is 1024x540 */
     }
     w32(p, 0x44, pa_y); w32(p, 0x48, pa_u); w32(p, 0x4c, pa_v);
     w32(p, 0x08, sn.fmt);
@@ -1712,10 +1921,13 @@ static void *depth_thread(void *arg)
                 for (int i=0;i<DEPTH_TILE_N;i++) tile_tmp[i] = depth_profile(tile_tmp[i],lvl,filter);
             }
             if (filter) depth_stabilize(&history, tile_tmp, lvl,
-                                        depth_temporal_for_dt(controls[DC_TIME]*0.01f, dt_map), controls[DC_EDGE]*0.01f);
+                                        depth_temporal_for_dt(controls[DC_TIME]*0.01f, dt_map), 0.f);
             float gain = controls[DC_GAIN]*0.01f, plane = controls[DC_PLANE]*0.5f;
             for (int i=0;i<DEPTH_TILE_N;i++) tile_tmp[i] = depth_comfort(tile_tmp[i]*gain - plane);
-            if (filter) depth_limit(tile_tmp);
+            if (filter) {
+                depth_limit_near(tile_tmp);
+                depth_soften(tile_tmp, controls[DC_EDGE]*0.01f);
+            }
             depth_publish(tile_tmp);
             if (!report_us || started - report_us > 6000000) {
                 report_us = started; samples = reused = 0; prep_us = infer_us = forward_us = 0;
@@ -1788,6 +2000,40 @@ static void pool6_up(void) {
     printf("DP resumed: pool 6 recreated as %d\n", id);
 }
 
+/* Move the OLED scan window of both eyes by h,v pixels from the unit's own (calibrated) position.
+ * Straight to the panel driver: media_service accepts NRDisplaySetPixelOffset but does nothing
+ * with it (2026-12-24). The registers latch on a frame, an immediate read shows the old value. */
+static int oled_shift(int h, int v) {
+    static const char *const dev[2] = {"/dev/oled_ecx348_left", "/dev/oled_ecx348_right"};
+    static const char *const keep = "/tmp/oled-orbit-base";   /* survives a dpgdc restart, not a reboot */
+    static uint8_t base[4];
+    static int have;
+    int fd[2] = {open(dev[0], O_RDWR | O_CLOEXEC), open(dev[1], O_RDWR | O_CLOEXEC)}, rc = -1;
+    if (fd[0] < 0 || fd[1] < 0) goto out;
+    if (!have) {
+        FILE *f = fopen(keep, "rb");
+        have = f && fread(base, 1, 4, f) == 4;
+        if (f) fclose(f);
+        if (!have) {
+            for (int e = 0; e < 2; e++)
+                if (ioctl(fd[e], 0x80014f15UL, &base[e * 2]) || ioctl(fd[e], 0x80014f16UL, &base[e * 2 + 1])) goto out;
+            for (int i = 0; i < 4; i++) base[i] &= 63;
+            if (!(f = fopen(keep, "wb"))) goto out;
+            fwrite(base, 1, 4, f);
+            fclose(f);
+            have = 1;
+        }
+    }
+    rc = 0;
+    for (int e = 0; e < 2; e++) {
+        uint8_t x = (uint8_t)(base[e * 2] + h) & 63, y = (uint8_t)(base[e * 2 + 1] + v) & 63;
+        if (ioctl(fd[e], 0x40014f13UL, &x) || ioctl(fd[e], 0x40014f14UL, &y)) rc = -1;
+    }
+out:
+    for (int e = 0; e < 2; e++) if (fd[e] >= 0) close(fd[e]);
+    return rc;
+}
+
 int main(void) {
     /* The pose worker polls asynchronously. Load colour before the first frame. */
     FILE *startup = fopen("/usrdata/xreal_launcher.conf", "r");
@@ -1798,6 +2044,7 @@ int main(void) {
             if (sscanf(line, "color_tone=%d", &v) == 1 && v >= 0 && v <= 2) g_color_tone = v;
             if (sscanf(line, "dp_profile=%d", &v) == 1 && v >= 0 && v <= 5) g_dp_profile = v;
             if (sscanf(line, "dp_hdr=%d", &v) == 1) g_dp_hdr = v;
+            if (sscanf(line, "night_filter=%d", &v) == 1 && v >= 0 && v < NIGHT_LEVELS) g_night = v;
         }
         fclose(startup);
     }
@@ -1863,6 +2110,12 @@ int main(void) {
         }
         snprintf(n, sizeof(n), "mesh%d", e);
         uint64_t mesh = load_mmz(alloc, n);
+        if (mesh && g_last_va && g_last_sz >= (long)sizeof g_mesh[e]) {
+            memcpy(g_mesh[e], g_last_va, sizeof g_mesh[e]);
+            g_mesh_ok[e] = 1;
+            for (int i = 0; i < WARP_MATS * 2; i++)
+                if (!(fabsf(g_mesh[e][i]) < 8192.f)) g_mesh_ok[e] = 0;
+        }
         snprintf(n, sizeof(n), "weight%d", e);
         uint64_t weight = load_mmz(alloc, n);
         if (!warp || !mesh || !weight) return 5;
@@ -2034,6 +2287,9 @@ int main(void) {
         pthread_t ctb;
         if (pthread_create(&ctb, NULL, ct_baseline_log_thread, s_lib) == 0) pthread_detach(ctb);
     }
+    int (*set_filter)(int) = dlsym(lib, "NRDpSetDataFilterModeBsp");
+    int sharp_now = 0, shift_step = 0;
+    unsigned shift_done = 0;
     int screen_done = 0;
     int last_dp_live = -1;
 
@@ -2077,6 +2333,20 @@ int main(void) {
             }
         }
         if (g_app_gone) { g_app_gone = 0; if (paused) set_dummy(); }
+        /* Only on a change, and not before the first frames: the service keeps the mode and
+         * loads it again itself whenever dpisp restarts. */
+        if (g_dp_sharp != sharp_now && (paused || frames > 5)) {
+            sharp_now = g_dp_sharp;
+            printf("dp: sharpness %d -> filter mode %d\n", sharp_now, dp_sharp_apply(set_filter, sharp_now));
+        }
+        if (screen_done && (g_pixel_shift ? g_shift_req != shift_done : shift_step != 0)) {
+            /* one pixel round a 2x2 square, both eyes alike (stereo); off = back to the start */
+            static const int8_t sq[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+            shift_done = g_shift_req;
+            shift_step = g_pixel_shift ? (shift_step + 1) % 4 : 0;
+            int rc = oled_shift(sq[shift_step][0], sq[shift_step][1]);
+            printf("dp: pixel shift step %d rc=%d\n", shift_step, rc);
+        }
         {   /* Hardware display profile: colour temperature per profile, factory duty/gamma,
              * HDR Boost = extra OLED emission duty only while a video app is on screen and the
              * room is not dark (in the dark it only costs battery and crushes nothing useful). */
@@ -2167,6 +2437,7 @@ int main(void) {
                     ct1 += k_tone_dx[t];
                     ct2 += k_tone_dy[t];
                 }
+                night_ct(g_night, &ct1, &ct2);
                 if (set_duty) (void)set_duty(duty_v);
                 if (set_ct) {
                     /* The offsets are RELATIVE to the per-eye factory white point; the old code applied
@@ -2272,6 +2543,8 @@ int main(void) {
                    eye_skips[0], eye_skips[1]);
             previous[0] = left; previous[1] = right;
             if (g_depth3d) printf("depth3d: maps latched=%u follow=%d\n", depth_applied, g_follow);
+            { static unsigned b0, k0; unsigned b = g_warp_built[0] + g_warp_built[1], k = g_warp_kept[0] + g_warp_kept[1];
+              if (b != b0 || k != k0) printf("warp: %u tables built, %u kept\n", b - b0, k - k0); b0 = b; k0 = k; }
             if (g_eoff_n)
                 printf("eyesync: eye0->eye1 cb offset min/avg/max %lld/%lld/%lld us, shared %d own %d (window %lld us)\n",
                        (long long)g_eoff_min, (long long)(g_eoff_sum / g_eoff_n), (long long)g_eoff_max,

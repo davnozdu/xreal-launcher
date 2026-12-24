@@ -5,21 +5,29 @@
 #include <stdlib.h>
 #include "../src/audio/xreal_spatial.h"
 #include "../src/audio/screen_yaw.h"
-static void ears(int yaw, double *l, double *r) {
+/* Two bands, split far from the ~3.4 kHz crossover: below it the sound turns, above it both ears stay equal. */
+static void ears(int yaw, double lo[2], double hi[2]) {
   static struct xreal_spatial s; memset(&s, 0, sizeof s);
-  int32_t b[256]; unsigned seed = 1; *l = *r = 0;
+  int32_t b[256]; unsigned seed = 1; double s1[2][4] = {{0}}, d1[2][4] = {{0}}; lo[0] = lo[1] = hi[0] = hi[1] = 0;
   for (int k = 0; k < 200; k++) {
     for (int i = 0; i < 128; i++) { seed = seed*1664525u+1013904223u; b[2*i] = b[2*i+1] = (int32_t)seed / 8; }
     spatial_render(&s, b, 128, 2, yaw, 0);
-    if (k > 20) for (int i = 0; i < 128; i++) { *l += pow(b[2*i]/2147483648.0, 2); *r += pow(b[2*i+1]/2147483648.0, 2); }
+    for (int i = 0; i < 128; i++) for (int c = 0; c < 2; c++) {
+      double x = b[2*i+c]/2147483648.0, h = x;
+      for (int p = 0; p < 4; p++) x = s1[c][p] += 0.13*(x-s1[c][p]);                                  /* ~1 kHz */
+      for (int p = 0; p < 4; p++) { d1[c][p] += 0.65*(h-d1[c][p]); h -= d1[c][p]; }                   /* ~8 kHz */
+      if (k > 20) { lo[c] += x*x; hi[c] += h*h; }
+    }
   }
 }
 int main(void) {
-  double l, r;
+  double lo[2], hi[2];
   int a[] = {-90, -30, 0, 30, 90};
   for (int i = 0; i < 5; i++) {
-    ears(a[i], &l, &r); double d = 10*log10(r/l); printf("screen at %+d deg: right-left %+.1f dB\n", a[i], d);
-    if (a[i] > 0) assert(d > 2); else if (a[i] < 0) assert(d < -2); else assert(fabs(d) < 0.5);
+    ears(a[i], lo, hi); double d = 10*log10(lo[1]/lo[0]), h = 10*log10(hi[1]/hi[0]);
+    printf("screen at %+d deg: right-left %+.1f dB low, %+.1f dB high\n", a[i], d, h);
+    if (a[i] > 0) assert(d > 1); else if (a[i] < 0) assert(d < -1); else assert(fabs(d) < 0.5);
+    assert(fabs(h) < 1);
   }
   struct screen_yaw y = {0};
   assert(screen_yaw_next(&y, 1.0f, 1) == 1); assert(screen_yaw_next(&y, 2.0f, 1) == 1);

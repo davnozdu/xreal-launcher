@@ -27,10 +27,13 @@
  * swing the Anchor screen by degrees. A phost restart (new EKF) resets the estimate. */
 
 #include <dirent.h>
+#include "../dp/gray_lux.h"
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <math.h>
 #include <poll.h>
+#include <pthread.h>
+#include <stdarg.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -82,6 +85,7 @@ static int (*g_rel_frame)(void *) = NULL;
 static int (*pGetProp)(const char *, char *, const char *) = NULL;
 
 static volatile int g_stop_daemon = 0;
+static void slog(const char *fmt, ...);
 static volatile int g_done = 0;
 static int    g_target = -1;
 static double g_lux = 0.0, g_ym = 0.0, g_exp_ms = 0.0, g_gain_x = 0.0;
@@ -448,7 +452,7 @@ static int camera_is_plugged(void) {
  *   res 2  1280x720 30 fps: CF50-COMPRESSED tiles (flag ext[6]=1) whatever
  *          NRRgbCameraInitSetCompression says -> the pixels are NOT an image. Only the
  *          metadata (exp_ns, gain/256) is valid.
- *   res 9  2016x1512 ~12 fps: uncompressed planar YUV 4:2:2 (Y stride ext[15]); a real
+ *   res 9  2016x1512 ~12 fps: uncompressed planar 4:2:0, U/V at Y_end+8448/+779008 (Y stride ext[15]); a real
  *          image, but exp_ns/gain are 0 in this mode.
  * So light is measured in two stages:
  *   A) res 2, pixels ignored: wait until auto-exposure settles, lux = K / (exp*gain).
@@ -465,8 +469,62 @@ static int camera_is_plugged(void) {
 #define DARK_REUSE_NS  (75ull * 1000000000ull) /* stage B at most every 75 s when pinned */
 #define DRIFT_MIN_NS   (70ull * 1000000000ull) /* anti-drift picture at most every 70 s */
 
-enum { ST_META = 0, ST_IMAGE = 1 };
+enum { ST_META = 0, ST_IMAGE = 1, ST_PHOTO = 2, ST_STREAM = 3 };
+
+/* ---- общий кадровый буфер для жестов/трекинга (единственный владелец камеры — этот демон) ----
+ * Клиент (htd) просит "STREAM <res>", читает /dev/shm/xreal_camstream и не открывает камеру сам.
+ * НЕ /dev/shm/xreal_frame: это имя занято кадрами приложений для dpgdc (xreal_frame.h, "XRF1").
+ * Пока поток идёт, замер света камеру не трогает (отдаёт последний ответ), PHOTO поток
+ * останавливает и после снимка поднимает снова. */
+#define STREAM_SHM_PATH "/dev/shm/xreal_camstream"
+#define STREAM_SLOT_MAX (2064 * 1552 * 2)        /* Y+UV на слот: хватает на 2016x1512 */
+typedef struct {
+    volatile uint32_t seq;      /* чётный/нечётный = номер слота */
+    uint32_t w, h, stride, uv_stride, y_bytes, uv_bytes, fmt;
+    uint64_t ts_ms;
+} stream_hdr_t;
+#define STREAM_HDR_SIZE 4096
+#define STREAM_SHM_SIZE (STREAM_HDR_SIZE + 2 * STREAM_SLOT_MAX)
+static int      g_stream_on = 0;
+static uint32_t g_stream_res = 2;
+static int      g_stream_fd = -1;
+static uint8_t *g_stream_map = NULL;
+static uint32_t g_stream_seq = 0;
+
+static void stream_shm_open(void) {
+    if (g_stream_map) return;
+    g_stream_fd = open(STREAM_SHM_PATH, O_RDWR | O_CREAT, 0600);
+    if (g_stream_fd < 0) return;
+    if (ftruncate(g_stream_fd, STREAM_SHM_SIZE) != 0) { close(g_stream_fd); g_stream_fd = -1; return; }
+    void *m = mmap(NULL, STREAM_SHM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, g_stream_fd, 0);
+    if (m == MAP_FAILED) { close(g_stream_fd); g_stream_fd = -1; return; }
+    g_stream_map = (uint8_t *)m;
+    memset(g_stream_map, 0, STREAM_HDR_SIZE);
+}
+static void stream_publish(const uint8_t *y, int w, int h, int st, const uint8_t *uv, int ust) {
+    if (!g_stream_map) return;
+    size_t yb = (size_t)st * h, ub = (size_t)ust * (h / 2);
+    if (yb + ub > STREAM_SLOT_MAX || yb + ub == 0) return;
+    uint32_t slot = (g_stream_seq + 1) & 1u;
+    uint8_t *dst = g_stream_map + STREAM_HDR_SIZE + slot * STREAM_SLOT_MAX;
+    memcpy(dst, y, yb);
+    if (uv) memcpy(dst + yb, uv, ub); else memset(dst + yb, 128, ub);
+    stream_hdr_t *hd = (stream_hdr_t *)g_stream_map;
+    hd->w = (uint32_t)w; hd->h = (uint32_t)h; hd->stride = (uint32_t)st;
+    hd->uv_stride = (uint32_t)ust; hd->y_bytes = (uint32_t)yb; hd->uv_bytes = (uint32_t)ub;
+    hd->fmt = uv ? 1 : 0;   /* 1 = Y + UV плоскость, 0 = только Y (UV залит 128) */
+    static int logged;
+    if (!logged) { logged = 1; fprintf(stderr, "[als] stream frame %dx%d st=%d uv=%d\n", w, h, st, ust); }
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    hd->ts_ms = (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    __sync_synchronize();
+    g_stream_seq = slot;
+    hd->seq = slot + 1;          /* 1 или 2: нечётный/чётный номер слота */
+    __sync_synchronize();
+}
 static volatile int g_stage = ST_META;
+static const char *g_photo_path = NULL;
+static int g_photo_w = 0, g_photo_h = 0, g_photo_rc = -1;
 static int    g_st_frames = 0;
 static uint32_t g_last_exp_ns = 0, g_last_gain = 0;
 static int    g_stable = 0;
@@ -534,11 +592,290 @@ static void image_frame(const als_rgb_frame_t *info, const uint32_t *ext) {
     g_done = 1;
 }
 
+static inline uint8_t photo_clamp8(int v) { return v < 0 ? 0 : (v > 255 ? 255 : (uint8_t)v); }
+
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "stb_image_write.h"
+
+/* Fast path: firmware libjpeg-turbo 3.0.3 (NEON) straight from the I420 planes, no RGB pass.
+ * There is no hardware JPEG encoder on this firmware (no venc block in the kernel). The camera
+ * output is full-range BT.601 = JFIF, so the planes go in as they are. */
+static int tj_save_i420(const char *path, const uint8_t *y, const uint8_t *u, const uint8_t *v,
+                        int w, int h, int sy, int sc, int quality) {
+    static int tried;
+    static void *(*tinit)(int);
+    static int (*tset)(void *, int, int);
+    static int (*tplanes)(void *, const unsigned char *const *, int, const int *, int, unsigned char **, size_t *);
+    static void (*tfree)(void *);
+    static void (*tdestroy)(void *);
+    if (!tried) {
+        tried = 1;
+        void *lib = dlopen("libturbojpeg.so.0", RTLD_NOW);
+        if (!lib) lib = dlopen("/lib/libturbojpeg.so", RTLD_NOW);
+        if (lib) {
+            tinit    = (void *(*)(int))dlsym(lib, "tj3Init");
+            tset     = (int (*)(void *, int, int))dlsym(lib, "tj3Set");
+            tfree    = (void (*)(void *))dlsym(lib, "tj3Free");
+            tdestroy = (void (*)(void *))dlsym(lib, "tj3Destroy");
+            tplanes  = (int (*)(void *, const unsigned char *const *, int, const int *, int, unsigned char **, size_t *))
+                       dlsym(lib, "tj3CompressFromYUVPlanes8");
+            if (!tinit || !tset || !tfree || !tdestroy) tplanes = NULL;
+        }
+    }
+    if (!tplanes) return -1;
+    void *hd = tinit(0 /* TJINIT_COMPRESS */);
+    if (!hd) return -1;
+    int rc = -1;
+    if (tset(hd, 3 /* TJPARAM_QUALITY */, quality) == 0 && tset(hd, 4 /* TJPARAM_SUBSAMP */, 2 /* TJSAMP_420 */) == 0) {
+        const unsigned char *pl[3] = { y, u, v };
+        int st[3] = { sy, sc, sc };
+        unsigned char *jpg = NULL;
+        size_t jsz = 0;
+        if (tplanes(hd, pl, w, st, h, &jpg, &jsz) == 0 && jpg && jsz > 0) {
+            FILE *f = fopen(path, "wb");
+            if (f) {
+                rc = (fwrite(jpg, 1, jsz, f) == jsz) ? 0 : -1;
+                if (fclose(f) != 0) rc = -1;
+            }
+        }
+        if (jpg) tfree(jpg);
+    }
+    tdestroy(hd);
+    return rc;
+}
+
+static int save_yuv_jpeg(const char *path, const uint8_t *y, const uint8_t *u, const uint8_t *v,
+                         int w, int h, int sy, int sc, int subsamp, int quality) {
+    (void)subsamp;
+    if (tj_save_i420(path, y, u, v, w, h, sy, sc, quality) == 0) return 0;
+    uint8_t *rgb = (uint8_t *)malloc((size_t)w * (size_t)h * 3);
+    if (!rgb) return -1;
+    for (int j = 0; j < h; j++) {
+        const uint8_t *ry = y + (size_t)j * (size_t)sy;
+        const uint8_t *ru = u + (size_t)(j >> 1) * (size_t)sc;
+        const uint8_t *rv = v + (size_t)(j >> 1) * (size_t)sc;
+        uint8_t *dst = rgb + (size_t)j * (size_t)w * 3;
+        for (int i = 0; i < w; i++) {
+            int cx = i >> 1;
+            int c = (int)ry[i];
+            int d = (int)ru[cx] - 128;
+            int e = (int)rv[cx] - 128;
+            dst[i * 3 + 0] = photo_clamp8((256 * c + 359 * e + 128) >> 8);
+            dst[i * 3 + 1] = photo_clamp8((256 * c - 88 * d - 183 * e + 128) >> 8);
+            dst[i * 3 + 2] = photo_clamp8((256 * c + 454 * d + 128) >> 8);
+        }
+    }
+    int rc = stbi_write_jpg(path, w, h, 3, rgb, quality) ? 0 : -1;
+    free(rgb);
+    return rc;
+}
+
+static double g_photo_prev_y = -100.0;
+static int g_photo_y_stable = 0;
+
+static void photo_frame(const als_rgb_frame_t *info, const uint32_t *ext) {
+    if (ext && ext[6] != 0) return;
+    const uint8_t *y = (const uint8_t *)info->vir_addr;
+    uint32_t w = info->width, h = info->height;
+    uint32_t st = (ext && ext[15] >= w && ext[15] <= 8192) ? ext[15] : w;
+    if (!g_photo_path || w < 64 || h < 64) return;
+
+    /* Measure sparse mean luma to wait until ISP AE truly settles */
+    uint64_t ysum = 0;
+    uint32_t ycnt = 0;
+    for (uint32_t j = h / 8; j < h * 7 / 8; j += 16) {
+        const uint8_t *row = y + (size_t)j * st;
+        for (uint32_t i = w / 8; i < w * 7 / 8; i += 16) {
+            ysum += row[i];
+            ycnt++;
+        }
+    }
+    double mean_y = ycnt ? (double)ysum / (double)ycnt : 128.0;
+    g_st_frames++;
+    if (fabs(mean_y - g_photo_prev_y) < 3.0) g_photo_y_stable++;
+    else g_photo_y_stable = 0;
+    g_photo_prev_y = mean_y;
+
+    /* Require >= 6 frames and either 3 consecutive stable frames (and not clipped white) or >= 26 frames */
+    int settled = (g_st_frames >= 6 && g_photo_y_stable >= 2 && mean_y < 230.0);
+    if (!settled && g_st_frames < 26) return;
+    /* Artosyn ISP res 9 (2016x1512): planar 4:2:0 (CHN_ATTR_..._PLANAR_420), full-range Y.
+     * The planes are NOT contiguous: measured on raw dumps (3 frames, edge correlation with Y),
+     * U starts at Y_end + 8448 and V at Y_end + 779008, chroma stride 1008 (ext[16]/ext[17]).
+     * The second half of the 6 MB buffer is unused. Other sizes: plain I420 guess. */
+    uint32_t cs = (ext && ext[16] >= w / 2 && ext[16] <= 4096) ? ext[16] : (st >> 1);
+    size_t y_end = (size_t)st * h;
+    size_t u_off = y_end, v_off = y_end + (size_t)cs * (h / 2);
+    if (w == 2016 && h == 1512 && st == 2016 && cs == 1008) { u_off = y_end + 8448; v_off = y_end + 779008; }
+    /* 2880x2088 native-pixel crop (snstype 0x83, see photo_hires_set): measured the same way */
+    if (w == 2880 && h == 2088 && st == 2880 && cs == 1440) { u_off = y_end + 8192; v_off = y_end + 1520128; }
+    int has_uv = (info->data_size >= v_off + (size_t)cs * (h / 2));
+    const uint8_t *u = has_uv ? (y + u_off) : NULL;
+    const uint8_t *v = has_uv ? (y + v_off) : NULL;
+
+    size_t plen = strlen(g_photo_path);
+    /* Debug: "<path>.raw" dumps the whole buffer, "<path>.raw.txt" the frame header + ext[] */
+    if (plen >= 4 && strcmp(g_photo_path + plen - 4, ".raw") == 0) {
+        FILE *rf = fopen(g_photo_path, "wb");
+        if (rf) { fwrite(y, 1, info->data_size, rf); fclose(rf); }
+        char tp[300];
+        snprintf(tp, sizeof(tp), "%s.txt", g_photo_path);
+        FILE *tf = fopen(tp, "w");
+        if (tf) {
+            fprintf(tf, "w %u h %u stride %u size %u exp %u gain %u\n", w, h, info->stride,
+                    info->data_size, info->exp_ns, info->gain);
+            for (int k = 0; ext && k < 32; k++) fprintf(tf, "ext[%d] %u\n", k, ext[k]);
+            fclose(tf);
+        }
+        g_photo_w = (int)w; g_photo_h = (int)h; g_photo_rc = rf ? 0 : -1;
+        __sync_synchronize();
+        g_done = 1;
+        return;
+    }
+    if (has_uv && plen >= 4 && strcmp(g_photo_path + plen - 4, ".jpg") == 0) {
+        if (save_yuv_jpeg(g_photo_path, y, u, v, (int)w, (int)h, (int)st, (int)cs, 2 /* TJSAMP_420 */, 90) == 0) {
+            g_photo_w = (int)w; g_photo_h = (int)h; g_photo_rc = 0;
+            __sync_synchronize();
+            g_done = 1;
+            return;
+        }
+    }
+
+    int step = (w >= 1600) ? 2 : 1;
+    int ow = (int)(w / step), oh = (int)(h / step);
+    FILE *f = fopen(g_photo_path, "wb");
+    if (!f) { g_photo_rc = -1; g_done = 1; return; }
+    fprintf(f, "P6\n%d %d\n255\n", ow, oh);
+    uint8_t *row = (uint8_t *)malloc((size_t)ow * 3);
+    if (row) {
+        for (int j = 0; j < oh; j++) {
+            uint32_t sy = (uint32_t)(j * step);
+            uint32_t cy = sy >> 1;
+            for (int i = 0; i < ow; i++) {
+                uint32_t sx = (uint32_t)(i * step);
+                uint32_t cx = sx >> 1;
+                int c = (int)y[(size_t)sy * st + sx];
+                int d = has_uv ? ((int)u[(size_t)cy * cs + cx] - 128) : 0;
+                int e = has_uv ? ((int)v[(size_t)cy * cs + cx] - 128) : 0;
+                row[i * 3 + 0] = photo_clamp8((256 * c + 359 * e + 128) >> 8);
+                row[i * 3 + 1] = photo_clamp8((256 * c - 88 * d - 183 * e + 128) >> 8);
+                row[i * 3 + 2] = photo_clamp8((256 * c + 454 * d + 128) >> 8);
+            }
+            fwrite(row, 1, (size_t)ow * 3, f);
+        }
+        free(row);
+        g_photo_w = ow; g_photo_h = oh; g_photo_rc = 0;
+    }
+    fclose(f);
+    __sync_synchronize();
+    g_done = 1;
+}
+
+/* ---- 6 MP photo: native-pixel 2880x2088 crop instead of the 2x2-binned 2016x1512 ----
+ * media_service (libcamera_service) keeps an unordered_map STREAM_TYPE -> StreamAttr built at start
+ * from .rodata; res 9 = STREAM_TYPE 39 "pilot 2016x1512 photo" = {snstype 0x81, 1, 2, 2048, 1512, ...}.
+ * libstream_xreal already supports snstype 0x83 = 2880x2088 without binning (sensor ImgMode 10,
+ * crop_base_on_full_size) and the ISP pools fit it. find_stream_attr() is read at every stream start,
+ * so we flip the heap node of type 39 to {0x83, 2880, 2088} for one PHOTO and flip it back right after.
+ * Nothing on disk changes; a media_service restart simply rebuilds the original table.
+ * (12 MP is not possible: VB pool 2 blocks are 10.66 MB and resizing pools breaks media_service.) */
+static const uint32_t ATTR_BIN[6]   = {39, 0x81, 1, 2, 2048, 1512};
+static const uint32_t ATTR_HIRES[6] = {39, 0x83, 1, 2, 2880, 2088};
+static pid_t g_ms_pid = 0;
+static unsigned long g_ms_node = 0;
+
+static int pid_is_media_service(int pid) {
+    char p[64], comm[32];
+    snprintf(p, sizeof(p), "/proc/%d/comm", pid);
+    int fd = open(p, O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, comm, sizeof(comm) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    comm[n] = 0;
+    return strcmp(comm, "media_service\n") == 0;
+}
+
+static pid_t find_media_service(void) {
+    if (g_ms_pid && pid_is_media_service((int)g_ms_pid)) return g_ms_pid;
+    for (int pid = 2; pid < 32768; pid++)
+        if (pid_is_media_service(pid)) return (pid_t)pid;
+    return 0;
+}
+
+static int ms_node_matches(int memfd, unsigned long addr, const uint32_t *want) {
+    uint32_t cur[6];
+    if (pread(memfd, cur, sizeof(cur), (off_t)addr) != (ssize_t)sizeof(cur)) return 0;
+    return memcmp(cur, want, sizeof(cur)) == 0;
+}
+
+/* Scan the [heap] mapping of media_service for the type-39 node (either state). */
+static unsigned long ms_find_node(pid_t pid, int memfd) {
+    char p[64], line[256];
+    snprintf(p, sizeof(p), "/proc/%d/maps", (int)pid);
+    FILE *m = fopen(p, "r");
+    if (!m) return 0;
+    unsigned long found = 0;
+    while (!found && fgets(line, sizeof(line), m)) {
+        unsigned long lo, hi;
+        if (!strstr(line, "[heap]") || sscanf(line, "%lx-%lx", &lo, &hi) != 2) continue;
+        if (hi <= lo || hi - lo > (64ul << 20)) continue;
+        uint8_t *buf = (uint8_t *)malloc(hi - lo);
+        if (!buf) break;
+        ssize_t r = pread(memfd, buf, hi - lo, (off_t)lo);
+        for (ssize_t i = 0; r > 24 && i + 24 <= r; i += 8) {
+            if (!memcmp(buf + i, ATTR_BIN, 24) || !memcmp(buf + i, ATTR_HIRES, 24)) { found = lo + (unsigned long)i; break; }
+        }
+        free(buf);
+    }
+    fclose(m);
+    return found;
+}
+
+/* hires=1 -> 2880x2088 crop, 0 -> stock binned 2016x1512. Returns 0 when the node is in the wanted state. */
+static int photo_hires_set(int hires) {
+    const uint32_t *want = hires ? ATTR_HIRES : ATTR_BIN;
+    const uint32_t *other = hires ? ATTR_BIN : ATTR_HIRES;
+    pid_t pid = find_media_service();
+    if (!pid) return -1;
+    if (pid != g_ms_pid) { g_ms_pid = pid; g_ms_node = 0; }
+    char p[64];
+    snprintf(p, sizeof(p), "/proc/%d/mem", (int)pid);
+    int fd = open(p, O_RDWR);
+    if (fd < 0) return -1;
+    int rc = -1;
+    /* the cached address is only trusted after its content is verified */
+    if (g_ms_node && !ms_node_matches(fd, g_ms_node, want) && !ms_node_matches(fd, g_ms_node, other)) g_ms_node = 0;
+    if (!g_ms_node) g_ms_node = ms_find_node(pid, fd);
+    if (g_ms_node) {
+        if (ms_node_matches(fd, g_ms_node, want)) rc = 0;
+        else if (ms_node_matches(fd, g_ms_node, other) &&
+                 pwrite(fd, want, 24, (off_t)g_ms_node) == 24 && ms_node_matches(fd, g_ms_node, want)) rc = 0;
+    }
+    close(fd);
+    return rc;
+}
+
+static void stream_frame(const als_rgb_frame_t *info, const uint32_t *ext) {
+    int w = (int)info->width, h = (int)info->height;
+    /* как photo_frame/image_frame: ext[6]=1 — сжатые CF50-тайлы (не картинка), stride в ext[15] */
+    if (ext && ext[6] != 0) return;
+    int st = (ext && ext[15] >= (uint32_t)w && ext[15] <= 8192) ? (int)ext[15] : w;
+    const uint8_t *y = (const uint8_t *)info->vir_addr;
+    if (info->data_size && info->data_size < (size_t)st * h) return;
+    int ust = st / 2;
+    /* Только Y: у res 9 цветность planar 4:2:0 со смещениями (см. photo_frame), за Y_end лежит
+     * не UV-плоскость. Трекингу рук нужен серый кадр. */
+    stream_publish(y, w, h, st, NULL, ust);
+}
+
 static void on_frame(const als_rgb_frame_t *info, uint32_t arg1, uint64_t phy,
                      int flag, const void *ext, void *handle) {
     (void)arg1; (void)phy; (void)flag;
     if (!g_done && info && info->vir_addr) {
         if (g_stage == ST_META) meta_frame(info);
+        else if (g_stage == ST_PHOTO) photo_frame(info, (const uint32_t *)ext);
+        else if (g_stage == ST_STREAM) stream_frame(info, (const uint32_t *)ext);
         else image_frame(info, (const uint32_t *)ext);
     }
     if (g_rel_frame) g_rel_frame(handle);
@@ -576,22 +913,64 @@ static void cam_deinit(void) {
 
 /* One camera session: 0 ok, -1 failed/timeout, -2 no camera */
 static int run_stage(int stage, int res, int timeout_ms) {
-    if (!camera_is_plugged()) { cam_deinit(); return -2; }
+    if (!camera_is_plugged()) {
+        slog("[als] run_stage plugged=0 (stage=%d)", stage);
+        if (stage != ST_STREAM) { cam_deinit(); return -2; }
+    }
     g_stage = stage;
     g_done = 0;
     g_st_frames = 0;
     g_stable = 0;
+    g_photo_prev_y = -100.0;
+    g_photo_y_stable = 0;
     g_last_exp_ns = g_last_gain = 0;
     if (stage == ST_IMAGE) { g_cur_has_img = 0; g_cur_imu_ok = 0; g_cur_still = 0; }
     __sync_synchronize();
     int rc = cam_init(res);
-    if (rc != 0) return rc;
-    if (pStart() != 0) { cam_deinit(); return -1; }
-    for (int i = 0; i < timeout_ms / 20 && !g_done; i++) usleep(20000);
+    if (rc != 0) { slog("[als] cam_init(%d)=%d", res, rc); return rc; }
+    if (pStart() != 0) { slog("[als] pStart failed"); cam_deinit(); return -1; }
+    if (stage == ST_STREAM) {
+        slog("[als] stream running (plugged=%d)", camera_is_plugged());
+        while (g_stream_on && !g_stop_daemon) usleep(20000);
+        slog("[als] stream stopped");
+    } else {
+        for (int i = 0; i < timeout_ms / 20 && !g_done; i++) usleep(20000);
+    }
     pStop();
     cam_deinit(); /* always release rgbClientServer so other apps / restarts never hit ret:5 */
     __sync_synchronize();
     return g_done ? 0 : -1;
+}
+
+static char g_last_probe[128];
+static int  g_last_probe_len = 0;
+static pthread_t g_stream_th;
+static int g_stream_running = 0;
+
+static void *stream_thread(void *arg) {
+    (void)arg;
+    run_stage(ST_STREAM, (int)g_stream_res, 0);
+    g_stream_running = 0;
+    return NULL;
+}
+static void stream_stop(void) {
+    if (g_stream_running) { g_stream_on = 0; pthread_join(g_stream_th, NULL); g_stream_running = 0; }
+}
+static void slog(const char *fmt, ...) {
+    FILE *f = fopen("/usrdata/opt/var/als_stream.log", "a");
+    if (!f) return;
+    va_list ap; va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
+    fputc('\n', f); fclose(f);
+}
+static void stream_start(uint32_t res) {
+    stream_stop();
+    stream_shm_open();
+    if (!g_stream_map) return;
+    g_stream_res = res;
+    g_stream_on = 1;
+    slog("[als] stream_start res=%u", res);
+    if (pthread_create(&g_stream_th, NULL, stream_thread, NULL) == 0) g_stream_running = 1;
+    else g_stream_on = 0;
 }
 
 static int target_for_lux(double lux) {
@@ -691,6 +1070,43 @@ static int do_probe(char *out, size_t out_sz, int daemon) {
                     g_target, g_lux, g_ym, g_exp_ms, g_gain_x);
 }
 
+/* sixd (head position) keeps the camera for hours, so the last probe is no answer there:
+ * it publishes the light level of its own frames. 0 = no fresh value. */
+static int gray_probe(char *out, size_t out_sz) {
+    static struct gray_lux *g;
+    if (!g) {
+        int fd = open("/dev/shm/xreal_graylux", O_RDONLY);
+        if (fd < 0) return 0;
+        void *m = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+        close(fd);
+        if (m == MAP_FAILED) return 0;
+        g = m;
+    }
+    uint64_t at = g->mono_ns, now = mono_now_ns();
+    double lux = g->lux;
+    if (g->magic != GRAY_LUX_MAGIC || (now > at && now - at > 3000000000ull) || !(lux > 0.0)) return 0;
+    g_lux = lux;
+    g_target = target_for_lux(lux);
+    return snprintf(out, out_sz, "ALS %d %.3f %.1f %.2f %.2f\n", g_target, g_lux, (double)g->mean, (double)g->exp_ms, (double)g->gain);
+}
+
+static int htd_active(void) {
+    FILE *f = fopen("/usrdata/opt/var/htd.pid", "r");
+    if (!f) return 0;
+    int pid = 0;
+    int ok = (fscanf(f, "%d", &pid) == 1 && pid > 1);
+    fclose(f);
+    if (!ok) return 0;
+    char p[64];
+    snprintf(p, sizeof(p), "/proc/%d/comm", pid);
+    FILE *cf = fopen(p, "r");
+    if (!cf) return 0;
+    char comm[32] = "";
+    int match = (fgets(comm, sizeof(comm), cf) != NULL && strncmp(comm, "htd_host", 8) == 0);
+    fclose(cf);
+    return match;
+}
+
 static int run_daemon(void) {
     signal(SIGPIPE, SIG_IGN);
     signal(SIGTERM, on_sig);
@@ -710,6 +1126,8 @@ static int run_daemon(void) {
     }
 
     init_drift_shm();
+    /* a previous instance may have died with the photo stream flipped to 2880x2088 */
+    (void)photo_hires_set(0);
 
     while (!g_stop_daemon) {
         struct pollfd pf = {.fd = sfd, .events = POLLIN};
@@ -717,8 +1135,85 @@ static int run_daemon(void) {
         if (r <= 0) continue;
         int cfd = accept(sfd, NULL, NULL);
         if (cfd < 0) continue;
+        /* Backwards-compatible command peek (25 ms):
+         *   - no input -> legacy ALS probe
+         *   - "PHOTO <path>\n" -> serialized color capture via the same camera owner */
+        char req[256];
+        int is_photo = 0;
+        int resume_stream = 0;
+        struct pollfd cpf = {.fd = cfd, .events = POLLIN};
+        int photo_res = 9;
+        if (poll(&cpf, 1, 25) > 0 && (cpf.revents & POLLIN)) {
+            ssize_t rn = read(cfd, req, sizeof(req) - 1);
+            /* Debug: "PHOTOR <res> <path>" captures with another resolution mode */
+            if (rn > 8 && strncmp(req, "PHOTOR ", 7) == 0) {
+                req[rn] = 0;
+                char *sp = NULL;
+                photo_res = (int)strtol(req + 7, &sp, 10);
+                if (sp && *sp == ' ') {
+                    memmove(req, "PHOTO", 5);
+                    memmove(req + 5, sp, strlen(sp) + 1);
+                    rn = (ssize_t)strlen(req);
+                }
+            }
+            if (rn >= 7 && strncmp(req, "STREAM ", 7) == 0) {
+                req[rn] = 0;
+                int res = atoi(req + 7);
+                stream_start((uint32_t)(res >= 0 ? res : 2));
+                char r2[64];
+                int l2 = snprintf(r2, sizeof(r2), "OK STREAM %d\n", res);
+                if (l2 > 0) (void)!write(cfd, r2, (size_t)l2);
+                close(cfd);
+                continue;
+            }
+            if (rn >= 9 && strncmp(req, "STREAMSTOP", 10) == 0) {
+                stream_stop();
+                (void)!write(cfd, "OK STOP\n", 8);
+                close(cfd);
+                continue;
+            }
+            if (rn > 6 && strncmp(req, "PHOTO ", 6) == 0) {
+                resume_stream = g_stream_running;
+                stream_stop();   /* один владелец камеры: фото важнее потока */
+                req[rn] = 0;
+                char *nl = strpbrk(req + 6, "\r\n");
+                if (nl) *nl = 0;
+                g_photo_path = req + 6;
+                g_photo_rc = -1; g_photo_w = 0; g_photo_h = 0;
+                is_photo = 1;
+            }
+        }
         char resp[128];
-        int len = do_probe(resp, sizeof(resp), 1);
+        int len = 0;
+        if (is_photo) {
+            /* Brief res-2 AE warmup (~0.35s) settles ISP exposure before capturing full-res res-9 */
+            (void)run_stage(ST_META, 2, 1000);
+            /* res 9 photos use the 2880x2088 native crop when media_service can be patched;
+             * otherwise (or for PHOTOR debug modes) the stock stream is used. Always restored. */
+            /* OFF by default: on 2026-12-08 the 5th 2880x2088 capture crashed media_service
+             * (stream_control0 NULL write, display dead). Opt-in for experiments only. */
+            int hires = (photo_res == 9 && access("/usrdata/opt/var/als_photo_hires", F_OK) == 0 &&
+                         photo_hires_set(1) == 0);
+            int rc = run_stage(ST_PHOTO, photo_res, hires ? 8000 : (photo_res == 9 ? 3200 : 6000));
+            if (hires && photo_hires_set(0) != 0) photo_hires_set(0); /* one retry, never leave it flipped */
+            if (rc == 0 && g_photo_rc == 0)
+                len = snprintf(resp, sizeof(resp), "OK %d %d\n", g_photo_w, g_photo_h);
+            else
+                len = snprintf(resp, sizeof(resp), "ERR %d\n", rc);
+            g_photo_path = NULL;
+            if (resume_stream) stream_start(g_stream_res);
+        } else if (g_stream_running || htd_active()) {
+            /* камера занята потоком (или htd_host на libgrayscale_camera): не трогаем IMX681,
+             * чтобы не сбивать экспозицию и FPS трекинга. Отдаём последний замер. */
+            len = gray_probe(resp, sizeof(resp));
+            if (len <= 0) len = g_last_probe_len > 0 ? snprintf(resp, sizeof(resp), "%s", g_last_probe)
+                                       : snprintf(resp, sizeof(resp), "ERR busy\n");
+        } else {
+            len = do_probe(resp, sizeof(resp), 1);
+            if (len > 0 && !strncmp(resp, "ALS ", 4) && (size_t)len < sizeof(g_last_probe)) {
+                memcpy(g_last_probe, resp, (size_t)len + 1); g_last_probe_len = len;
+            }
+        }
         if (len > 0) {
             ssize_t wr = write(cfd, resp, (size_t)len);
             (void)wr;

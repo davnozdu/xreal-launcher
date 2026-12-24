@@ -113,22 +113,37 @@ __attribute__((noinline)) void *_ZNSi4readEPcl(void *o, char *buf, long n) {
 
 /* Firmware 0af86b99: the only snd_pcm_readi caller is UAC capture.
  * The local player's WAV path above never passes through this hook. */
-static int dp_spatial_requested(void) {
-  if (access(DP_AUDIO_FLAG, F_OK)) return 0;
+static int host_format_ok(void) {
   char buf[512];
-  int f = open("/tmp/dp.mode", O_RDONLY | O_CLOEXEC);
+  int f = open("/proc/asound/card0/pcm0c/sub0/hw_params", O_RDONLY | O_CLOEXEC);
   if (f < 0) return 0;
-  ssize_t n = read(f, buf, sizeof(buf));
-  close(f);
-  if (n < 2 || buf[0] != 'o' || buf[1] != 'n' || (n > 2 && buf[2] != '\n')) return 0;
-  f = open("/proc/asound/card0/pcm0c/sub0/hw_params", O_RDONLY | O_CLOEXEC);
-  if (f < 0) return 0;
-  n = read(f, buf, sizeof(buf)-1);
+  ssize_t n = read(f, buf, sizeof(buf)-1);
   close(f);
   if (n <= 0) return 0;
   buf[n] = 0;
   return strstr(buf, "access: RW_INTERLEAVED\n") && strstr(buf, "format: S32_LE\n") &&
          strstr(buf, "channels: 2\n") && strstr(buf, "rate: 48000 ");
+}
+
+static int dp_spatial_requested(void) {
+  if (access(DP_AUDIO_FLAG, F_OK)) return 0;
+  char buf[8];
+  int f = open("/tmp/dp.mode", O_RDONLY | O_CLOEXEC);
+  if (f < 0) return 0;
+  ssize_t n = read(f, buf, sizeof(buf));
+  close(f);
+  return n >= 2 && buf[0] == 'o' && buf[1] == 'n' && (n == 2 || buf[2] == '\n');
+}
+
+#include "xreal_hf.h"
+#include "xreal_peak.h"
+static int level_requested(const char *path) {
+  char c = '0';
+  int f = open(path, O_RDONLY | O_CLOEXEC);
+  if (f < 0) return 0;
+  ssize_t n = read(f, &c, 1);
+  close(f);
+  return n == 1 && c >= '0' && c <= '3' ? c - '0' : 0;
 }
 
 #include "screen_yaw.h"
@@ -137,7 +152,9 @@ static int dp_spatial_requested(void) {
 struct dp_audio {
   struct xreal_spatial spatial;
   struct screen_yaw yaw;
-  int enabled, mix, poll_in, rt;
+  struct xreal_hf hf;
+  struct xreal_peak peak;
+  int enabled, mix, poll_in, rt, hf_level, peak_level, format_ok;
 };
 
 static void dp_process(struct dp_audio *a, int32_t *pcm, long frames) {
@@ -175,11 +192,14 @@ long snd_pcm_readi(void *pcm, void *buf, unsigned long frames) {
   }
   int saved = errno;
   if (a.poll_in <= 0) {
-    a.enabled = dp_spatial_requested();
+    a.format_ok = host_format_ok();
+    a.enabled = a.format_ok && dp_spatial_requested();
+    a.hf_level = a.format_ok ? level_requested(HF_FLAG) : 0;
+    a.peak_level = a.format_ok ? level_requested(PEAK_FLAG) : 0;
     a.poll_in = 12000;
   }
   a.poll_in -= n;
-  if (a.enabled && !a.rt) {
+  if ((a.enabled || a.hf_level || a.peak_level) && !a.rt) {
     /* The capture buffer holds 10.7 ms. At normal priority video work kept us off the CPU
      * longer than that and sound was lost (7 times in 7 s, 2026-12-24). Below the display
      * and interrupt threads (50+), above the rest. */
@@ -188,6 +208,10 @@ long snd_pcm_readi(void *pcm, void *buf, unsigned long frames) {
     a.rt = 1;
   }
   dp_process(&a, buf, n);
+  if (a.format_ok) {
+    hf_process(&a.hf, buf, n, a.hf_level);
+    peak_process(&a.peak, buf, n, a.peak_level);
+  }
   errno = saved;
   return n;
 }

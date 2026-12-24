@@ -68,6 +68,8 @@ static int (*g_real_vo_disable_layer)(int) = NULL;
 
 /* MMZ + compositor state */
 static int (*g_mmz_alloc)(uint64_t *, void **, const char *, const char *, uint32_t) = NULL;
+static __typeof__(g_mmz_alloc) g_mmz_uncached;
+static int g_uncached[MAX_COMP_BUFS];
 static int (*g_mmz_free)(uint64_t, void *) = NULL;
 static int (*g_mmz_flush)(uint64_t, void *, uint32_t) = NULL;
 static int (*g_sys_init)(void) = NULL;
@@ -76,6 +78,7 @@ static uint64_t g_pa[MAX_COMP_BUFS];
 static void *g_va[MAX_COMP_BUFS];
 static int g_nbufs = 0;
 static int g_next = 0;
+static int g_prepared = -1, g_last = -1;
 static uint32_t g_w = 0, g_h = 0, g_bytes = 0;
 static struct xreal_frame_shm *g_shm = NULL;
 static int g_enabled = -1;
@@ -101,6 +104,8 @@ static int comp_is_enabled(void) {
 static void comp_publish(int idx, int active) {
     if (!g_shm) return;
     uint32_t ysz = g_w * g_h;
+    g_prepared = -1;
+    g_last = idx;
     g_shm->seq++;
     __sync_synchronize();
     g_shm->magic = XREAL_FRAME_MAGIC;
@@ -145,6 +150,7 @@ static void comp_release_locked(void) {
             }
         }
     }
+    g_prepared = g_last = -1;
     g_nbufs = 0;
     g_next = 0;
     g_w = 0;
@@ -159,7 +165,14 @@ static void comp_fini(void) {
     pthread_mutex_unlock(&g_lock);
 }
 
-static int comp_ensure_buffers_locked(uint32_t w, uint32_t h) {
+/* Workers finish their bands before returning. Order all writes before
+ * publishing a physical address to the display engine, including overlays. */
+static void comp_finish_write(int idx) {
+    if (g_uncached[idx]) __sync_synchronize();
+    else g_mmz_flush(g_pa[idx], g_va[idx], g_bytes);
+}
+
+static int comp_ensure_buffers_locked(uint32_t w, uint32_t h, int stream) {
     w &= ~1u;
     h &= ~1u;
     if (w == 0 || h == 0) return -1;
@@ -174,6 +187,7 @@ static int comp_ensure_buffers_locked(uint32_t w, uint32_t h) {
         if (ds && g_real_dlsym) g_sys_init = g_real_dlsym(ds, "AR_MPI_SYS_Init");
         if (ms && g_real_dlsym) {
             g_mmz_alloc = g_real_dlsym(ms, "AR_MPI_SYS_MmzAlloc_Cached");
+            g_mmz_uncached = g_real_dlsym(ms, "AR_MPI_SYS_MmzAlloc");
             g_mmz_free = g_real_dlsym(ms, "AR_MPI_SYS_MmzFree");
             g_mmz_flush = g_real_dlsym(ms, "AR_MPI_SYS_MmzFlushCache");
         }
@@ -191,7 +205,10 @@ static int comp_ensure_buffers_locked(uint32_t w, uint32_t h) {
     g_bytes = bytes;
 
     for (int i = 0; i < MAX_COMP_BUFS; i++) {
-        if (g_mmz_alloc(&g_pa[i], &g_va[i], "CompYUV", NULL, bytes) != 0 || !g_va[i]) {
+        g_uncached[i] = stream && g_mmz_uncached && !getenv("XREAL_COMP_FORCE_CACHED") &&
+            g_mmz_uncached(&g_pa[i], &g_va[i], "CompYUV", NULL, bytes) == 0 && g_va[i];
+        if (!g_uncached[i] &&
+            (g_mmz_alloc(&g_pa[i], &g_va[i], "CompYUV", NULL, bytes) != 0 || !g_va[i])) {
             if (g_nbufs >= 2) break; /* 2 buffers still work under tight MMZ */
             fprintf(stderr, "libxrealcomp: MMZ alloc failed (%u KB x %d)\n", bytes / 1024, i + 1);
             comp_release_locked();
@@ -200,7 +217,7 @@ static int comp_ensure_buffers_locked(uint32_t w, uint32_t h) {
         g_nbufs++;
         memset(g_va[i], 0x00, ysz);
         memset((uint8_t *)g_va[i] + ysz, 0x80, ysz / 2);
-        g_mmz_flush(g_pa[i], g_va[i], bytes);
+        comp_finish_write(i);
     }
 
     int fd = open(XREAL_FRAME_SHM, O_RDWR | O_CREAT, 0644);
@@ -470,7 +487,7 @@ static int comp_send_frame_to_osd(int eye, struct display_frame *frame) {
     pthread_mutex_lock(&g_lock);
     uint32_t w = frame->width & ~1u;
     uint32_t h = frame->height & ~1u;
-    if (comp_ensure_buffers_locked(w, h) != 0) {
+    if (comp_ensure_buffers_locked(w, h, 0) != 0) {
         pthread_mutex_unlock(&g_lock);
         return -1;
     }
@@ -491,7 +508,7 @@ static int comp_send_frame_to_osd(int eye, struct display_frame *frame) {
         convert_bgra_yuv420p(frame->pixels, g_w, g_h, stride_px, yp, up, vp);
     }
 
-    g_mmz_flush(g_pa[idx], g_va[idx], g_bytes);
+    comp_finish_write(idx);
     comp_publish(idx, 1);
     pthread_mutex_unlock(&g_lock);
     return 0;
@@ -506,17 +523,77 @@ static int comp_nr_display_config(const uint32_t *cfg) {
     return 0;
 }
 
+/* Render synchronously under the same ownership as NRDisplayDraw. */
+int xreal_comp_render_i420(int (*render)(void *, uint8_t *), void *ctx) {
+    if (!render) return -1;
+    pthread_mutex_lock(&g_lock);
+    if (comp_ensure_buffers_locked(1920, 1080, 1) != 0) {
+        pthread_mutex_unlock(&g_lock);
+        return -1;
+    }
+    int idx = g_next;
+    g_next = (g_next + 1) % g_nbufs;
+    if (render(ctx, g_va[idx])) {
+        pthread_mutex_unlock(&g_lock);
+        return -1;
+    }
+    comp_finish_write(idx);
+    comp_publish(idx, 1);
+    pthread_mutex_unlock(&g_lock);
+    return 0;
+}
+
+/* Movie frames are prepared ahead of their PTS. Only advance the ring
+ * when publishing, so skipped frames cannot overwrite the visible slot.
+ * One producer per process. No buffer escapes the synchronous callback. */
+int xreal_comp_prepare_i420(int (*render)(void *, uint8_t *), void *ctx) {
+    if (!render) return -1;
+    pthread_mutex_lock(&g_lock);
+    g_prepared = -1;
+    int rc = comp_ensure_buffers_locked(1920, 1080, 1);
+    if (!rc) {
+        rc = render(ctx, g_va[g_next]);
+        if (!rc) {
+            comp_finish_write(g_next);
+            g_prepared = g_next;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    return rc;
+}
+
+/* A pause or progress overlay needs a private writable copy. Otherwise
+ * publish the prepared buffer at the player clock deadline. */
+int xreal_comp_finish_i420(uint8_t *overlay, uint32_t bytes) {
+    int rc = -1;
+    pthread_mutex_lock(&g_lock);
+    if (g_shm && g_w == 1920 && g_h == 1080) {
+        int idx = g_prepared >= 0 ? g_prepared : g_last;
+        if (overlay && bytes >= g_bytes && idx >= 0) {
+            memcpy(overlay, g_va[idx], g_bytes);
+            g_prepared = -1;
+            rc = 0;
+        } else if (!overlay && g_prepared == g_next) {
+            g_next = (g_next + 1) % g_nbufs;
+            comp_publish(idx, 1);
+            rc = 0;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    return rc;
+}
+
 static int comp_nr_display_draw(const void *buf, uint32_t bytes) {
     if (!buf || bytes < 1920u * 1080u * 3u / 2u) return -1;
     pthread_mutex_lock(&g_lock);
-    if (comp_ensure_buffers_locked(1920, 1080) != 0) {
+    if (comp_ensure_buffers_locked(1920, 1080, 0) != 0) {
         pthread_mutex_unlock(&g_lock);
         return -1;
     }
     int idx = g_next;
     g_next = (g_next + 1) % g_nbufs;
     memcpy(g_va[idx], buf, g_bytes);
-    g_mmz_flush(g_pa[idx], g_va[idx], g_bytes);
+    comp_finish_write(idx);
     comp_publish(idx, 1);
     pthread_mutex_unlock(&g_lock);
     return 0;

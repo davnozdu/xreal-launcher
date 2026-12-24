@@ -103,6 +103,12 @@ while [ ! -e "$B/audiod.off" ]; do
         xrun=0
     fi
 
+    # firmware 15.1.03.603 raised the speaker voltage limit (right speaker rasps on loud peaks):
+    # keep the settings of 15.1.03.522. Off: touch $B/var/amp-tune.off and replug
+    if [ -n "$pid" ] && [ -x "$B/bin/amp-tune" ] && [ ! -e "$B/var/amp-tune.off" ]; then
+        "$B/bin/amp-tune" keep >> "$LOG" 2>&1
+    fi
+
     # continuous audio stream for the players (needs the shim in audio_service, see
     # /etc/services/audio_service/run); restarted if it ever exits
     if [ -x "$B/bin/xreal_audiod" ] && [ -n "$pid" ] && ! pidof xreal_audiod > /dev/null 2>&1 &&

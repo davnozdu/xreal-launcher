@@ -159,4 +159,66 @@ static inline void depth_warp_plane(float *m, const float *s, int tile, float si
     for (int j=0; j<3; ++j)
         m[j] += sign*(dx*m[j] + dy*m[j+3] + bias*m[j+6]);
 }
+
+/* Near-side slope limiter. A near object keeps its whole depth and stays rigid; the
+ * transition lies in the background next to it. The symmetric limiter averaged both
+ * sides, so objects narrower than about 10 cells lost most of their depth. */
+#define DEPTH_NEAR_SLOPE 6.f    /* px per 32 px cell: no fold, stretch below 1.6 */
+static void depth_limit_near(float *s)
+{
+    for (int pass=0; pass<2; ++pass) {
+        int step = pass ? -1 : 1;
+        for (int i=pass ? DQ_SIZE-1 : 0; i>=0 && i<DQ_SIZE; i+=step) {
+            for (int k=0;k<2;k++) {
+                int j = i-step*(k ? DQ_W : 1);
+                if (j<0 || j>=DQ_SIZE || (!k && j/DQ_W!=i/DQ_W)) continue;
+                if (s[i]<s[j]-DEPTH_NEAR_SLOPE) s[i]=s[j]-DEPTH_NEAR_SLOPE;
+            }
+        }
+    }
+}
+
+static void depth_soften(float *s, float spatial)
+{
+    if (spatial <= 0) return;
+    float tmp[DQ_SIZE];
+    for (int i=0; i<DQ_SIZE; ++i) {
+        int x = i % DQ_W;
+        tmp[i] = 0.25f * (s[i-(x>0)] + 2*s[i] + s[i+(x<DQ_W-1)]);
+    }
+    for (int i=0; i<DQ_SIZE; ++i)
+        s[i] = (1.f-spatial)*s[i] + spatial*0.25f * (tmp[i<DQ_W ? i : i-DQ_W] + 2*tmp[i] +
+                         tmp[i>=DQ_SIZE-DQ_W ? i : i+DQ_W]);
+}
+
+/* The GDC mesh has 61x35 VERTICES 32 px apart, each with its own lens-corrected position
+ * and its own matrix (Pilot's captured tables change the matrix every 61 entries, and the
+ * weight table is a 32x32 barycentric table). So depth is taken where the vertex really
+ * lands in the source. The plane through the next vertices keeps neighbouring cells
+ * continuous even if the hardware used one matrix for a whole cell. */
+static void depth_warp_mesh(float *table, const float *mesh, const float *s, float sign, float border)
+{
+    static __thread float u[DQ_SIZE], v[DQ_SIZE], f[DQ_SIZE];
+    for (int i=0; i<DQ_SIZE; ++i) {
+        const float *m = table + 9*i;
+        float x = mesh[2*i], y = mesh[2*i+1], w = m[6]*x + m[7]*y + m[8];
+        if (!(fabsf(w) > 1e-6f)) { u[i] = v[i] = -1.f; f[i] = 0; continue; }
+        u[i] = (m[0]*x + m[1]*y + m[2])/w;
+        v[i] = (m[3]*x + m[4]*y + m[5])/w;
+        float d = depth_grid_sample(s, u[i]*(DQ_W/1920.f)-0.5f, v[i]*(DQ_H/1080.f)-0.5f);
+        float margin = u[i] < 960 ? u[i] : 1920-u[i];
+        if (!(margin > 0)) d = 0;
+        else if (margin < border) d *= margin/border;
+        f[i] = d;
+    }
+    for (int i=0; i<DQ_SIZE; ++i) {
+        int a = i % DQ_W < DQ_W-1 ? i+1 : i-1, b = i < DQ_SIZE-DQ_W ? i+DQ_W : i-DQ_W;
+        float du = u[a]-u[i], dv = v[b]-v[i], dx = 0, dy = 0;
+        if (fabsf(du) > 1.f) dx = (f[a]-f[i])/du;
+        if (fabsf(dv) > 1.f) dy = (f[b]-f[i])/dv;
+        float bias = f[i] - dx*u[i] - dy*v[i], *m = table + 9*i;
+        for (int j=0; j<3; ++j)
+            m[j] += sign*(dx*m[j] + dy*m[j+3] + bias*m[j+6]);
+    }
+}
 #endif

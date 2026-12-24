@@ -15,6 +15,13 @@
  * channels x two ears). Native 5.1/7.1 retains each directional speaker and
  * phase-aligned LFE. Both modes share a 1 ms lookahead peak limiter. */
 enum { SPATIAL_ATTACK = 48 }; /* 1 ms at 48 kHz */
+#ifndef SPATIAL_DRY_LAG
+#define SPATIAL_DRY_LAG (-8) /* the near ear hears first: joins the two bands without a hole */
+#endif
+#ifndef SPATIAL_TURN_MIX
+#define SPATIAL_TURN_MIX 0.50f /* the rest is the plain signal: full strength leaves holes at the crossover */
+#endif
+#define SPATIAL_TURN_GAIN 0.80f /* the turned band as loud as the plain one */
 struct xreal_spatial {
     float delay[SPATIAL_ATTACK][2];
     float reduction[SPATIAL_ATTACK];
@@ -126,7 +133,7 @@ static inline void spatial_filters(struct xreal_spatial *s, int channels, int ya
     /* Keep virtual side cues below the speech sibilance band. Blend to
      * original stereo above it. A symmetric 41-tap lowpass and its exact
      * complement share the 20-sample centre delay; no per-block state. */
-    if (channels == 2 && direct_center) {
+    if (channels == 2) {
         static const float lp[21] = {
             -1.1046867866e-19f, 3.0941052919e-05f, 1.6061584258e-04f, 3.8645621807e-04f,
             5.9469922253e-04f, 5.3975930050e-04f, -1.2067827293e-04f, -1.7060727959e-03f,
@@ -136,6 +143,27 @@ static inline void spatial_filters(struct xreal_spatial *s, int channels, int ya
             1.4170868105e-01f
         };
         float delta[HRTF_TAPS];
+        if (!direct_center) {
+            /* Sound turned with the screen: only the band below the crossover is turned (that is
+             * where both ears tell the direction). Above it the plain signal, the same for every
+             * angle: the ears' own peaks there drove the nearer speaker 5..8 dB harder at
+             * 6..7 kHz (heard as a rasp on sibilants) and every turn modulated them. */
+            const int dry = HRTF_TAPS - 1 - HRTF_BASE_DELAY - SPATIAL_DRY_LAG;
+            for (int ear = 0; ear < 2; ++ear) for (int c = 0; c < 2; ++c) {
+                float *h = s->filter[ear][c];
+                for (int k = 0; k < HRTF_TAPS; ++k) {
+                    delta[k] = h[k] * SPATIAL_TURN_GAIN;
+                    if (ear == c && k == dry) delta[k] -= 0.60f;
+                    delta[k] *= SPATIAL_TURN_MIX;
+                }
+                for (int k = 0; k < HRTF_TAPS; ++k) {
+                    float low = 0;
+                    for (int j = -20; j <= 20; ++j)
+                        if (k+j >= 0 && k+j < HRTF_TAPS) low += lp[20-(j < 0 ? -j : j)] * delta[k+j];
+                    h[k] = low + (ear == c && k == dry ? 0.60f : 0.0f);
+                }
+            }
+        } else {
         for (int k = 0; k < HRTF_TAPS; ++k) {
             float side = 0.25f * ((s->filter[0][0][k] - s->filter[0][1][k])
                                 + (s->filter[1][1][k] - s->filter[1][0][k]));
@@ -150,6 +178,7 @@ static inline void spatial_filters(struct xreal_spatial *s, int channels, int ya
                     diff += lp[20-(j < 0 ? -j : j)] * delta[k+j];
             s->filter[0][0][k] = s->filter[1][1][k] = 2*mid + diff;
             s->filter[0][1][k] = s->filter[1][0][k] = -diff;
+        }
         }
         /* Same zero-phase high shelf for both ears. A centred 5-tap
          * binomial mixed with dry preserves DC and tends to -3 dB.
