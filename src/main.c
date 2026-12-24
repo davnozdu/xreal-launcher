@@ -508,10 +508,17 @@ static void mark_menu_open(void) {
     }
 }
 
+#define MENU_QUIET_MS 600
+static int64_t g_menu_quiet_until;   /* see menu_takes_key() */
+
 static int reopen_menu(struct osd *display, int kfd, const char *id) {
     for (int attempt = 0; attempt < 20; attempt++) {
         if (osd_open(display, g_cfg.rgb565) == 0) {
             if (keys_grab(kfd) == 0) {
+                /* The press that closed the app must not choose a menu entry. */
+                struct input_event drain;
+                while (read(kfd, &drain, sizeof(drain)) == (ssize_t)sizeof(drain)) {}
+                g_menu_quiet_until = now_ms() + MENU_QUIET_MS;
                 mark_menu_open();
                 return 0;
             }
@@ -907,13 +914,15 @@ static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, 
             if (pfds[0].revents & POLLIN) {
                 struct input_event ev;
                 while (nevs < 32 && read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
-                    if (ev.type == EV_KEY) evs[nevs++] = ev;
+                    if (ev.type == EV_KEY && menu_takes_key(0, ev.code, now, g_menu_quiet_until))
+                        evs[nevs++] = ev;
                 }
             }
             if (rcfd >= 0 && nfds > 1 && (pfds[1].revents & POLLIN)) {
                 struct rc_packet pkt;
                 while (nevs < 32 && recv(rcfd, &pkt, sizeof(pkt), 0) == (ssize_t)sizeof(pkt)) {
                     if (ntohl(pkt.magic) != RC_MAGIC) continue;
+                    if (!menu_takes_key(1, ntohs(pkt.code), now, g_menu_quiet_until)) continue;
                     struct input_event ev;
                     memset(&ev, 0, sizeof(ev));
                     ev.type = EV_KEY;

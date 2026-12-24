@@ -46,4 +46,15 @@ static inline enum menu_press menu_tick(struct menu_buttons *b, int64_t now)
     }
     return PRESS_NONE;
 }
+/* Does the menu take this key event?
+ * xreal_rc_glass sends every button twice: written into event0 and as a UDP copy.
+ * The menu holds event0 and gets the first one, so the copy would be a second
+ * press; only the remote's own codes (0xFF00 and up) come by UDP alone.
+ * Until quiet_until the presses still belong to the app that has just closed. */
+static inline int menu_takes_key(int from_udp, int code, int64_t now, int64_t quiet_until)
+{
+    if (from_udp && code < 0xFF00) return 0;
+    return now >= quiet_until;
+}
+
 #endif

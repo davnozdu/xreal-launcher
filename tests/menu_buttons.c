@@ -22,4 +22,13 @@ int main(void) {
     assert(menu_button(&b,a,x,0,3110)==PRESS_BACK);
     menu_button(&b,a,a,1,3200);
     assert(menu_tick(&b,4100)==PRESS_BACK);
+
+    /* one press on the remote = event0 + UDP copy = one step */
+    int steps = 0;
+    for (int udp = 0; udp <= 1; udp++) steps += menu_takes_key(udp, KEY_CODE_DOWN, 5000, 0);
+    assert(steps == 1);
+    assert(menu_takes_key(1, 0xFF05, 5000, 0));
+    /* the Back that closed an app does not choose an entry */
+    assert(!menu_takes_key(0, a, 5000, 5600));
+    assert(menu_takes_key(0, a, 5600, 5600));
 }
