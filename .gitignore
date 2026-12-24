@@ -1,3 +1,7 @@
 dist/
 __pycache__/
 *.o
+
+# pictures drawn by tests/menu_pages.c
+/dp-*.ppm
+/set-*.ppm
