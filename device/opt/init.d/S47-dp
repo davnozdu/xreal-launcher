@@ -40,12 +40,13 @@ case "${hz:-120}" in 120) edid=4 ;; 90) edid=3 ;; 60) edid=1 ;; *) edid=9 ;; esa
     # raised; the next boot then skips the rate switch and comes up with the plain boot
     # EDID (the old behaviour) instead of looping on the same failure.
     CNT=$V/dp-boot-count
+    skipped=0
     tries=$(cat "$CNT" 2>/dev/null)
     case "$tries" in ''|*[!0-9]*) tries=0 ;; esac
     tries=$((tries + 1))
     if echo "$tries" > "$CNT.new" 2>/dev/null; then mv -f "$CNT.new" "$CNT"; sync; fi
     if [ "$tries" -ge 2 ] || [ -e "$V/RESCUE" ]; then
-        edid=9
+        edid=9; skipped=1; echo 9 > /tmp/dp-edid.fallback
         echo "$(cut -d' ' -f1 /proc/uptime) attempt $tries: EDID switch skipped (fallback boot)" >> "$V/log/s47.log"
     fi
     # Is a DP host on the cable at all? The typec port tells us: a DisplayPort alt mode shows
@@ -108,16 +109,11 @@ case "${hz:-120}" in 120) edid=4 ;; 90) edid=3 ;; 60) edid=1 ;; *) edid=9 ;; esa
           done
           echo "$(cut -d' ' -f1 /proc/uptime) no dp host after 6 s: EDID left alone" >> "$V/log/s47.log" ) &
     fi
-    # Survive check: dpgdc alive for 25 s means this boot is good -> clear both counters.
+    # Survive check: dpgdc alive for 25 s means this boot is good -> clear both
+    # counters and make up for a skipped EDID switch (boot-guard.sh survive).
     # It must be a child of THIS subshell (which becomes dpgdc): a watcher forked by an
     # init.d script is killed when rc.unslung finishes, which is why "wait" there never ran.
-    ( sleep 25
-      if [ -n "$(pidof dpgdc)" ]; then
-          printf 0 > "$CNT" 2>/dev/null
-          printf 0 > "$V/boot-attempts" 2>/dev/null
-          sync
-          echo "$(cut -d' ' -f1 /proc/uptime) healthy: attempts and dp counter cleared" >> "$V/log/s47.log"
-      fi ) &
+    ( sleep 25; sh /usrdata/opt/bin/boot-guard.sh survive "$skipped" ) &
     cd /tmp && DP0=$DP0 OWNER=1 CBMODE=1 CBEV1=1 HOLD=3 TMO=500 SECS=0 \
         exec "$V/dpgdc" > "$V/log/dpgdc.log" 2>&1   # var/log is RAM (rc.unslung)
 ) &

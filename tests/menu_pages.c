@@ -20,7 +20,7 @@ int keyboard_run(struct osd *o, int k, const char *t, const char *i, char *out, 
 int osd_present(struct osd *o) { return 0; }
 static int item_value(int id, char *o, size_t n) {      /* the widest value of every item */
     static const char *const t[ITEM_COUNT] = {"100%", "CLEAR", "100%", "OFF", "OFF", "ANCHOR", "3.0 s", "10.0 m", "READING",
-        "OFF", "OFF", "FACTORY", "OFF", "OFF", "VOLUME", "TOP-BOTTOM", "+80 px", "120 Hz", "VIRTUAL 7.1", "BALANCED", "NEW 2.0",
+        "OFF", "OFF", "FACTORY", "OFF", "OFF", "VOLUME", "TOP-BOTTOM", "+80 px", "AUTO (120)", "VIRTUAL 7.1", "BALANCED", "NEW 2.0",
         ">", "FACTORY", "55 / 58 C", "OFF", "OFF", "MEDIUM", "RIGHT", "21:9", "AUTO", "SOFT", "GLASSES"};
     snprintf(o, n, "%s", t[id]);
     return id <= 2 || id == 6 || id == 7 || id == 16 ? 60 : -1;

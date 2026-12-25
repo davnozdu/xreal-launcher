@@ -1,5 +1,6 @@
 #!/bin/sh
 # reboot like the launcher: init SIGTERM, then let the SoC watchdog fire
+sh /usrdata/opt/bin/boot-guard.sh ok >/dev/null 2>&1   # on purpose, not a crash
 sync
 kill -TERM 1
 sleep 4

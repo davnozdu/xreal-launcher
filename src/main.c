@@ -1307,6 +1307,14 @@ static void reboot_now(void) {
      *     ar_wdt_service feeds it every second, so stopping the service makes the
      *     chip reset us on its own. That path does not involve init at all. */
     log_msg("reboot requested: init SIGTERM, then the hardware watchdog");
+    /* On purpose, not a crash: do not let boot-guard.sh count this boot as a failed one. */
+    static const char *const counts[] = {"/usrdata/opt/var/boot-attempts", "/usrdata/opt/var/dp-boot-count"};
+    for (int i = 0; i < 2; i++) {
+        int fd = open(counts[i], O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) continue;
+        if (write(fd, "0\n", 2) != 2) { /* the reboot matters more */ }
+        close(fd);
+    }
     sync();
     kill(1, SIGTERM);
     for (int i = 0; i < 60; i++) usleep(50000);

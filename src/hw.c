@@ -929,7 +929,9 @@ static void dp_hz_cycle(void) {
 }
 static void dp_hz_label(char *out, size_t n) {
     int hz = dp_hz_get();
-    if (hz) snprintf(out, n, "%d Hz", hz);
+    /* the chosen rate was refused by the host or skipped after short boots: AUTO is what runs */
+    if (hz && access("/tmp/dp-edid.fallback", F_OK) == 0) snprintf(out, n, "AUTO (%d)", hz);
+    else if (hz) snprintf(out, n, "%d Hz", hz);
     else snprintf(out, n, "AUTO");
 }
 
