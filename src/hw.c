@@ -46,7 +46,7 @@ struct hw_settings g_hw = {
 };
 
 static const int k_ec_levels[] = {1, 45, 88, 145, 200, 253};
-static const char *k_ec_names[] = {"CLEAR", "20%", "MEDIUM", "60%", "80%", "MAX"};
+static const char *k_ec_names[] = {"CLEAR", "20%", "40%", "60%", "80%", "MAX"};
 #define EC_LEVEL_COUNT 6
 
 static void *g_disp_lib = NULL;
@@ -813,15 +813,6 @@ static int ec_index_of(int duty) {
     return best;
 }
 
-static void draw_bar(struct osd *d, int x, int y, int w, int h, int pct, int active) {
-    osd_fill(d, x, y, w, h, 36);
-    int fill = (w - 4) * clamp_int(pct, 0, 100) / 100;
-    if (fill > 0) {
-        if (active) osd_box(d, x + 2, y + 2, fill, h - 4, 80, 210, 255);
-        else osd_fill(d, x + 2, y + 2, fill, h - 4, 175);
-    }
-}
-
 /* The launcher config is the single source of truth for these switches; dpgdc re-reads
  * follow_* and dp_distance_cm by mtime, the boot ones apply on the next boot. */
 static double conf_get(const char *key, double def) {
@@ -901,15 +892,40 @@ static void tmp_flag_set(const char *path, int v) {
     FILE *f = fopen(path, "w");
     if (f) { fprintf(f, "%d\n", v); fclose(f); }
 }
+/* The EDID follows from the settings. The switch needs a live link: while the launcher keeps
+ * DP down (menu without DP) the script would wait for a video clock that cannot come and fall
+ * back to the boot EDID, so the change is sent after the return to DP. */
+#define EDID_SCRIPT "/usrdata/opt/bin/dp-edid.sh"
+static int g_edid_link_down, g_edid_pending;
+static int hw_dp3d_get(void);
+static const char *edid_want(void) {
+    static const char *const wide[4] = {NULL, "41", "5", "80"};
+    int w = tmp_flag_get(WIDE_FLAG, 3);
+    return w ? wide[w] : hw_dp3d_get() == 3 ? "5" : dp_hz_edid(dp_hz_get());
+}
+static void edid_apply(void) {
+    if (g_edid_link_down) { g_edid_pending = 1; return; }
+    g_edid_pending = 0;
+    run_detached(EDID_SCRIPT, edid_want());
+}
+void hw_edid_link(int up) {
+    g_edid_link_down = !up;
+    /* a switch cut short by leaving DP has to be repeated */
+    if (!up && access("/tmp/dp-edid.busy", F_OK) == 0) g_edid_pending = 1;
+}
+void hw_edid_flush(void) {
+    if (g_edid_pending && !g_edid_link_down) edid_apply();
+}
 static void dp_hz_cycle(void) {
     unlink(WIDE_FLAG);
+    if (hw_dp3d_get() == 3) conf_set("dp_3d", "0");   /* FULL-SBS is an EDID of its own */
     int cur = dp_hz_get(), i = 0;
     while (i < 4 && k_hz_cycle[i] != cur) i++;
     int next = k_hz_cycle[(i + 1) % 4];
     char v[8];
     snprintf(v, sizeof(v), "%d", next);
     conf_set("dp_hz", v);
-    run_detached("/usrdata/opt/bin/dp-edid.sh", dp_hz_edid(next));
+    edid_apply();
 }
 static void dp_hz_label(char *out, size_t n) {
     int hz = dp_hz_get();
@@ -917,11 +933,11 @@ static void dp_hz_label(char *out, size_t n) {
     else snprintf(out, n, "AUTO");
 }
 
-int hw_dp3d_get(void) {
+static int hw_dp3d_get(void) {
     int m = (int)conf_get("dp_3d", 0);
     return (m < 0 || m > 3) ? 0 : m;
 }
-void hw_dp3d_cycle(void) {
+static void hw_dp3d_cycle(void) {
     int cur = hw_dp3d_get();
     int next = (cur + 1) % 4;
     char v[8];
@@ -929,30 +945,29 @@ void hw_dp3d_cycle(void) {
     conf_set("dp_3d", v);
     int wide = tmp_flag_get(WIDE_FLAG, 3);
     unlink(WIDE_FLAG);
-    if (next == 3) run_detached("/usrdata/opt/bin/dp-edid.sh", "5");
-    else if (cur == 3 || wide) run_detached("/usrdata/opt/bin/dp-edid.sh", dp_hz_edid(dp_hz_get()));
+    if (next == 3 || cur == 3 || wide) edid_apply();
 }
-const char *hw_dp3d_name(int mode) {
+static const char *hw_dp3d_name(int mode) {
     return mode == 1 ? "SBS" : mode == 2 ? "TOP-BOTTOM" : mode == 3 ? "FULL-SBS" : "OFF";
 }
 
-int hw_depth3d_get(void) {
+static int hw_depth3d_get(void) {
     int m = (int)conf_get("depth3d", 0);
     return (m < 0 || m > 4) ? 0 : m;
 }
-void hw_depth3d_cycle(void) {
+static void hw_depth3d_cycle(void) {
     int next = (hw_depth3d_get() + 1) % 5;
     char v[8];
     snprintf(v, sizeof(v), "%d", next);
     conf_set("depth3d", v);
 }
-const char *hw_depth3d_name(int mode) {
+static const char *hw_depth3d_name(int mode) {
     static const char *const n[5] = {"OFF", "GENTLE", "BALANCED", "STRONG", "BOOST"};
     return (mode >= 0 && mode < 5) ? n[mode] : "OFF";
 }
-int hw_depthmodel_get(void) { return conf_get("depth3d_model", 0) != 0; }
-void hw_depthmodel_cycle(void) { conf_set("depth3d_model", hw_depthmodel_get() ? "0" : "1"); }
-const char *hw_depthmodel_name(int mode) { return mode ? "OLD 1.9" : "NEW 2.0"; }
+static int hw_depthmodel_get(void) { return conf_get("depth3d_model", 0) != 0; }
+static void hw_depthmodel_cycle(void) { conf_set("depth3d_model", hw_depthmodel_get() ? "0" : "1"); }
+static const char *hw_depthmodel_name(int mode) { return mode ? "OLD 1.9" : "NEW 2.0"; }
 
 /* USB Tunnel (xreal-xbulk): an extra raw USB bulk interface that XREAL Stream uses instead of
  * the USB network when it is there. Off by default; the stock network path is always kept.
@@ -1009,6 +1024,9 @@ static int center_get(void) {
     int v = (int)conf_get("auto_center", 1);
     return v < 0 || v > 2 ? 1 : v;
 }
+/* id 31: sound of the player and games in the headphones paired with the phone (USB tunnel);
+ * MiniPlay and xreal_audiod look at the file (xreal_phone_audio.h) */
+#define PHONE_SOUND_FLAG "/usrdata/opt/var/audio-phone"
 /* id 26: blue light filter (dpgdc, dp/dp_wide.h); ids 27, 28: flags in /tmp, gone after a reboot */
 static const char *const k_night_names[5] = {"OFF", "LIGHT", "MEDIUM", "STRONG", "MAX"};
 static int night_get(void) {
@@ -1019,11 +1037,10 @@ static const char *const k_mini_names[3] = {"OFF", "LEFT", "RIGHT"};
 static void mini_cycle(void) { tmp_flag_set("/tmp/dp_mini", (tmp_flag_get("/tmp/dp_mini", 2) + 1) % 3); }
 static const char *const k_wide_names[4] = {"OFF", "21:9", "32:9", "TALL"};
 static void wide_cycle(void) {      /* the DP picture goes away for 2-4 s while the host re-reads the EDID */
-    static const char *const edid[4] = {NULL, "41", "5", "80"};
     int next = (tmp_flag_get(WIDE_FLAG, 3) + 1) % 4;
     if (hw_dp3d_get()) conf_set("dp_3d", "0");
     tmp_flag_set(WIDE_FLAG, next);
-    run_detached("/usrdata/opt/bin/dp-edid.sh", next ? edid[next] : dp_hz_edid(dp_hz_get()));
+    edid_apply();
 }
 /* id 23: SoC temperature the CPU clock is held under (cpufreqd.sh); value = now / limit */
 #define TEMP_LIMIT_DEF 58
@@ -1048,7 +1065,6 @@ static void temp_limit_cycle(void) {
     snprintf(v, sizeof v, "%d", i < 5 ? k[(i + 1) % 5] : TEMP_LIMIT_DEF);
     conf_set("cpu_temp_limit", v);
 }
-#define ROW_IS_SWITCH(r) (((r) >= 3 && (r) <= 5) || ((r) >= 8 && (r) <= 13))
 /* everything but the rows with a bar: brightness, lenses, volume, follow, distance, SBS depth */
 #define ITEM_IS_SWITCH(id) ((id) > 2 && (id) != 6 && (id) != 7 && (id) != 16)
 static const char *const k_tone_names[3] = {"FACTORY", "COOL", "COLD"};
@@ -1134,19 +1150,26 @@ static void row_toggle(int row) {
         char v[8];
         snprintf(v, sizeof(v), "%d", (center_get() + 1) % 3);
         conf_set("auto_center", v);
+    } else if (row == 31) {
+        if (access(PHONE_SOUND_FLAG, F_OK) == 0) unlink(PHONE_SOUND_FLAG);
+        else {
+            int fd = open(PHONE_SOUND_FLAG, O_CREAT | O_WRONLY, 0644);
+            if (fd >= 0) close(fd);
+        }
     }
 }
 
 #include "menu_pages.h"
 
 static const char *item_label(int id) {
-    static const char *const k[31] = {
-        "Brightness", "Lens Dimming", "Global Volume", "Pilot Autostart", "DP at Boot", "3DoF Mode",
+    static const char *const k[32] = {
+        "Brightness", "Lens Dimming", "Volume", "Pilot Autostart", "DP at Boot", "3DoF Mode",
         "Follow Smooth", "Screen Distance", "Display Profile", "HDR Boost", "Auto Brightness", "Color Tone",
-        "USB Tunnel", "Internet via Tunnel", "+/- Keys", "SBS / TAB", "SBS Depth", "DP Refresh",
-        "Spatial Audio", "2D to 3D", "Depth Model", "3D Tuning", "DP Sharpness", "CPU Temp / Limit",
-        "Pixel Shift", "Head Position", "Night Filter", "Mini Screen", "Wide Screen", "Lying Mode", "Auto Center"};
-    return id >= 0 && id < 31 ? k[id] : "?";
+        "USB Tunnel", "Internet via Tunnel", "+/- Keys", "3D Mode", "3D Depth", "DP Refresh",
+        "Spatial Audio", "2D to 3D", "2D to 3D Model", "2D to 3D Tuning", "DP Sharpness", "CPU Temp / Limit",
+        "Pixel Shift", "Head Position", "Night Filter", "Mini Screen", "Wide Screen", "Lying Mode", "Auto Center",
+        "Player Sound to"};
+    return id >= 0 && id < 32 ? k[id] : "?";
 }
 
 static int item_value(int id, char *o, size_t n) {
@@ -1184,6 +1207,7 @@ static int item_value(int id, char *o, size_t n) {
     case 22: t = k_sharp_names[sharp_get()]; break;
     case 24: t = conf_get("pixel_shift", 0) != 0 ? "ON" : "OFF"; break;
     case 25: t = conf_get("dp_6dof", 0) != 0 ? "ON" : "OFF"; break;
+    case 31: t = access(PHONE_SOUND_FLAG, F_OK) == 0 ? "PHONE" : "GLASSES"; break;
     case 26: t = k_night_names[night_get()]; break;
     case 27: t = k_mini_names[tmp_flag_get("/tmp/dp_mini", 2)]; break;
     case 28: t = k_wide_names[tmp_flag_get(WIDE_FLAG, 3)]; break;
@@ -1250,25 +1274,24 @@ static void adjust_row(int row, int delta) {
         char v[16];
         snprintf(v, sizeof(v), "%d", px);
         conf_set("dp_3d_depth", v);
-    } else if (ROW_IS_SWITCH(row)) {
-        row_toggle(row);
     }
 }
 
-void settings_screen(struct osd *d, int kfd, int menu_key) {
-    if (!g_als_have_sample) hw_load();
-    struct pager pg = {.title = "Settings", .pages = k_set_pages, .n = PAGE_COUNT(k_set_pages), .page = -1};
+/* One loop for Settings and the DP Menu. The DP Menu lies over the live picture, so around its
+ * card the layer stays transparent. Returns 1 = "Exit to Launcher". */
+static int pager_run(struct osd *d, int kfd, int menu_key, struct pager *pg) {
     int dirty = 1;
     struct menu_buttons buttons = {0};
     int64_t last_input = hw_now_ms(), temp_at = 0;
     int temp_seen = -1;
-    struct input_event stale;
-    while (read(kfd, &stale, sizeof stale) == (ssize_t)sizeof stale) {}
+    struct input_event ev;
+    while (read(kfd, &ev, sizeof ev) == (ssize_t)sizeof ev) {}
     for (;;) {
         if (dirty) {
-            osd_fill(d, 0, 0, d->width, d->height, 4);
-            draw_pager(d, &pg);
-            osd_present(d);
+            if (pg->dp) osd_clear_alpha(d);
+            else osd_fill(d, 0, 0, d->width, d->height, 4);
+            draw_pager(d, pg);
+            if (osd_present(d)) return 0;
             dirty = 0;
         }
         struct pollfd p = {.fd = kfd, .events = POLLIN};
@@ -1276,37 +1299,35 @@ void settings_screen(struct osd *d, int kfd, int menu_key) {
         int64_t now = hw_now_ms();
         if (now >= temp_at) { int t = temp_now(); temp_at = now + 3000; if (t != temp_seen) { temp_seen = t; dirty = 1; } }
         if (ready < 0 || (p.revents & (POLLERR | POLLNVAL | POLLHUP)) ||
-            now - last_input >= MENU_IDLE_MS) break;
+            now - last_input >= MENU_IDLE_MS) return 0;
         enum menu_press press = PRESS_NONE;
-        if (ready > 0) {
-            struct input_event ev;
-            while (read(kfd, &ev, sizeof ev) == (ssize_t)sizeof ev) {
-                if (ev.type != EV_KEY || ev.value == 2) continue;
-                last_input = hw_now_ms();
-                press = menu_button(&buttons, menu_key, ev.code, ev.value, last_input);
-                if (press != PRESS_NONE) break;
-                if (ev.code == KEY_CODE_UP && ev.value == 1) {
-                    pager_key(&pg, +1);
-                    dirty = 1;
-                } else if (ev.code == KEY_CODE_DOWN && ev.value == 1) {
-                    pager_key(&pg, -1);
-                    dirty = 1;
-                }
+        while (ready > 0 && read(kfd, &ev, sizeof ev) == (ssize_t)sizeof ev) {
+            if (ev.type != EV_KEY || ev.value == 2) continue;
+            last_input = hw_now_ms();
+            press = menu_button(&buttons, menu_key, ev.code, ev.value, last_input);
+            if (press != PRESS_NONE) break;
+            if (ev.value == 1 && (ev.code == KEY_CODE_UP || ev.code == KEY_CODE_DOWN)) {
+                pager_key(pg, ev.code == KEY_CODE_UP ? +1 : -1);
+                dirty = 1;
             }
         }
-
         if (press == PRESS_NONE) press = menu_tick(&buttons, hw_now_ms());
+        if (press == PRESS_NONE) continue;
         if (press == PRESS_BACK) {
-            if (pager_back(&pg)) break;
+            if (pager_back(pg)) return 0;
             memset(&buttons, 0, sizeof buttons);   /* a key still held must not go up twice */
-            dirty = 1;
-        }
-        if (press == PRESS_SELECT) {
-            pager_select(&pg, d, kfd, menu_key);
+        } else {
+            if (pager_select(pg, d, kfd, menu_key)) return 1;
             last_input = hw_now_ms();
-            dirty = 1;
         }
+        dirty = 1;
     }
+}
+
+void settings_screen(struct osd *d, int kfd, int menu_key) {
+    if (!g_als_have_sample) hw_load();
+    struct pager pg = {.title = "Settings", .page = -1};
+    pager_run(d, kfd, menu_key, &pg);
     hw_save();
 }
 
@@ -1351,29 +1372,25 @@ static void depth_tune(struct osd *d, int fd, int alt) {
     struct menu_buttons b={0};
     for (;;) {
         if (dirty) {
-            osd_clear_alpha(d);
-            int x=(d->width-756)/2, y=(d->height-554)/2;
-            osd_fill(d,x,y,756,554,10);
-            osd_text(d,x+24,y+18,"3D TUNING",3,24);
-            const char *state = !d->compositor && hw_dp3d_get() ? "SBS / TAB ACTIVE" :
-                                hw_depth3d_get() ? hw_depth3d_name(hw_depth3d_get()) : "2D TO 3D OFF";
-            osd_text(d,x+432,y+21,state,2,20);
+            if (d->compositor || d->height==OSD_HEIGHT) osd_fill(d,0,0,d->width,d->height,4);
+            else osd_clear_alpha(d);     /* over the live DP picture */
+            const char *state = hw_dp3d_get() ? "3D MODE IS ON" :
+                                hw_depth3d_get() ? hw_depth3d_name(hw_depth3d_get()) : "2D TO 3D IS OFF";
+            struct ui_card c = ui_card(d, ROWS, item_label(21), state,
+                                       failed ? "Save failed" : edit ? "+/- change   ALT = done"
+                                                                     : "+/- select   ALT = change   2xALT = back");
             for (int i=0;i<ROWS;i++) {
-                int top=y+64+i*43;
-                if (row==i) osd_box(d,x+12,top,732,38,34,edit?94:60,edit?132:80);
-                osd_text(d,x+26,top+10,i==RESET?"Reset tuning":i==BACK?"Back":depth_ctl[i].label,2,20);
-                if (i>=DC_COUNT) continue;
-                const struct depth_control *c=&depth_ctl[i];
-                char text[24];
+                char text[24]="";
+                int bar=-1;
                 if (i==DC_FILTER) snprintf(text,sizeof text,"%s",v[i]==3?"CINEMA":v[i]==2?"NATURAL":"STANDARD");
                 else if (i==DC_INVERT) snprintf(text,sizeof text,"%s",v[i]?"ON":"OFF");
-                else {
-                    draw_bar(d,x+310,top+8,236,22,100*(v[i]-c->lo)/(c->hi-c->lo),edit && i==row);
-                    snprintf(text,sizeof text,"%d%s",v[i],c->unit);
+                else if (i<DC_COUNT) {
+                    bar=100*(v[i]-depth_ctl[i].lo)/(depth_ctl[i].hi-depth_ctl[i].lo);
+                    snprintf(text,sizeof text,"%d%s",v[i],depth_ctl[i].unit);
                 }
-                osd_text(d,x+582,top+10,text,2,12);
+                ui_row(d,&c,i,i!=row?UI_PLAIN:edit?UI_EDIT:UI_SELECTED,
+                       i==RESET?"Reset Tuning":i==BACK?"Back":depth_ctl[i].label,text,3,bar);
             }
-            osd_text(d,x+24,y+514,failed?"Save failed":edit?"+/- adjust   X done   2xALT back":"+/- select   X edit   2xALT back",2,42);
             if (osd_present(d)) return;
             dirty=0;
         }
@@ -1396,7 +1413,11 @@ static void depth_tune(struct osd *d, int fd, int alt) {
             }
         }
         if (press==PRESS_NONE) press=menu_tick(&b,hw_now_ms());
-        if (press==PRESS_BACK) return;
+        if (press==PRESS_BACK) {
+            if (!edit) return;
+            edit=0; dirty=1;                       /* one step back, like every other page */
+            memset(&b,0,sizeof b);
+        }
         if (press==PRESS_SELECT) {
             if (row==BACK) return;
             if (row==RESET) {
@@ -1411,8 +1432,6 @@ static void depth_tune(struct osd *d, int fd, int alt) {
 }
 
 int dp_menu_screen(int kfd, int menu_key) {
-    struct input_event stale;
-    while (read(kfd, &stale, sizeof stale) == (ssize_t)sizeof stale) {}
     struct osd d;
     int saved_comp = osd_use_compositor;
     osd_use_compositor = 0; /* hardware ARGB8888 OSD overlay on top of live DP */
@@ -1423,86 +1442,13 @@ int dp_menu_screen(int kfd, int menu_key) {
 
     if (!g_als_have_sample) hw_load();
     keys_grab(kfd);
-    int dirty = 1, want_launcher = 0;
-    struct pager pg = {.title = "DP Menu", .pages = k_dp_pages, .n = PAGE_COUNT(k_dp_pages), .has_exit = 1, .page = -1};
-    int64_t alt_down_at = 0, mode_down_at = 0, alt_deadline = 0;
-    int alt_taps = 0;
-    int64_t last_input = hw_now_ms(), temp_at = 0;
-    int temp_seen = -1;
-    int exit_hold = 0;
-
-    for (;;) {
-        if (dirty) {
-            osd_clear_alpha(&d);
-            draw_pager(&d, &pg);
-            if (osd_present(&d)) break;
-            dirty = 0;
-        }
-        struct pollfd p = {.fd = kfd, .events = POLLIN};
-        int ready = poll(&p, 1, 60);
-        int64_t now = hw_now_ms();
-        if (now >= temp_at) { int t = temp_now(); temp_at = now + 3000; if (t != temp_seen) { temp_seen = t; dirty = 1; } }
-        if (now - last_input >= MENU_IDLE_MS || ready < 0 ||
-            (p.revents & (POLLERR | POLLHUP | POLLNVAL))) break;
-
-        if (ready > 0) {
-            struct input_event ev;
-            while (read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
-                if (ev.type != EV_KEY) continue;
-                if (ev.value == 1 || ev.value == 0) last_input = hw_now_ms();
-                if (ev.code == KEY_CODE_MODE) {
-                    if (ev.value == 1) mode_down_at = hw_now_ms();
-                    else if (ev.value == 0) {
-                        if (mode_down_at && hw_now_ms() - mode_down_at >= 900) goto done;
-                        if (mode_down_at) {
-                            if (pager_select(&pg, &d, kfd, menu_key)) { want_launcher = 1; goto done; }
-                            last_input = hw_now_ms();
-                            dirty = 1;
-                        }
-                        mode_down_at = 0;
-                    }
-                } else if (ev.code == menu_key) {
-                    if (ev.value == 1) {
-                        if (alt_taps && hw_now_ms() <= alt_deadline) alt_taps = 2;
-                        alt_down_at = hw_now_ms();
-                    }
-                    else if (ev.value == 0) {
-                        if (alt_down_at == 0) continue;
-                        alt_down_at = 0;
-                        alt_taps++;
-                        alt_deadline = hw_now_ms() + MENU_DOUBLE_MS;
-                    }
-                } else if (ev.code == KEY_CODE_UP && ev.value == 1) {
-                    pager_key(&pg, +1);
-                    dirty = 1;
-                } else if (ev.code == KEY_CODE_DOWN && ev.value == 1) {
-                    pager_key(&pg, -1);
-                    dirty = 1;
-                }
-            }
-        }
-
-        now = hw_now_ms();
-        if (mode_down_at && now - mode_down_at >= 900) { exit_hold = 1; break; }
-        if (alt_down_at && now - alt_down_at >= 900) break;
-        if (alt_taps > 0 && (now >= alt_deadline || alt_taps >= 2)) {
-            int taps = alt_taps;
-            alt_taps = 0;
-            if (taps >= 2) { if (pager_back(&pg)) break; }
-            else if (pager_select(&pg, &d, kfd, menu_key)) { want_launcher = 1; break; }
-            last_input = hw_now_ms();
-            dirty = 1;
-        }
-    }
-
-done:
+    struct pager pg = {.title = "DP Menu", .dp = 1, .page = -1};
+    int want_launcher = pager_run(&d, kfd, menu_key, &pg);
     hw_save();
     osd_close(&d);
-    /* Drain the held X release before returning to the gesture recognizer. */
-    if (exit_hold) {
-        int64_t until = hw_now_ms() + 1200;
-        while (keys_is_down(kfd, KEY_CODE_MODE) == 1 && hw_now_ms() < until) usleep(10000);
-    }
+    /* Drain a held X before returning to the gesture recognizer. */
+    int64_t until = hw_now_ms() + 1200;
+    while (keys_is_down(kfd, KEY_CODE_MODE) == 1 && hw_now_ms() < until) usleep(10000);
     keys_ungrab(kfd);
     printf("dp menu: closed launcher=%d\n", want_launcher);
     fflush(stdout);

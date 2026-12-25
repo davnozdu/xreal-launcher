@@ -57,16 +57,9 @@ void hw_tunnel_apply(void);
 int hw_internet_tunnel(void);
 /* Returns 1 if the user chose "Exit to Launcher", 0 if closed back to live DP. */
 int dp_menu_screen(int kfd, int menu_key);
-/* 3D films over DP (dpgdc reads dp_3d from the config): 0 = off, 1 = SBS, 2 = TB */
-int hw_dp3d_get(void);
-void hw_dp3d_cycle(void);
-const char *hw_dp3d_name(int mode);
-/* Depth 3D (2D->3D in dpgdc): 0 off, 1 gentle, 2 balanced, 3 strong, 4 boost; model 0 new, 1 old */
-int hw_depth3d_get(void);
-void hw_depth3d_cycle(void);
-const char *hw_depth3d_name(int mode);
-int hw_depthmodel_get(void);
-void hw_depthmodel_cycle(void);
-const char *hw_depthmodel_name(int mode);
+/* DP EDID (refresh rate, FULL-SBS, wide screen): the launcher says when it drops or raises the
+ * link; hw_edid_flush() sends a change made meanwhile, call it when the DP picture is back. */
+void hw_edid_link(int up);
+void hw_edid_flush(void);
 
 #endif

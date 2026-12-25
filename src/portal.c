@@ -10,6 +10,7 @@
 #include "portal.h"
 
 #include "keyboard.h"
+#include "menu_ui.h"
 #include "keys.h"
 
 #include <fcntl.h>
@@ -314,49 +315,38 @@ static struct layout make_layout(struct osd *d) {
     l.rows = 2;
     l.per_page = l.cols * l.rows;
     l.gap = d->width / 48;
-    l.x0 = d->width / 24;
-    l.y0 = d->height / 18;
+    l.x0 = 40;                                       /* same margin as header and footer text */
+    l.y0 = UI_TITLE_H + 28;
     l.cw = (d->width - 2 * l.x0 - (l.cols - 1) * l.gap) / l.cols;
-    int top = l.y0 + d->height / 14;                 /* header / breadcrumbs */
-    int bottom = d->height - l.y0;
-    l.ch = (bottom - top - (l.rows - 1) * l.gap) / l.rows;
+    l.ch = (d->height - UI_FOOT_H - 28 - l.y0 - (l.rows - 1) * l.gap) / l.rows;
     l.title_h = l.ch / 4;
     return l;
 }
 
 static void draw_portal(struct osd *d, int cursor) {
     struct layout l = make_layout(d);
-    osd_box(d, 0, 0, d->width, d->height, 8, 8, 12);
+    osd_fill(d, 0, 0, d->width, d->height, 12);
+    ui_header(d, 0, 0, d->width, "Portal", NULL);
 
-    /* header: title, counter, search chip */
-    osd_box(d, 0, 0, d->width, d->height / 14, 22, 26, 38);
-    osd_text(d, l.x0, (d->height / 14 - 16) / 2, "PORTAL", 2, 12);
-
-    int chip_w = d->width / 5;
-    int chip_h = d->height / 20;
-    int chip_x = d->width - l.x0 - chip_w;
-    int chip_y = (d->height / 14 - chip_h) / 2;
+    int chip_w = d->width / 5, chip_h = 52;
+    int chip_x = d->width - l.x0 - chip_w, chip_y = (UI_TITLE_H - chip_h) / 2;
     int search_sel = (cursor < 0);
-    osd_box(d, chip_x, chip_y, chip_w, chip_h,
-            search_sel ? 120 : 40, search_sel ? 170 : 44, search_sel ? 240 : 60);
-    if (query[0]) {
-        char line[96];
-        snprintf(line, sizeof(line), "SEARCH: %s", query);
-        osd_text(d, chip_x + 14, chip_y + (chip_h - 16) / 2, line, 2, chip_w / 18 - 1);
-    } else {
-        osd_text(d, chip_x + 14, chip_y + (chip_h - 16) / 2, "SEARCH", 2, 12);
-    }
+    if (search_sel) osd_box(d, chip_x - 4, chip_y - 4, chip_w + 8, chip_h + 8, 80, 210, 255);
+    osd_box(d, chip_x, chip_y, chip_w, chip_h, 38, 52, 70);
+    char line[96];
+    snprintf(line, sizeof(line), query[0] ? "Search: %s" : "Search", query);
+    osd_text(d, chip_x + 16, chip_y + (chip_h - 16) / 2, line, 2, (chip_w - 32) / 18);
 
     char page[64];
     int pages = visible_count > 0 ? (visible_count + l.per_page - 1) / l.per_page : 1;
     int cur_page = (cursor >= 0 && visible_count > 0) ? cursor / l.per_page + 1 : 1;
-    snprintf(page, sizeof(page), "%d/%d   %d cards", cur_page, pages, visible_count);
-    osd_text(d, chip_x - 20 - (int)strlen(page) * 18, (d->height / 14 - 16) / 2, page, 2, 40);
+    snprintf(page, sizeof(page), "%d / %d   %d %s", cur_page, pages, visible_count, visible_count == 1 ? "card" : "cards");
+    osd_text(d, chip_x - 24 - ui_text_w(page, 2), (UI_TITLE_H - 16) / 2, page, 2, 0);
 
     if (visible_count == 0) {
-        osd_text(d, l.x0, d->height / 3, "NO CARDS", 3, 12);
+        osd_text(d, l.x0, d->height / 3, "No cards", 3, 0);
         osd_text(d, l.x0, d->height / 3 + 40,
-                 query[0] ? "nothing matches the search" : "cards.tsv is missing or empty", 2, 48);
+                 query[0] ? "Nothing matches the search" : "cards.tsv is missing or empty", 2, 48);
         osd_text(d, l.x0, d->height / 3 + 70, PORTAL_DIR, 2, 48);
     }
 
@@ -367,11 +357,11 @@ static void draw_portal(struct osd *d, int cursor) {
         int index = visible[slot];
         int col = i % l.cols, row = i / l.cols;
         int x = l.x0 + col * (l.cw + l.gap);
-        int y = l.y0 + d->height / 14 + row * (l.ch + l.gap);
+        int y = l.y0 + row * (l.ch + l.gap);
         int selected = (slot == cursor);
 
         osd_box(d, x - 4, y - 4, l.cw + 8, l.ch + 8,
-                selected ? 120 : 34, selected ? 170 : 38, selected ? 240 : 44);
+                selected ? 80 : 40, selected ? 210 : 40, selected ? 255 : 40);
 
         struct thumb *t = thumb_for(index, l.cw, l.ch - l.title_h);
         if (t && t->px) {
@@ -393,7 +383,7 @@ static void draw_portal(struct osd *d, int cursor) {
         }
 
         int ty = y + l.ch - l.title_h;
-        osd_box(d, x, ty, l.cw, l.title_h, selected ? 50 : 26, selected ? 58 : 28, selected ? 74 : 34);
+        osd_box(d, x, ty, l.cw, l.title_h, selected ? 38 : 26, selected ? 52 : 26, selected ? 70 : 26);
         int scale = l.title_h > 90 ? 3 : 2;
         int max_chars = l.cw / (9 * scale);
         osd_text(d, x + l.cw / 32, ty + l.title_h / 5, cards[index].title, scale, max_chars);
@@ -402,9 +392,7 @@ static void draw_portal(struct osd *d, int cursor) {
         }
     }
 
-    osd_box(d, 0, d->height - d->height / 22, d->width, d->height / 22, 22, 26, 38);
-    osd_text(d, l.x0, d->height - d->height / 22 + (d->height / 22 - 16) / 2,
-             "+/- move    X/ALT open    2x ALT or hold X to go back", 2, 0);
+    ui_footer(d, 0, d->height - UI_FOOT_H, d->width, "+/- select   ALT = open   2xALT = back");
 }
 
 /* ------------------------------------------------------------------- main */
@@ -450,10 +438,10 @@ int portal_screen(struct osd *d, int kfd, int menu_key, char *action, __SIZE_TYP
             last_event = now_ms();
             press = menu_button(&buttons, menu_key, ev.code, ev.value, last_event);
             if (press != PRESS_NONE) break;
-            if (ev.value && ev.code == KEY_CODE_UP) {
+            if (ev.value && ev.code == KEY_CODE_DOWN) {   /* "-" = next, as in every menu */
                 cursor = cursor + 1 >= visible_count ? -1 : cursor + 1;
                 dirty = 1;
-            } else if (ev.value && ev.code == KEY_CODE_DOWN) {
+            } else if (ev.value && ev.code == KEY_CODE_UP) {
                 cursor = cursor < 0 ? visible_count - 1 : cursor - 1;
                 dirty = 1;
             }
@@ -464,7 +452,7 @@ int portal_screen(struct osd *d, int kfd, int menu_key, char *action, __SIZE_TYP
         if (cursor < 0) {
             char text[64];
             copy_field(text, sizeof text, query);
-            if (keyboard_run(d, kfd, "SEARCH", text, text, sizeof text)) {
+            if (keyboard_run(d, kfd, "Search", text, text, sizeof text)) {
                 copy_field(query, sizeof query, text);
                 rebuild_visible(count);
                 cursor = visible_count ? 0 : -1;

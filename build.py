@@ -20,7 +20,7 @@ STUBS = [
         'memcpy', 'memset', 'malloc', 'calloc', 'realloc', 'free', 'setenv', 'getenv', 'ftruncate', '__isoc99_fscanf',
         'open', 'read', 'write', 'close', 'fcntl', 'pread', 'lseek', 'ioctl', 'mkdir', 'unlink', 'pipe', 'dup', 'dup2', 'access', 'mmap', 'munmap',
         'fork', 'execv', 'execl', 'setsid', 'waitpid', 'kill', 'poll', 'usleep', 'sync', 'pipe2', 'setpgid',
-        'readlink', 'strtoll', 'rename', 'socket', 'recv', 'getaddrinfo', 'freeaddrinfo', 'settimeofday', 'alarm', 'strpbrk', 'strstr', 'connect', 'bind', 'listen', 'accept', 'accept4', 'send', 'sendto', 'setsockopt', 'inet_pton', 'inet_ntop',
+        'readlink', 'strtoll', 'rename', 'socket', 'recv', 'getaddrinfo', 'freeaddrinfo', 'settimeofday', 'alarm', 'strpbrk', 'strstr', 'strcspn', 'connect', 'bind', 'listen', 'accept', 'accept4', 'send', 'sendto', 'setsockopt', 'inet_pton', 'inet_ntop',
         'mount', 'umount', 'strerror', 'clock_gettime', 'sigaction', 'signal', 'opendir', 'readdir', 'closedir',
         '_exit', '__errno_location', '__assert_fail', 'abort', 'getpid', 'fwrite', 'vfprintf', 'fputc', 'ferror', 'fputs', 'fprintf',
     ]),
@@ -52,7 +52,7 @@ __attribute__((naked)) void _start(void) {
 }
 """
 
-SOURCES = ['main.c', 'osd.c', 'keys.c', 'menu.c', 'stream.c', 'portal.c', 'keyboard.c', 'hw.c']
+SOURCES = ['main.c', 'osd.c', 'keys.c', 'menu.c', 'menu_ui.c', 'stream.c', 'portal.c', 'keyboard.c', 'hw.c']
 MOUSE_SOURCES = ['xrealmouse.c']
 VBTOOL_SOURCES = ['vbtool.c']
 AUDIOD_SOURCES = ['audio/audiod_pull.c']

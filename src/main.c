@@ -1,4 +1,5 @@
 #include "menu_buttons.h"
+#include "menu_ui.h"
 /* xreal_launcher - gesture-driven app launcher for the XREAL One Pro.
  *
  * Runs as a daemon (started from the boot hook). It watches the temple button
@@ -63,7 +64,6 @@ struct config {
     int pause_pilot;
     int auto_unload_no_dp;
     int rgb565;
-    int window_percent;
     int gesture_key;
     int menu_key;
     int pilot_autostart;
@@ -75,7 +75,7 @@ struct config {
 
 static struct config g_cfg = {
     .clicks_menu = 3, .clicks_airmouse = 5, .settle_ms = 900,
-    .pause_pilot = 1, .auto_unload_no_dp = 0, .rgb565 = 1, .window_percent = 50,
+    .pause_pilot = 1, .auto_unload_no_dp = 0, .rgb565 = 1,
     .gesture_key = 373,   /* center button opens the menu */
     .menu_key = 431,      /* inside the menu: 1 tap = OK, 2 taps = close */
     .pilot_autostart = 1, /* 1 = Pilot boots and runs the usual way. 0 = Pilot is only
@@ -276,6 +276,7 @@ static void dp_link_down(void) {
         return;
     }
     g_dp_link_down = 1;
+    hw_edid_link(0);
     log_msg("dp link: off (hpd=0) for the portal");
 }
 
@@ -295,6 +296,7 @@ static int dp_link_up(int wait_ms) {
             unlink(DP_FPS_MASK);
         }
         g_dp_link_down = 0;
+        hw_edid_link(1);
         while (!dp_fps_active() && now_ms() - t0 < wait_ms) usleep(100000);
         log_msg("dp link: on (hpd=1), fps %s after %lld ms", dp_fps_active() ? "up" : "absent",
                 (long long)(now_ms() - t0));
@@ -367,7 +369,6 @@ static void load_config(void) {
         else if (!strcmp(line, "pause_pilot")) g_cfg.pause_pilot = value ? 1 : 0;
         else if (!strcmp(line, "auto_unload_no_dp")) g_cfg.auto_unload_no_dp = value ? 1 : 0;
         else if (!strcmp(line, "rgb565")) g_cfg.rgb565 = value ? 1 : 0;
-        else if (!strcmp(line, "window_percent") && value >= 30 && value <= 100) g_cfg.window_percent = value;
         else if (!strcmp(line, "gesture_key") && value > 0) g_cfg.gesture_key = value;
         else if (!strcmp(line, "menu_key") && value > 0) g_cfg.menu_key = value;
         else if (!strcmp(line, "pilot_autostart")) g_cfg.pilot_autostart = value ? 1 : 0;
@@ -402,58 +403,30 @@ static int run_scan(void) {
 
 /* ---------------------------------------------------------------- drawing */
 
+static const char *kind_name(const char *kind) {
+    static const char *const k[][2] = {{"app", "App"}, {"exec", "App"}, {"tool", "Tool"},
+                                       {"system", "System"}, {"video", "Video"}, {"game", "Game"}};
+    for (size_t i = 0; i < sizeof k / sizeof k[0]; i++)
+        if (!strcmp(kind, k[i][0])) return k[i][1];
+    return kind;
+}
+
 static void draw_screen(struct osd *d, const struct app_entry *apps, int count, int cursor) {
-    int w = d->width, h = d->height;
-    /* The OSD layer has no alpha: everything outside the window is black, so the
-     * menu is a centred window instead of a full-screen layout. */
-    osd_fill(d, 0, 0, w, h, 4);
-
-    int pw = w * g_cfg.window_percent / 100;
-    int ph = h * g_cfg.window_percent / 100;
-    int px = (w - pw) / 2, py = (h - ph) / 2;
-
-    osd_fill(d, px - 6, py - 6, pw + 12, ph + 12, 70);   /* border */
-    osd_fill(d, px, py, pw, ph, 18);                      /* body */
-
-    int title_h = ph / 10;
-    int footer_h = ph / 12;
-    osd_fill(d, px, py, pw, title_h, 34);
-    osd_text(d, px + pw / 24, py + (title_h - 24) / 2, "XREAL LAUNCHER", 3, 24);
-
-    char counter[32];
-    snprintf(counter, sizeof(counter), "%d", count);
-    osd_text(d, px + pw - pw / 24 - (int)strlen(counter) * 18, py + (title_h - 16) / 2, counter, 2, 8);
-
-    int rows_top = py + title_h + 8;
-    int rows_h = ph - title_h - footer_h - 16;
-    int row_h = 58;
-    if (row_h > rows_h / 3) row_h = rows_h / 3;
-    if (row_h < 24) row_h = 24;
-    int max_rows = rows_h / row_h;
-    if (max_rows < 1) max_rows = 1;
-
+    int rows = count > UI_MAX_ROWS ? UI_MAX_ROWS : count > 0 ? count : 2;
+    int first = cursor >= rows ? cursor - rows + 1 : 0;
+    char counter[32] = "";
+    if (count > 0) snprintf(counter, sizeof counter, "%d / %d", cursor + 1, count);
+    osd_fill(d, 0, 0, d->width, d->height, 4);
+    struct ui_card c = ui_card(d, rows, "XREAL Launcher", counter,
+                               g_menu_lock ? "+/- select   ALT = open   hold X = reboot"
+                                           : "+/- select   ALT = open   2xALT = close");
     if (count == 0) {
-        osd_text(d, px + pw / 16, rows_top + 8, "NO APPS", 3, 16);
-        osd_text(d, px + pw / 16, rows_top + 60, "/usrdata/opt/apps", 2, 32);
-    } else {
-        int first = 0;
-        if (cursor >= max_rows) first = cursor - max_rows + 1;
-        for (int i = 0; i < max_rows && first + i < count; i++) {
-            int index = first + i;
-            int y = rows_top + i * row_h;
-            if (index == cursor) osd_fill(d, px + 12, y, pw - 24, row_h - 4, 64);
-            osd_text(d, px + pw / 16, y + (row_h - 16) / 2, apps[index].name, 2, 34);
-            if (apps[index].kind[0]) {
-                osd_text(d, px + pw - pw / 16 - (int)strlen(apps[index].kind) * 18,
-                         y + (row_h - 16) / 2, apps[index].kind, 2, 16);
-            }
-        }
+        ui_row(d, &c, 0, UI_PLAIN, "No apps found", "", 2, -1);
+        ui_row(d, &c, 1, UI_PLAIN, "/usrdata/opt/packages", "", 2, -1);
     }
-
-    osd_fill(d, px, py + ph - footer_h, pw, footer_h, 34);
-    osd_text(d, px + pw / 24, py + ph - footer_h + (footer_h - 16) / 2,
-             g_menu_lock ? "+/- select   ALT/X=OK   Hold X=reboot"
-                         : "+/- select   ALT=OK   2xALT close", 2, 40);
+    for (int i = 0; i < rows && first + i < count; i++)
+        ui_row(d, &c, i, first + i == cursor ? UI_SELECTED : UI_PLAIN,
+               apps[first + i].name, kind_name(apps[first + i].kind), 2, -1);
 }
 
 /* -------------------------------------------------------------- launching */
@@ -734,86 +707,54 @@ static int run_capture(const char *path, const char *arg, char *out, size_t outs
     return 0;
 }
 
-static void draw_status(struct osd *d, const char *title, const char *text, const char *footer) {
-    int w = d->width, h = d->height;
-    osd_fill(d, 0, 0, w, h, 4);
-    int pw = w * g_cfg.window_percent / 100;
-    int ph = h * g_cfg.window_percent / 100;
-    int px = (w - pw) / 2, py = (h - ph) / 2;
-
-    osd_fill(d, px - 6, py - 6, pw + 12, ph + 12, 70);
-    osd_fill(d, px, py, pw, ph, 18);
-
-    int title_h = ph / 10;
-    int footer_h = ph / 12;
-    osd_fill(d, px, py, pw, title_h, 34);
-    osd_text(d, px + pw / 24, py + (title_h - 24) / 2, title, 3, 24);
-
-    int y = py + title_h + 20;
-    const int line_h = 46;
-    const char *line = text;
-    while (line && *line && y + 16 < py + ph - footer_h) {
-        const char *nl = strchr(line, '\n');
-        int len = nl ? (int)(nl - line) : (int)strlen(line);
-        if (len > 58) len = 58;
-        char buf[64];
-        if (len >= (int)sizeof(buf)) len = (int)sizeof(buf) - 1;
-        memcpy(buf, line, (size_t)len);
-        buf[len] = '\0';
-        osd_text(d, px + pw / 16, y, buf, 2, 44);
-        y += line_h;
-        line = nl ? nl + 1 : NULL;
-    }
-
-    osd_fill(d, px, py + ph - footer_h, pw, footer_h, 34);
-    osd_text(d, px + pw / 24, py + ph - footer_h + (footer_h - 16) / 2, footer, 2, 40);
-}
-
 /* Страница, содержимое которой отдаёт внешний скрипт: @net, @files.
  * helper вызывается с --status каждые 6 с; страница держит экран и кнопки
  * до 2xALT, поэтому сервер портала живёт ровно столько, сколько она открыта. */
+static struct stream_server *g_stream;   /* the menu hands the screen back when the phone calls */
+
+/* Waits on a page for up to ms; the sensor tick runs, so the panel goes dark when the glasses
+ * are taken off. PRESS_BACK also when the page has to go away by itself. */
+static enum menu_press page_wait(int kfd, struct menu_buttons *b, int ms) {
+    int64_t until = now_ms() + ms;
+    while (!g_stop) {
+        struct pollfd p = {.fd = kfd, .events = POLLIN};
+        int ready = poll(&p, 1, 60);
+        int64_t now = now_ms();
+        hw_proximity_tick(now, g_pilot_unloaded);
+        if (ready < 0 || (p.revents & (POLLERR | POLLHUP | POLLNVAL)) ||
+            (g_stream && stream_pending(g_stream, now))) return PRESS_BACK;
+        struct input_event ev;
+        while (ready > 0 && read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+            if (ev.type != EV_KEY) continue;
+            enum menu_press press = menu_button(b, g_cfg.menu_key, ev.code, ev.value, now_ms());
+            if (press != PRESS_NONE) return press;
+        }
+        enum menu_press press = menu_tick(b, now_ms());
+        if (press != PRESS_NONE) return press;
+        /* never cut a tap or a hold in two */
+        if (now >= until && !b->x_down && !b->alt_down && !b->deadline) return PRESS_NONE;
+    }
+    return PRESS_BACK;
+}
+
 static void page_screen(struct osd *d, int kfd, const char *helper, const char *title) {
     static char buf[1024];
-    int taps = 0;
-    int64_t deadline = 0;
-
-    for (;;) {
+    struct menu_buttons buttons = {0};
+    do {
         run_capture(helper, "--status", buf, sizeof(buf));
-        if (buf[0] == '\0') snprintf(buf, sizeof(buf), "no answer");
-        draw_status(d, title, buf, "ALT = check    2xALT = close");
-        osd_present(d);
+        if (buf[0] == '\0') snprintf(buf, sizeof(buf), "No answer");
+        ui_message(d, title, buf, "ALT = refresh   2xALT = back");
+        if (osd_present(d)) return;
+    } while (page_wait(kfd, &buttons, 6000) != PRESS_BACK);   /* refreshes itself every 6 s */
+}
 
-        int64_t mode_at = 0;
-        int64_t until = now_ms() + 6000;   /* refresh on its own every 6 s */
-        while (now_ms() < until || taps || mode_at) {
-            struct pollfd p = {.fd = kfd, .events = POLLIN};
-            if (poll(&p, 1, 100) > 0) {
-                struct input_event ev;
-                while (read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
-                    if (ev.type != EV_KEY) continue;
-                    if (ev.code == KEY_CODE_MODE) {
-                        if (ev.value == 1) mode_at = now_ms();
-                        else if (ev.value == 0) { mode_at = 0; return; }
-                    } else if (ev.code == g_cfg.menu_key) {
-                        if (ev.value == 0) {
-                            taps++;
-                            deadline = now_ms() + MENU_DOUBLE_MS;
-                        }
-                    }
-                }
-            }
-            /* a hold on a page reboots just like everywhere else - X only */
-            if (mode_at && now_ms() - mode_at >= HOLD_REBOOT_MS) {
-                log_msg("page %s: X held -> reboot", title);
-                launcher_reboot();
-            }
-            if (taps > 0 && now_ms() >= deadline) {
-                if (taps >= 2) return;
-                taps = 0;
-                break;   /* single tap on the menu key re-checks right away */
-            }
-        }
-    }
+/* A short message; ALT or X closes it, otherwise it goes away by itself. */
+static void message_screen(struct osd *d, int kfd, const char *title, const char *text) {
+    struct menu_buttons buttons = {0};
+    struct input_event drain;
+    while (read(kfd, &drain, sizeof(drain)) == (ssize_t)sizeof(drain)) {}
+    ui_message(d, title, text, "ALT = close");
+    if (osd_present(d) == 0) page_wait(kfd, &buttons, 6000);
 }
 
 /* ------------------------------------------------------------------ menu */
@@ -848,7 +789,6 @@ static int rc_udp_open(void) {
 
 static void reboot_now(void);
 
-static struct stream_server *g_stream;   /* the menu hands the screen back when the phone calls */
 
 static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, int *selected) {
     int cursor = *selected;
@@ -884,7 +824,7 @@ static int menu_loop(struct osd *d, int kfd, struct app_entry *apps, int count, 
                 log_msg("menu temple tap: %dx %c", tcnt, tside);
                 if (tside == 'R' && tcnt == 2) {
                     char out[96] = {0};
-                    int ok = keyboard_run(d, kfd, "KEYBOARD", "", out, sizeof(out));
+                    int ok = keyboard_run(d, kfd, "Keyboard", "", out, sizeof(out));
                     if (ok && out[0] && access("/usrdata/opt/bin/xrealkbd", X_OK) == 0) {
                         pid_t pid = fork();
                         if (pid == 0) {
@@ -1014,34 +954,9 @@ out:
 
 /* menu.list plus, on the Pilot-free DP host, a last entry that switches the DP picture */
 static int load_menu_entries(struct app_entry *apps) {
-    int max_apps = g_dp_host ? (MENU_MAX_APPS - 4) : MENU_MAX_APPS;
+    int max_apps = g_dp_host ? (MENU_MAX_APPS - 1) : MENU_MAX_APPS;
     int count = menu_load(MENU_LIST, apps, max_apps);
     if (count < 0) count = 0;
-    if (g_dp_host && count < MENU_MAX_APPS) {
-        /* 3D films over DP: ALT cycles OFF -> SBS -> TOP-BOTTOM, the menu stays open */
-        memset(&apps[count], 0, sizeof(apps[count]));
-        snprintf(apps[count].id, sizeof(apps[count].id), "zz-3d");
-        snprintf(apps[count].name, sizeof(apps[count].name), "3D Mode: %s", hw_dp3d_name(hw_dp3d_get()));
-        snprintf(apps[count].exec, sizeof(apps[count].exec), "@3d");
-        snprintf(apps[count].kind, sizeof(apps[count].kind), "tool");
-        count++;
-    }
-    if (g_dp_host && count < MENU_MAX_APPS) {
-        memset(&apps[count], 0, sizeof(apps[count]));
-        snprintf(apps[count].id, sizeof(apps[count].id), "zz-depth3d");
-        snprintf(apps[count].name, sizeof(apps[count].name), "Depth 3D: %s", hw_depth3d_name(hw_depth3d_get()));
-        snprintf(apps[count].exec, sizeof(apps[count].exec), "@depth3d");
-        snprintf(apps[count].kind, sizeof(apps[count].kind), "tool");
-        count++;
-    }
-    if (g_dp_host && count < MENU_MAX_APPS) {
-        memset(&apps[count], 0, sizeof(apps[count]));
-        snprintf(apps[count].id, sizeof(apps[count].id), "zz-depthmodel");
-        snprintf(apps[count].name, sizeof(apps[count].name), "Depth Algo: %s", hw_depthmodel_name(hw_depthmodel_get()));
-        snprintf(apps[count].exec, sizeof(apps[count].exec), "@depthmodel");
-        snprintf(apps[count].kind, sizeof(apps[count].kind), "tool");
-        count++;
-    }
     if (g_dp_host && count < MENU_MAX_APPS) {
         memset(&apps[count], 0, sizeof(apps[count]));
         snprintf(apps[count].id, sizeof(apps[count].id), "zz-dp");
@@ -1095,16 +1010,9 @@ static int open_menu(int kfd, struct app_entry *apps, int *selected, int exit_dp
             /* Builtin page: keep the OSD handle we already own and the buttons we
              * already hold. Handing the display back and reopening it cost the
              * picture on some boots - the second osd_open came up black. */
-            if (!strcmp(chosen.exec, "@3d")) {
-                hw_dp3d_cycle();
-                log_msg("menu: 3D mode -> %s", hw_dp3d_name(hw_dp3d_get()));
-            } else if (!strcmp(chosen.exec, "@depth3d")) {
-                hw_depth3d_cycle();
-                log_msg("menu: depth 3D -> %s", hw_depth3d_name(hw_depth3d_get()));
-            } else if (!strcmp(chosen.exec, "@depthmodel")) {
-                hw_depthmodel_cycle();
-                log_msg("menu: depth model -> %s", hw_depthmodel_name(hw_depthmodel_get()));
-            } else if (!strcmp(chosen.exec, "@dp")) {
+            if (!strcmp(chosen.exec, "@dp")) {
+                ui_message(&display, "Enter to DP", "Connecting...", "Please wait");
+                osd_present(&display);
                 request_transport(LINK_DP);
                 if (dp_link_up(8000)) {
                     g_dp_on = 1;
@@ -1113,6 +1021,8 @@ static int open_menu(int kfd, struct app_entry *apps, int *selected, int exit_dp
                 }
                 log_msg("menu: enter to DP ignored (no DP signal)");
                 dp_link_down();
+                message_screen(&display, kfd, "No DP Signal",
+                               "The host sends no picture.\n\nCheck the cable and that the host sees the display, then try again.");
             } else if (!strcmp(chosen.exec, "@portal")) {
                 portal_sync();
                 char action[256] = {0};
@@ -1134,11 +1044,11 @@ static int open_menu(int kfd, struct app_entry *apps, int *selected, int exit_dp
                 char buf[1024] = {0};
                 run_capture(FILES_SCRIPT, "--start", buf, sizeof(buf));
                 log_msg("files: start -> %s", buf[0] ? buf : "no answer");
-                page_screen(&display, kfd, FILES_SCRIPT, "WEB SERVER");
+                page_screen(&display, kfd, FILES_SCRIPT, "Web Server");
                 run_capture(FILES_SCRIPT, "--stop", buf, sizeof(buf));
                 log_msg("files: stop -> %s", buf[0] ? buf : "no answer");
             } else {
-                page_screen(&display, kfd, "/usrdata/opt/net.sh", "NETWORK");
+                page_screen(&display, kfd, "/usrdata/opt/net.sh", "Network");
             }
         } else {
             /* real app: hand the display and the buttons over, take them back after */
@@ -1173,6 +1083,7 @@ static int open_menu(int kfd, struct app_entry *apps, int *selected, int exit_dp
     log_msg("menu closed");
     if (g_dp_on) dp_link_up(8000);
     dp_show(g_dp_on);
+    if (g_dp_on) hw_edid_flush();   /* a DP mode chosen in Settings while the link was down */
     return 0;
 }
 
@@ -1217,7 +1128,7 @@ static void serve_keyboard_request(int kfd) {
     }
     pause_pilot();
     char out[96] = {0};
-    int ok = keyboard_run(&display, kfd, title[0] ? title : "TEXT", initial, out, sizeof(out));
+    int ok = keyboard_run(&display, kfd, title[0] ? title : "Text", initial, out, sizeof(out));
     keys_ungrab(kfd);
     osd_close(&display);
     resume_pilot();
@@ -1250,7 +1161,7 @@ static void open_quick_keyboard(int kfd) {
         return;
     }
     char out[96] = {0};
-    int ok = keyboard_run(&display, kfd, "KEYBOARD", "", out, sizeof(out));
+    int ok = keyboard_run(&display, kfd, "Keyboard", "", out, sizeof(out));
     keys_ungrab(kfd);
     osd_close(&display);
 
@@ -1321,18 +1232,17 @@ static int snapshot(const char *what, const char *path) {
         log_msg("snapshot portal: cards=%d", count);
     } else if (!strcmp(what, "keyboard")) {
         char text[64] = "192.168.0.205:8080";
-        draw_keyboard_preview(&fake, "SEARCH", text);
+        draw_keyboard_preview(&fake, "Search", text);
         log_msg("snapshot keyboard");
     } else if (!strcmp(what, "files")) {
-        draw_status(&fake, "WEB SERVER",
-                    "PORTAL  http://169.254.1.1:8080\nFILES   /media_data  2143 MB free\nSHELL   telnet 169.254.1.1 2223",
-                    "ALT = check    2xALT = close");
+        ui_message(&fake, "Web Server",
+                   "PORTAL  http://169.254.1.1:8080\nFILES   /media_data  2143 MB free\nSHELL   telnet 169.254.1.1 2223",
+                   "ALT = refresh   2xALT = back");
         log_msg("snapshot files");
     } else if (!strcmp(what, "menu")) {
         struct app_entry apps[MENU_MAX_APPS];
         run_scan();
-        int count = menu_load(MENU_LIST, apps, MENU_MAX_APPS);
-        if (count < 0) count = 0;
+        int count = load_menu_entries(apps);
         draw_screen(&fake, apps, count, 0);
         log_msg("snapshot menu: apps=%d", count);
     } else {
