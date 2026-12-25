@@ -13,6 +13,7 @@
  * with zero per-app code changes and less MMZ usage than stock OSD.
  */
 #define _GNU_SOURCE
+#include <arm_acle.h>
 #include <arm_neon.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -83,6 +84,13 @@ static uint32_t g_w = 0, g_h = 0, g_bytes = 0;
 static struct xreal_frame_shm *g_shm = NULL;
 static int g_enabled = -1;
 
+/* Checksum of the source row that each row of a buffer was converted from; 0 = unknown.
+ * A menu usually changes a few rows, so the others need no conversion. */
+#define COMP_MAX_ROWS 1088
+static uint64_t g_row_sum[MAX_COMP_BUFS][COMP_MAX_ROWS];
+
+static void comp_forget_rows(int idx) { memset(g_row_sum[idx], 0, sizeof(g_row_sum[idx])); }
+
 static void init_real_dlsym(void) {
     if (__atomic_load_n(&g_real_dlsym, __ATOMIC_ACQUIRE)) return;
     dlsym_fn fn = (dlsym_fn)dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.17");
@@ -150,6 +158,7 @@ static void comp_release_locked(void) {
             }
         }
     }
+    memset(g_row_sum, 0, sizeof(g_row_sum));
     g_prepared = g_last = -1;
     g_nbufs = 0;
     g_next = 0;
@@ -239,7 +248,7 @@ static int comp_ensure_buffers_locked(uint32_t w, uint32_t h, int stream) {
 
 /* NEON RGB565 -> YUV420P (BT.601 full range, matching launcher osd.c).
  * Processes 8 pixels per step; chroma taken from even x on even y. */
-static void convert_rgb565_yuv420p(const uint16_t *src, uint32_t w, uint32_t h,
+static void convert_rgb565_yuv420p(const uint16_t *src, uint32_t w, uint32_t y0, uint32_t y1,
                                    uint32_t src_stride_px, uint8_t *yp, uint8_t *up, uint8_t *vp) {
     const uint8x8_t c77 = vdup_n_u8(77);
     const uint8x8_t c150 = vdup_n_u8(150);
@@ -255,7 +264,7 @@ static void convert_rgb565_yuv420p(const uint16_t *src, uint32_t w, uint32_t h,
     const uint16x8_t mask31 = vdupq_n_u16(31);
     const uint16x8_t mask63 = vdupq_n_u16(63);
 
-    for (uint32_t y = 0; y < h; y++) {
+    for (uint32_t y = y0; y < y1; y++) {
         const uint16_t *row = src + (size_t)y * src_stride_px;
         uint8_t *yo = yp + (size_t)y * w;
         int chroma = !(y & 1);
@@ -322,7 +331,7 @@ static void convert_rgb565_yuv420p(const uint16_t *src, uint32_t w, uint32_t h,
 }
 
 /* NEON BGRA8888 (0xAARRGGBB LE = B,G,R,A bytes) -> YUV420P (BT.601 full range). */
-static void convert_bgra_yuv420p(const uint32_t *src, uint32_t w, uint32_t h,
+static void convert_bgra_yuv420p(const uint32_t *src, uint32_t w, uint32_t y0, uint32_t y1,
                                  uint32_t src_stride_px, uint8_t *yp, uint8_t *up, uint8_t *vp) {
     const uint8x8_t c77 = vdup_n_u8(77);
     const uint8x8_t c150 = vdup_n_u8(150);
@@ -336,7 +345,7 @@ static void convert_bgra_yuv420p(const uint32_t *src, uint32_t w, uint32_t h,
     const int16x8_t c_v_b = vdupq_n_s16(-21);
     const int16x8_t c128s = vdupq_n_s16(128);
 
-    for (uint32_t y = 0; y < h; y++) {
+    for (uint32_t y = y0; y < y1; y++) {
         const uint8_t *row = (const uint8_t *)(src + (size_t)y * src_stride_px);
         uint8_t *yo = yp + (size_t)y * w;
         int chroma = !(y & 1);
@@ -380,6 +389,42 @@ static void convert_bgra_yuv420p(const uint32_t *src, uint32_t w, uint32_t h,
                 vo[x >> 1] = (uint8_t)(cv < 0 ? 0 : cv > 255 ? 255 : cv);
             }
         }
+    }
+}
+
+/* Four CRC32C lanes (the core has a latency of two per step), 64 bits together. Never 0. */
+static uint64_t row_checksum(const void *row, size_t bytes, uint32_t seed) {
+    const uint64_t *p = row;   /* rows are at least 4-byte aligned, the core allows the rest */
+    uint32_t a = seed, b = ~seed, c = seed << 8, d = ~seed << 8;
+    size_t words = bytes / 8, i = 0;
+    for (; i + 8 <= words; i += 8) {
+        __builtin_prefetch(p + i + 48);
+        a = __crc32cd(a, p[i]);     b = __crc32cd(b, p[i + 1]);
+        c = __crc32cd(c, p[i + 2]); d = __crc32cd(d, p[i + 3]);
+        a = __crc32cd(a, p[i + 4]); b = __crc32cd(b, p[i + 5]);
+        c = __crc32cd(c, p[i + 6]); d = __crc32cd(d, p[i + 7]);
+    }
+    for (; i < words; i++) a = __crc32cd(a, p[i]);
+    for (i *= 8; i < bytes; i++) a = __crc32cb(a, ((const uint8_t *)row)[i]);
+    uint64_t sum = (uint64_t)__crc32cw(a, c) << 32 | __crc32cw(b, d);
+    return sum ? sum : 1;
+}
+
+/* Converts the rows of a frame that differ from what the buffer already holds. Each output
+ * row (and the chroma row of an even one) depends on its own source row only. */
+static void convert_changed_rows(const void *pixels, uint32_t format, uint32_t w, uint32_t h,
+                                 uint32_t stride_px, uint8_t *yp, uint8_t *up, uint8_t *vp,
+                                 uint64_t *sums) {
+    uint32_t bpp = format == OSD_FORMAT_RGB565 ? 2 : 4;
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t *row = (const uint8_t *)pixels + (size_t)y * stride_px * bpp;
+        if (y < COMP_MAX_ROWS) {
+            uint64_t sum = row_checksum(row, (size_t)w * bpp, bpp);
+            if (sums[y] == sum) continue;
+            sums[y] = sum;
+        }
+        if (bpp == 2) convert_rgb565_yuv420p(pixels, w, y, y + 1, stride_px, yp, up, vp);
+        else convert_bgra_yuv420p(pixels, w, y, y + 1, stride_px, yp, up, vp);
     }
 }
 
@@ -500,15 +545,14 @@ static int comp_send_frame_to_osd(int eye, struct display_frame *frame) {
     uint8_t *vp = up + ysz / 4;
 
     uint32_t stride_px = frame->stride ? frame->stride : g_w;
-    if (frame->format == OSD_FORMAT_RGB565) {
-        convert_rgb565_yuv420p((const uint16_t *)frame->pixels, g_w, g_h, stride_px, yp, up, vp);
-    } else if (frame->format == OSD_FORMAT_YUV420P) {
+    if (frame->format == OSD_FORMAT_YUV420P) {
+        comp_forget_rows(idx);
         memcpy(yp, frame->pixels, g_bytes);
     } else {
-        convert_bgra_yuv420p(frame->pixels, g_w, g_h, stride_px, yp, up, vp);
+        convert_changed_rows(frame->pixels, frame->format, g_w, g_h, stride_px, yp, up, vp,
+                             g_row_sum[idx]);
     }
-
-    comp_finish_write(idx);
+    comp_finish_write(idx);   /* a whole flush is 0.2 ms, not worth narrowing */
     comp_publish(idx, 1);
     pthread_mutex_unlock(&g_lock);
     return 0;
@@ -533,6 +577,7 @@ int xreal_comp_render_i420(int (*render)(void *, uint8_t *), void *ctx) {
     }
     int idx = g_next;
     g_next = (g_next + 1) % g_nbufs;
+    comp_forget_rows(idx);
     if (render(ctx, g_va[idx])) {
         pthread_mutex_unlock(&g_lock);
         return -1;
@@ -552,6 +597,7 @@ int xreal_comp_prepare_i420(int (*render)(void *, uint8_t *), void *ctx) {
     g_prepared = -1;
     int rc = comp_ensure_buffers_locked(1920, 1080, 1);
     if (!rc) {
+        comp_forget_rows(g_next);
         rc = render(ctx, g_va[g_next]);
         if (!rc) {
             comp_finish_write(g_next);
@@ -592,6 +638,7 @@ static int comp_nr_display_draw(const void *buf, uint32_t bytes) {
     }
     int idx = g_next;
     g_next = (g_next + 1) % g_nbufs;
+    comp_forget_rows(idx);
     memcpy(g_va[idx], buf, g_bytes);
     comp_finish_write(idx);
     comp_publish(idx, 1);
