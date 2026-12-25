@@ -20,11 +20,12 @@ STUBS = [
         'memcpy', 'memset', 'malloc', 'calloc', 'realloc', 'free', 'setenv', 'getenv', 'ftruncate', '__isoc99_fscanf',
         'open', 'read', 'write', 'close', 'fcntl', 'pread', 'lseek', 'ioctl', 'mkdir', 'unlink', 'pipe', 'dup', 'dup2', 'access', 'mmap', 'munmap',
         'fork', 'execv', 'execl', 'setsid', 'waitpid', 'kill', 'poll', 'usleep', 'sync', 'pipe2', 'setpgid',
-        'readlink', 'strtoll', 'rename', 'socket', 'recv', 'getaddrinfo', 'freeaddrinfo', 'settimeofday', 'alarm', 'strpbrk', 'strstr', 'strcspn', 'connect', 'bind', 'listen', 'accept', 'accept4', 'send', 'sendto', 'setsockopt', 'inet_pton', 'inet_ntop',
+        'readlink', 'getsockopt', 'memmove', 'strtoll', 'rename', 'socket', 'recv', 'getaddrinfo', 'freeaddrinfo', 'settimeofday', 'alarm', 'strpbrk', 'strstr', 'strcspn', 'connect', 'bind', 'listen', 'accept', 'accept4', 'send', 'sendto', 'setsockopt', 'inet_pton', 'inet_ntop',
         'mount', 'umount', 'strerror', 'clock_gettime', 'sigaction', 'signal', 'opendir', 'readdir', 'closedir',
         '_exit', '__errno_location', '__assert_fail', 'abort', 'getpid', 'fwrite', 'vfprintf', 'fputc', 'ferror', 'fputs', 'fprintf',
     ]),
     ('libdl.so.2', 'GLIBC_2.17', ['dlopen', 'dlsym', 'dlerror']),
+    ('libpthread.so.0', 'GLIBC_2.17', ['pthread_create', 'pthread_detach']),   # xreal_audiod
     ('libm.so.6', 'GLIBC_2.17', ['pow', 'powf', 'ldexp', 'floor', 'floorf', 'sqrt', 'sqrtf', 'remainder', 'log2',
                                  'exp', 'expf', 'log', 'logf', 'fmod', 'fmodf',
                                  'cos', 'cosf', 'sin', 'sinf', 'asin', 'atan2', 'atan2f']),
@@ -90,7 +91,7 @@ def build_binary(clang, sysroot, stubs, crt, sources, output):
         '-Wl,--disable-new-dtags,-rpath,/usrdata/pilot/bin:/lib:/usr/lib',
         '-Wl,--no-undefined',
         str(crt), *[str(ROOT / 'src' / src) for src in sources],
-        '-L', str(stubs),
+        '-L', str(stubs), '-Wl,--as-needed',
         *[f'-l:{soname}' for soname, _, _ in STUBS],
         '-o', str(output),
     ], check=True)

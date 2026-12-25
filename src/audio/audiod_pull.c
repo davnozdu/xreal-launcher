@@ -32,6 +32,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "xreal_phone_audio.h"
+
 #define SOCK_PATH "/tmp/xreal-audiod.sock"
 #define MIX_SOCK_PATH "/tmp/xreal-audiod-mix.sock"
 #define PULL_PATH "/tmp/xreal-audiod.pull.sock"
@@ -43,6 +45,7 @@
 #define BPS (RATE * FRAME)          /* 384000 bytes per second */
 #define RING_BYTES (BPS * 2)        /* 2 s cache for the player stream */
 #define RING_HIGH (BPS * 120 / 1000)
+#define RING_HIGH_STEAM (BPS * 200 / 1000)   /* a 60 ms pull, the reserve and a late burst */
 #define MIX_RING_HIGH (BPS * 3 / 2) /* each mix channel may run 1.5 s ahead */
 #define MAX_REQ 65536
 #define DECLARED 0x7FFF0000u
@@ -52,16 +55,19 @@
 #define LINGER_MIX_US 1500000      /* after UI sounds / TTS only */
 #define REARM_US 3000000           /* a started stream that is not pulled is asked again */
 /* Lip-sync budget. Everything the producer has written but the reader has not pulled sits in
- * front of the DAC, so it IS the audio delay: the ring (<= RING_HIGH) plus whatever the
- * producer's socket buffers. A socket left at the default keeps ~0.6 s of audio on this box
- * (net.core.rmem_default = 229376), and one hiccup pushes it there for good - the picture then
- * runs ahead of the sound until a pause reconnects the producer. So cap the socket. */
-#define SOCK_KEEP (BPS * 120 / 1000)  /* audio allowed to wait in the producer socket */
+ * front of the DAC, so it IS the audio delay: the ring (<= RING_HIGH, 120 ms = two 60 ms
+ * hardware pulls) plus whatever the producer's socket buffers. Trim only with hysteresis
+ * (pending > SOCK_HIGH -> trim down to SOCK_KEEP, frame-aligned): trimming at the exact cap
+ * chops 1 ms out of the normal 20 ms / 60 ms write-vs-pull sawtooth several times a second,
+ * producing audible clicks. */
+#define SOCK_KEEP (BPS * 20 / 1000)   /* target socket queue after a trim (multiple of FRAME) */
+#define SOCK_HIGH (BPS * 100 / 1000)  /* only trim if socket queue exceeds this (hysteresis) */
 
 struct sockaddr_un_ { unsigned short family; char path[108]; };
 
 static uint8_t ring[RING_BYTES];
 static size_t ring_r, ring_n;
+static int lead_on;                 /* the producer is Steam Link */
 
 struct mix_chan {
     int fd;
@@ -136,12 +142,15 @@ static size_t ring_drop(size_t n) {
 }
 
 static int ring_fill(int fd) {
-    size_t space = ring_n < RING_HIGH ? RING_HIGH - ring_n : 0;
+    size_t high = lead_on ? RING_HIGH_STEAM : RING_HIGH;
+    size_t space = ring_n < high ? high - ring_n : 0;
     if (!space) { errno = EAGAIN; return -1; }   /* full is not the end of the stream */
     size_t w = (ring_r + ring_n) % RING_BYTES;
     size_t chunk = RING_BYTES - w;
     if (chunk > space) chunk = space;
-    ssize_t n = read(fd, ring + w, chunk);
+    /* Never wait for the producer: the shim gives up after 20 ms, plays silence, and that hole
+     * becomes new debt, whose settling waited here again: half a minute of broken sound. */
+    ssize_t n = recv(fd, ring + w, chunk, MSG_DONTWAIT);
     if (n > 0) { ring_n += (size_t)n; in_flight += (size_t)n; }
     return (int)n;
 }
@@ -155,7 +164,8 @@ static int ring_fill(int fd) {
 static void trim_socket(int fd) {
     int pending = 0;
     if (fd < 0 || ioctl(fd, FIONREAD, &pending) != 0) return;
-    int over = pending - (int)SOCK_KEEP;
+    if (pending <= (int)SOCK_HIGH) return;
+    int over = (pending - (int)SOCK_KEEP) & ~(int)(FRAME - 1);
     if (over <= 0) return;
     static uint8_t junk[16384];
     long dropped = 0;
@@ -293,6 +303,154 @@ static int send_main(const char *src, const char *sock_path) {
  * to be skipped from the producer's stream (single-threaded, like the rest of the daemon). */
 static size_t skip_bytes;
 
+/* Steam Link: the reserve in front of the DAC is pure delay behind the picture, but Wi-Fi holds
+ * packets back for 50 ms and more, and a reserve shorter than that is broken sound. So it follows
+ * the link: a hole raises the floor by its length (late sound then stays as reserve instead of
+ * being dropped as debt), and what 15 s of pulls never touched is taken off again, 5 ms at a
+ * time with a crossfade. Films are left alone: the player compensates the fixed delay. */
+#define LEAD_MIN (BPS * 15 / 1000)
+#define LEAD_MAX (BPS * 100 / 1000)
+#define LEAD_CUT (BPS * 5 / 1000)
+#define LEAD_PULLS 250                /* 15 s of 60 ms pulls */
+static int lead_pulls;
+static size_t lead_floor = LEAD_MIN, lead_base = LEAD_MIN, lead_least, lead_excess;
+
+/* What the Steam client says about the link (/tmp/xreal-steam-link: usb or wifi). Starting Wi-Fi
+ * from the cable's 15 ms meant holes at the start of every session until the floor was learned. */
+#define LEAD_WIFI_START (BPS * 80 / 1000)
+#define LEAD_WIFI_MIN (BPS * 70 / 1000)
+static void lead_link(int cable) {
+    size_t base = cable ? LEAD_MIN : LEAD_WIFI_MIN;
+    if (base != lead_base) lead_floor = base;              /* another link: forget what was learned */
+    lead_base = base;
+    if (!cable && lead_floor < LEAD_WIFI_START) lead_floor = LEAD_WIFI_START;
+}
+
+static int link_is_cable(void) {
+    char kind[8] = "";
+    int f = open("/tmp/xreal-steam-link", O_RDONLY | O_CLOEXEC);
+    if (f < 0) return 0;
+    ssize_t n = read(f, kind, sizeof(kind) - 1);
+    close(f);
+    return n >= 3 && !strncmp(kind, "usb", 3);
+}
+
+/* the first pull takes 60 ms at once: the reserve has to be there on top of it */
+static size_t prefill(void) { return PREFILL_BYTES + (lead_on ? lead_floor : 0); }
+
+/* a new producer; the floor learned on this link stays */
+static void lead_reset(int on) {
+    lead_on = on;
+    lead_pulls = 0;
+    lead_least = RING_BYTES;
+    lead_excess = 0;
+}
+
+static int32_t *ring_at(size_t offset) { return (int32_t *)(ring + (ring_r + offset) % RING_BYTES); }
+
+/* before a pull is served: shorten the ring by one crossfaded slice */
+static void lead_cut(size_t count) {
+    if (!lead_on || lead_excess < LEAD_CUT || ring_n < count + lead_floor + 2 * LEAD_CUT) return;
+    int frames = LEAD_CUT / FRAME;
+    for (int i = 0; i < frames; i++) {
+        int32_t *a = ring_at((size_t)i * FRAME), *b = ring_at(LEAD_CUT + (size_t)i * FRAME);
+        for (int c = 0; c < 2; c++)
+            b[c] = (int32_t)(((int64_t)a[c] * (frames - i) + (int64_t)b[c] * i) / frames);
+    }
+    ring_drop(LEAD_CUT);
+    lead_excess -= LEAD_CUT;
+}
+
+/* after a pull: hole = bytes that had to be filled with silence */
+static void lead_watch(size_t hole) {
+    if (!lead_on) return;
+    if (hole) {
+        lead_floor += hole + LEAD_CUT;
+        if (lead_floor > LEAD_MAX) lead_floor = LEAD_MAX;
+        lead_reset(1);
+        say("steam hole ms / reserve ms", (long)(hole * 1000 / BPS), (long)(lead_floor * 1000 / BPS));
+        return;
+    }
+    if (ring_n < lead_least) lead_least = ring_n;
+    if (++lead_pulls < LEAD_PULLS) return;
+    lead_excess = 0;
+    if (lead_least >= LEAD_MIN + LEAD_CUT) {
+        if (lead_floor >= lead_base + LEAD_CUT) lead_floor -= LEAD_CUT;
+        lead_excess = lead_least - LEAD_MIN;
+        say("steam unused ms / reserve ms", (long)(lead_least * 1000 / BPS), (long)(lead_floor * 1000 / BPS));
+    }
+    lead_pulls = 0;
+    lead_least = RING_BYTES;
+}
+
+static int peer_is(int fd, const char *want) {
+#ifdef SO_PEERCRED
+    struct { int pid, uid, gid; } peer = {0};
+    socklen_t size = sizeof(peer);
+    char path[48], name[32] = "";
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) != 0) return 0;
+    snprintf(path, sizeof(path), "/proc/%d/comm", peer.pid);
+    int f = open(path, O_RDONLY | O_CLOEXEC);
+    if (f < 0) return 0;
+    ssize_t n = read(f, name, sizeof(name) - 1);
+    close(f);
+    return n > 0 && !strncmp(name, want, strlen(want));
+#else
+    (void)fd; (void)want;
+    return 0;
+#endif
+}
+static int is_steam(int fd) { return peer_is(fd, "xreal-steamlink"); }
+
+/* Sound over the phone for producers that know nothing about it (Steam Link, Boosteroid): their
+ * PCM goes on as it comes. MiniPlay talks to the phone itself, with a time for every sample;
+ * when it connects here it has already decided for the glasses. Mix channels stay here. */
+static struct xr_phone phone;
+static int phone_fd = -1, phone_ok;   /* phone_ok: this producer may go to the phone */
+static uint8_t phone_buf[BPS / 50];
+static size_t phone_have;
+
+static void phone_close(void) {
+    if (phone_fd >= 0) close(phone_fd);
+    phone_fd = -1;
+    phone_have = 0;
+}
+
+/* returns 1 while the producer belongs to the phone, connected or still dialling */
+static int phone_route(int client) {
+    int wanted = client >= 0 && phone_ok && xr_phone_wanted();
+    if (!wanted) {
+        phone_close();
+        xr_phone_cancel(&phone);
+        return 0;
+    }
+    if (phone_fd >= 0 && xr_phone_command(phone_fd) < 0) { phone_close(); xr_phone_lost(&phone); }
+    if (phone_fd >= 0) return 1;
+    int fd = xr_phone_poll(&phone);
+    if (fd >= 0) { phone_fd = fd; phone_have = 0; }
+    return fd != -1;
+}
+
+/* producer -> phone; 0 = the producer is gone */
+static int phone_forward(int client) {
+    for (;;) {
+        ssize_t n = recv(client, phone_buf + phone_have, sizeof(phone_buf) - phone_have, MSG_DONTWAIT);
+        if (n == 0) return 0;
+        if (n < 0) return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+        phone_have += (size_t)n;
+        size_t whole = phone_have / FRAME * FRAME;
+        /* nobody listens yet: old sound is worth nothing */
+        if (phone_fd >= 0 && whole &&
+            xr_phone_pcm(phone_fd, (const int32_t *)(const void *)phone_buf, (int)(whole / FRAME), XR_PHONE_ASAP) != 0) {
+            phone_close();
+            xr_phone_lost(&phone);
+            return 1;
+        }
+        memmove(phone_buf, phone_buf + whole, phone_have - whole);
+        phone_have -= whole;
+    }
+}
+
 /* One complete hardware request, with silence for missing frames. */
 static int serve_pull(int fd, size_t count, int real, int client, int *started, long long *underrun) {
     static uint8_t out[MAX_REQ];
@@ -300,14 +458,26 @@ static int serve_pull(int fd, size_t count, int real, int client, int *started, 
     int producer = client >= 0;
     { static int64_t last; if (now_us() - last > 2000000) { last = now_us(); say("serve req bytes", (long)count, 0); } }
 
-    /* settle the debt first: whatever arrives now is newer than the silence just served */
-    while (real && skip_bytes) {
-        skip_bytes -= ring_drop(skip_bytes);
-        if (!skip_bytes) break;
-        if (producer && ring_fill(client) > 0) continue;
-        break;                       /* producer still late: keep the rest pending */
+    /* Settle the debt first: whatever arrives now is newer than the silence just served.
+     * Only from what this request does not need. Dropping needed PCM made the next hole, which
+     * became new debt, and after one lost packet the sound stayed broken for minutes. A debt
+     * nobody can pay (the packets were lost, not late) lapses after about half a second. */
+    if (real && skip_bytes) {
+        static int unpaid;
+        while (producer && ring_fill(client) > 0) {}
+        size_t need = count + (lead_on ? lead_floor : 0);
+        size_t spare = ring_n > need ? ring_n - need : 0;
+        size_t paid = ring_drop(spare < skip_bytes ? spare : skip_bytes);
+        skip_bytes -= paid;
+        unpaid = paid || !skip_bytes ? 0 : unpaid + 1;
+        if (unpaid > 8) { skip_bytes = 0; unpaid = 0; }
     }
 
+    long long holes = *underrun;
+    if (real && producer && *started) {
+        while (ring_fill(client) > 0) {}
+        lead_cut(count);
+    }
     size_t left = count;
     while (left) {
         size_t n = left < sizeof(out) ? left : sizeof(out);
@@ -319,7 +489,7 @@ static int serve_pull(int fd, size_t count, int real, int client, int *started, 
             left -= n;
             continue;
         }
-        if (*started || ring_n >= PREFILL_BYTES || (!producer && ring_n)) {
+        if (*started || ring_n >= prefill() || (!producer && ring_n)) {
             *started = 1;
             got = ring_take(out, n);
         }
@@ -341,6 +511,7 @@ static int serve_pull(int fd, size_t count, int real, int client, int *started, 
         last_pull = now_us();
         left -= n;
     }
+    if (real && producer && *started) lead_watch((size_t)(*underrun - holes));
     return 0;
 }
 
@@ -388,6 +559,14 @@ int main(int argc, char **argv) {
     int64_t underrun_report = now_us() + 5000000;
 
     for (;;) {
+        static int relayed;
+        int relay = phone_route(client);
+        if (relay != relayed) {          /* another output: nothing of the old one is worth keeping */
+            relayed = relay;
+            ring_clear();
+            skip_bytes = 0;
+            started = 0;
+        }
         struct pollfd p[3 + 1 + MAX_MIX + MAX_PULL];
         int nfds = 0;
         int i_push, i_mix, i_pull, i_cli = -1;
@@ -395,7 +574,7 @@ int main(int argc, char **argv) {
         p[nfds] = (struct pollfd){.fd = ls_push, .events = POLLIN}; i_push = nfds++;
         p[nfds] = (struct pollfd){.fd = ls_mix, .events = POLLIN};  i_mix = nfds++;
         p[nfds] = (struct pollfd){.fd = ls_pull, .events = POLLIN}; i_pull = nfds++;
-        if (client >= 0 && ring_n < RING_HIGH) {
+        if (client >= 0 && (relay || ring_n < (size_t)(lead_on ? RING_HIGH_STEAM : RING_HIGH))) {
             p[nfds] = (struct pollfd){.fd = client, .events = POLLIN};
             i_cli = nfds++;
         }
@@ -416,7 +595,8 @@ int main(int argc, char **argv) {
         }
         /* idle: block until somebody needs audio (0 wakeups/s); with a producer attached
          * wake up once a second to keep audio_service reading */
-        poll(p, (nfds_t)nfds, streaming ? 500 : client >= 0 ? 1000 : -1);
+        int dialling = __atomic_load_n(&phone.state, __ATOMIC_ACQUIRE) != 0;   /* its answer has no fd here */
+        poll(p, (nfds_t)nfds, dialling ? 20 : streaming ? 500 : client >= 0 ? 1000 : -1);
 
         if (p[i_push].revents & POLLIN) {
             int c = accept4(ls_push, NULL, NULL, SOCK_CLOEXEC);
@@ -427,6 +607,11 @@ int main(int argc, char **argv) {
                 ring_clear();                 /* new producer (or a seek) starts fresh */
                 skip_bytes = 0;
                 started = 0;                  /* and rebuilds the 60 ms lead first */
+                phone_have = 0;
+                phone_ok = !peer_is(c, "xreal_miniplay");
+                relay = relayed = phone_route(c);
+                lead_reset(is_steam(c));
+                if (lead_on) { lead_link(link_is_cable()); say("steam link cable / reserve ms", lead_base == LEAD_MIN, (long)(lead_floor * 1000 / BPS)); }
                 say("producer connected", c, 0);
             }
         }
@@ -464,7 +649,7 @@ int main(int argc, char **argv) {
             }
         }
         if (i_cli >= 0 && (p[i_cli].revents & (POLLIN | POLLHUP | POLLERR))) {
-            int n = ring_fill(client);
+            int n = relay ? phone_forward(client) : ring_fill(client);
             int pulled = 0;
             for (int i = 0; i < MAX_PULL; i++) if (pulls[i] >= 0) pulled = 1;
             /* not pulled yet (stream starting): do not build a backlog; a shim that only
@@ -508,22 +693,23 @@ int main(int argc, char **argv) {
             req_have[i] = 0;
             size_t want = (size_t)req[i];
             if (want > MAX_REQ * 4) want = MAX_REQ * 4;
-            if (serve_pull(pulls[i], want, i == newest, client, &started, &underrun_bytes) != 0) {
+            if (serve_pull(pulls[i], want, i == newest, relay ? -1 : client, &started, &underrun_bytes) != 0) {
                 close(pulls[i]);
                 pulls[i] = -1;
                 say("pull write failed", i, errno);
             }
         }
         int64_t now = now_us();
-        if (client >= 0) {
+        if (client >= 0 && !relay) {
             static int64_t trim_at;
             if (now >= trim_at) { trim_at = now + 250000; trim_socket(client); }
         }
         int mixing = 0;
         for (int i = 0; i < MAX_MIX; i++) if (mix_chans[i].fd >= 0 || mix_chans[i].n) mixing = 1;
-        if (client >= 0 || ring_n) last_player = now;
+        int here = client >= 0 && !relay;   /* a producer for the glasses */
+        if (here || ring_n) last_player = now;
         if (mixing) last_mix = now;
-        int need = client >= 0 || ring_n || mixing;
+        int need = here || ring_n || mixing;
         if (need && !streaming) {
             for (int i = 0; i < MAX_PULL; i++)      /* a stale stream: end it */
                 if (pulls[i] >= 0) { close(pulls[i]); pulls[i] = -1; req_have[i] = 0; }
@@ -534,7 +720,7 @@ int main(int argc, char **argv) {
                 streaming = 1;
                 fed = 0;
                 stream_since = last_pull = now;
-                say("stream started", client >= 0, mixing);
+                say("stream started", here, mixing);
             }
         } else if (streaming && !need &&
                    now - last_player > LINGER_PLAYER_US && now - last_mix > LINGER_MIX_US) {
