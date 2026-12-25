@@ -146,6 +146,7 @@ static volatile float g_dbg[7];
  * arrive in batches that share one arrival time. */
 static volatile uint32_t g_tap_seq = 0, g_tap_count = 0, g_tap_side = 0;
 static volatile float    g_tap_peak = 0.0f, g_tap_hx = 0.0f;
+static volatile uint32_t g_hit_seq = 0, g_hit_side = 0;
 
 static void tap_publish(int count, float peak_max, float hx_sum) {
     g_tap_count = (uint32_t)count;
@@ -214,6 +215,9 @@ static void tap_feed(float ax, float ay, float az, uint64_t mono_ns) {
             last_end_ns = mono_ns;
             /* Reject long handling bumps (>55 ms) and non-horizontal shocks */
             if (dur <= 55000000ull && fabsf(shock_first_hx) >= 0.50f * shock_peak) {
+                g_hit_side = (shock_first_hx < 0.0f) ? (uint32_t)'R' : (uint32_t)'L';
+                __sync_synchronize();
+                g_hit_seq++;
                 if (count == 0 || (mono_ns - last_tap_ns) <= 550000000ull) {
                     count++;
                     if (shock_peak > peak_max) peak_max = shock_peak;
@@ -296,6 +300,7 @@ static void copy_taps(struct xreal_pose_shm *sh) {
         sh->tap_count = tc; sh->tap_side = tsd;
         sh->tap_peak = tp; sh->tap_hx = th; sh->tap_seq = ts2;
     }
+    sh->hit_side = g_hit_side; sh->hit_seq = g_hit_seq;
 }
 /* Once per delivered batch, on the IMU thread: the newest pose, `pred` ahead. */
 static void lite_publish(void) {
@@ -377,6 +382,7 @@ int main(int argc, char **argv) {
         struct xreal_pose_shm *sh = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (sh == MAP_FAILED) { perror("mmap"); return 4; }
         g_tap_seq += sh->tap_seq;   /* readers keep their last seq across phost restarts */
+        g_hit_seq += sh->hit_seq;
         uint64_t t0 = now_ns();
         while (secs <= 0 || now_ns() - t0 < (uint64_t)secs * 1000000000ull) {
             usleep(20000);   /* 50 Hz: a gesture is published >= 520 ms after its last tap */
@@ -392,6 +398,7 @@ int main(int argc, char **argv) {
                 sh->tap_count = tc; sh->tap_side = tsd;
                 sh->tap_peak = tp; sh->tap_hx = th; sh->tap_seq = ts2;
             }
+            sh->hit_side = g_hit_side; sh->hit_seq = g_hit_seq;
             __sync_synchronize(); sh->seq++;
         }
         _exit(0);
@@ -417,6 +424,7 @@ int main(int argc, char **argv) {
         struct xreal_pose_shm *sh = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (sh == MAP_FAILED) { perror("mmap"); return 4; }
         g_tap_seq += sh->tap_seq;   /* readers keep their last seq across phost restarts */
+        g_hit_seq += sh->hit_seq;
         if (sh->seq & 1) sh->seq++; /* the previous phost was killed inside a write */
         g_lite_pred_s = getenv("PRED_MS") ? atof(getenv("PRED_MS")) * 1e-3 : 0;
         g_lite_shm = sh;
@@ -472,6 +480,7 @@ int main(int argc, char **argv) {
             struct xreal_pose_shm *sh = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
             if (sh == MAP_FAILED) { perror("mmap"); return 4; }
             g_tap_seq += sh->tap_seq;   /* readers keep their last seq across phost restarts */
+            g_hit_seq += sh->hit_seq;
             int64_t pred = (int64_t)(getenv("PRED_MS") ? atof(getenv("PRED_MS")) * 1e6 : 0);
             printf("pose daemon: shm ok, prediction %lld ns\n", (long long)pred);
             while (secs <= 0 || now_ns() - t0 < (uint64_t)secs * 1000000000ull) {
@@ -498,6 +507,7 @@ int main(int argc, char **argv) {
                         sh->tap_count = tc; sh->tap_side = tsd;
                         sh->tap_peak = tp; sh->tap_hx = th; sh->tap_seq = ts2; /* inside sh->seq odd window */
                     }
+                    sh->hit_side = g_hit_side; sh->hit_seq = g_hit_seq;
                 }
                 __sync_synchronize(); sh->seq++;
             }

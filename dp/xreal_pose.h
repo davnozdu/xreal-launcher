@@ -15,4 +15,8 @@ struct xreal_pose_shm {
     volatile uint32_t tap_side;  /* 'R' (right temple) or 'L' (left temple) */
     volatile float    tap_peak;  /* peak high-pass accel (m/s^2) */
     volatile float    tap_hx;    /* signed leading-edge hp_x (m/s^2) */
+    /* Every single accepted tap at once (KOReader turns pages with it); the series above
+     * is known only 520 ms after its last tap. 0 = no tap yet, or an older phost. */
+    volatile uint32_t hit_seq;
+    volatile uint32_t hit_side;  /* 'R' or 'L' */
 };
