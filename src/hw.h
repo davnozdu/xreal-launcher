@@ -51,6 +51,8 @@ int hw_poll_temple_tap(int *out_count, char *out_side);
 
 /* Builtin @settings page drawn by the launcher itself. */
 void settings_screen(struct osd *d, int kfd, int menu_key);
+/* the Debug Logs switch: write a log only when it is on */
+int hw_logs_on(void);
 /* start or stop the USB Tunnel (xbulk) to match the usb_tunnel setting; never blocks */
 void hw_tunnel_apply(void);
 /* "Internet via Tunnel": apps get libxtun.so preloaded (falls back to the network by itself) */

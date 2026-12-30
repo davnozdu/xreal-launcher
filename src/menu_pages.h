@@ -7,7 +7,7 @@
 #include <string.h>
 #include "menu_ui.h"
 
-enum { ITEM_BACK = -2, ITEM_EXIT = -1, ITEM_COUNT = 32 };
+enum { ITEM_BACK = -2, ITEM_EXIT = -1, ITEM_COUNT = 33 };
 
 struct menu_section {
     const char *name;
@@ -21,7 +21,7 @@ static const struct menu_section k_pages[] = {
     {"Screen", 5, 2, 9, {5, 30, 7, 6, 25, 29, 17, 28, 27}},
     {"3D", 15, 0, 5, {15, 16, 19, 20, 21}},
     {"Sound", 2, 0, 3, {2, 31, 18}},
-    {"System", 23, 0, 6, {23, 14, 12, 13, 4, 3}},
+    {"System", 23, 0, 7, {23, 14, 12, 13, 4, 3, 32}},
 };
 enum { PAGE_COUNT = sizeof k_pages / sizeof k_pages[0] };
 
