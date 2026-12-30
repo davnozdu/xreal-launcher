@@ -3,7 +3,7 @@
 set -e
 cd "$(dirname "$0")/.."
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-export USR=$T/usrdata OPT=$T/usrdata/opt TMP_DIR=$T/tmp CORE=$T/core
+export USR=$T/usrdata OPT=$T/usrdata/opt TMP_DIR=$T/tmp CORE=$T/core PILOT_OFF=$T/down
 mkdir -p $OPT/var/log $USR/iptv $USR/xtorr $TMP_DIR
 mkdir -p $USR/log/log_07; echo vendor > $USR/log/log_07/tcpm.log; ln -s $USR/log/log_07 $USR/log/current_log_dir
 echo old > $USR/iptv/iptv.log; echo vendor > $CORE; echo early > $TMP_DIR/boot.log
@@ -11,6 +11,10 @@ S=device/opt/bin/debug-logs.sh
 fail() { echo "FAIL: $*"; exit 1; }
 write_all() { for f in $USR/iptv/iptv.log $USR/xtorr/portal-worker.log $OPT/var/htd.log $OPT/var/log/dpgdc.log $TMP_DIR/posed.log $TMP_DIR/xreal-plex/player.log; do echo line >> $f; done; }
 bytes() { find "$1" -type f ! -path '*.old*' ! -name debug-logs -exec cat {} + | wc -c | tr -d ' '; }
+
+sh $S early                                              # Pilot runs: its folder is left alone
+[ ! -L $USR/log ] && [ -f $USR/log/log_07/tcpm.log ] || fail "took the log folder from a running Pilot"
+: > $PILOT_OFF
 
 sh $S apply; write_all                                   # off is the default
 [ "$(sh $S status)" = off ] || fail "not off by default"
@@ -45,4 +49,6 @@ sh $S on; write_all
 
 sh $S off; write_all
 [ "$(bytes $USR)" = 0 ] && [ "$(bytes $TMP_DIR)" = 0 ] || fail "something was written after switching off"
+rm $PILOT_OFF; sh $S early                               # Pilot is switched on again
+[ ! -L $USR/log ] && [ -d $USR/log/current_log_dir ] || fail "Pilot did not get its folder back"
 echo "debug logs: ok"

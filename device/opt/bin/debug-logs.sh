@@ -13,6 +13,7 @@ OPT=${OPT:-/usrdata/opt}
 USR=${USR:-/usrdata}
 TMP=${TMP_DIR:-/tmp}
 CORE=${CORE:-/proc/sys/kernel/core_pattern}
+PILOT_OFF=${PILOT_OFF:-/etc/services/pilot/down}
 FLAG=$OPT/var/debug-logs
 
 # <where a program writes> <name in /tmp>: logs that used to go to the internal storage
@@ -55,7 +56,14 @@ early() {
     # The vendor copies the log of the USB controller (~30 KB) and the traces of a crash to
     # /usrdata/log at every boot. That is a link to a small folder in RAM: log_createpath.sh runs
     # before this script, does not find the folder and writes nothing; it is made here.
+    # Only where Pilot does not run: it keeps a log of its own there and was never tried with 2 MB.
     V=$TMP/vendor-log
+    if [ ! -e "$PILOT_OFF" ]; then
+        if [ -L "$USR/log" ]; then                          # Pilot was switched on again
+            rm -f "$USR/log"; mkdir -p "$USR/log/log_00"; ln -s "$USR/log/log_00" "$USR/log/current_log_dir"
+        fi
+        return
+    fi
     if [ ! -L "$USR/log" ]; then
         if [ -d "$USR/log" ]; then
             mkdir -p "$USR/log.old" && mv "$USR/log" "$USR/log.old/$(date +%s)" || return
