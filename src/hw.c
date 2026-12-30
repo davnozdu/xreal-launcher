@@ -32,7 +32,7 @@
 #define CAP_GET_STATE 0x80014901UL  /* 1 = near/worn, 2 = far/removed */
 #define CAP_GET_CH0   0x80044903UL  /* counts in the low half, long-term average in the high half */
 #define CAP_GET_CH1   0x8004490bUL
-#define WEAR_LOG      "/usrdata/opt/var/wear.log"
+#define WEAR_LOG      "/tmp/wear.log"   /* RAM; only while /tmp/debug-wear exists */
 
 #define CPU_MAX_PATH  "/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq"
 #define LAUNCHER_CONF "/usrdata/xreal_launcher.conf"
@@ -204,7 +204,12 @@ int hw_set_ec(int duty) {
 static int g_lens_ec_written = -1;
 static int g_app_mode = 0;          /* 1 while an app owns the panel (screen/CPU are its job) */
 
+/* Settings -> System -> Debug Logs; off = nobody writes a log (device/opt/bin/debug-logs.sh) */
+#define DEBUG_LOGS_FLAG "/usrdata/opt/var/debug-logs"
+int hw_logs_on(void) { return access(DEBUG_LOGS_FLAG, F_OK) == 0; }
+
 static void lens_log(const char *fmt, int a, int b) {
+    if (!hw_logs_on()) return;
     FILE *f = fopen("/tmp/lens.log", "a");
     if (!f) return;
     struct timespec ts;
@@ -466,7 +471,7 @@ static void als_handle_line(const char *buf) {
             lens_apply(1);
         }
         g_als_have_sample = 1;
-        FILE *lf = fopen("/tmp/als.log", "w");
+        FILE *lf = hw_logs_on() ? fopen("/tmp/als.log", "w") : NULL;
         if (lf) {
             fprintf(lf, "Y=%.1f exp=%.2fms gain=%.2fx lux=%.3f target=%d cur=%d ec=%d/%d worn=%d next=%ds\n",
                     ym, exp_ms, gain_x, lux, target, g_hw.brightness,
@@ -779,7 +784,7 @@ int hw_poll_temple_tap(int *out_count, char *out_side) {
     if (tseq == last_seq) return 0;
     last_seq = tseq;
 
-    FILE *lf = fopen("/tmp/tap.log", "a");
+    FILE *lf = hw_logs_on() ? fopen("/tmp/tap.log", "a") : NULL;
     if (lf) {
         fprintf(lf, "seq=%u side=%c count=%u peak=%.1f hx=%.1f worn=%d\n",
                 tseq, (side == 'R' || side == 'L') ? (char)side : '?',
@@ -1158,20 +1163,27 @@ static void row_toggle(int row) {
             int fd = open(PHONE_SOUND_FLAG, O_CREAT | O_WRONLY, 0644);
             if (fd >= 0) close(fd);
         }
+    } else if (row == 32) {     /* programs that keep their log open follow after a restart */
+        if (hw_logs_on()) unlink(DEBUG_LOGS_FLAG);
+        else {
+            int fd = open(DEBUG_LOGS_FLAG, O_CREAT | O_WRONLY, 0644);
+            if (fd >= 0) close(fd);
+        }
+        run_detached("/usrdata/opt/bin/debug-logs.sh", "apply");
     }
 }
 
 #include "menu_pages.h"
 
 static const char *item_label(int id) {
-    static const char *const k[32] = {
+    static const char *const k[ITEM_COUNT] = {
         "Brightness", "Lens Dimming", "Volume", "Pilot Autostart", "DP at Boot", "3DoF Mode",
         "Follow Smooth", "Screen Distance", "Display Profile", "HDR Boost", "Auto Brightness", "Color Tone",
         "USB Tunnel", "Internet via Tunnel", "+/- Keys", "3D Mode", "3D Depth", "DP Refresh",
         "Spatial Audio", "2D to 3D", "2D to 3D Model", "2D to 3D Tuning", "DP Sharpness", "CPU Temp / Limit",
         "Pixel Shift", "Head Position", "Night Filter", "Mini Screen", "Wide Screen", "Lying Mode", "Auto Center",
-        "Player Sound to"};
-    return id >= 0 && id < 32 ? k[id] : "?";
+        "Player Sound to", "Debug Logs"};
+    return id >= 0 && id < ITEM_COUNT ? k[id] : "?";
 }
 
 static int item_value(int id, char *o, size_t n) {
@@ -1210,6 +1222,7 @@ static int item_value(int id, char *o, size_t n) {
     case 24: t = conf_get("pixel_shift", 0) != 0 ? "ON" : "OFF"; break;
     case 25: t = conf_get("dp_6dof", 0) != 0 ? "ON" : "OFF"; break;
     case 31: t = access(PHONE_SOUND_FLAG, F_OK) == 0 ? "PHONE" : "GLASSES"; break;
+    case 32: t = hw_logs_on() ? "ON" : "OFF"; break;
     case 26: t = k_night_names[night_get()]; break;
     case 27: t = k_mini_names[tmp_flag_get("/tmp/dp_mini", 2)]; break;
     case 28: t = k_wide_names[tmp_flag_get(WIDE_FLAG, 3)]; break;

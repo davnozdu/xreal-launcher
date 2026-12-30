@@ -75,8 +75,8 @@
 # own temperature watcher is gone in Pilot-free mode, so nothing looked at the heat.
 # therm_tick reads the SoC sensor and the two board NTCs every TH_SECS and
 #   - publishes "soc ntc1 ntc2 cap_khz limit" in /tmp/xreal-temp (the menus show it),
-#   - logs every sample to var/log/temp.tsv (RAM) and a 5-minute summary to
-#     var/temp-history.tsv, so clock and comfort can be compared (tools: tempstat.sh),
+#   - with Debug Logs on (var/debug-logs) logs every sample to var/log/temp.tsv (RAM), and with
+#     var/log-on-flash as well a 5-minute summary to var/temp-history.tsv, so clock and comfort can be compared (tools: tempstat.sh),
 #   - holds the SoC at cpu_temp_limit from /usrdata/xreal_launcher.conf (deg C, 0 = off,
 #     default TH_DEF): at the limit the clock ceiling goes one step down every TH_HOLD s,
 #     TH_BACK degrees below it one step up. The floor is 1008 MHz (films, 2D->3D stay
@@ -216,6 +216,7 @@ therm_tick() {
     read fq < $P/scaling_max_freq
     echo "$soc $n1 $n2 $TH_CAP $limit" > "$TH_OUT"
 
+    [ -e "$B/var/debug-logs" ] || return 0
     TH_LINES=$((TH_LINES + 1))
     if [ "$TH_LINES" -ge 8000 ]; then
         tail -n 4000 $B/var/log/temp.tsv > $B/var/log/temp.tsv.n && mv -f $B/var/log/temp.tsv.n $B/var/log/temp.tsv
@@ -225,9 +226,9 @@ therm_tick() {
     TH_N=$((TH_N + 1)); TH_SUM=$((TH_SUM + soc)); TH_LSUM=$((TH_LSUM + load)); TH_FSUM=$((TH_FSUM + fq / 1000))
     [ "$soc" -gt "$TH_MAX" ] && TH_MAX=$soc
     if [ "$TH_N" -ge 30 ]; then
-        h=$B/var/temp-history.tsv
+        h=$B/var/temp-history.tsv; [ -e "$B/var/log-on-flash" ] || h=/dev/null
         echo "$(date +%s)	$up	${mode:-boot}	$((TH_FSUM / TH_N))	$((TH_LSUM / TH_N))	$((TH_SUM / TH_N))	$TH_MAX	$n1	$n2	$((TH_CAP / 1000))" >> $h
-        [ "$(wc -l < $h)" -gt 3000 ] && tail -n 2000 $h > $h.n && mv -f $h.n $h
+        [ "$h" != /dev/null ] && [ "$(wc -l < $h)" -gt 3000 ] && tail -n 2000 $h > $h.n && mv -f $h.n $h
         TH_N=0; TH_SUM=0; TH_MAX=0; TH_LSUM=0; TH_FSUM=0
     fi
     return 0

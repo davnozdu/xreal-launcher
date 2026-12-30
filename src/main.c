@@ -114,6 +114,7 @@ static int64_t now_ms(void) {
 }
 
 static void log_msg(const char *fmt, ...) {
+    if (!hw_logs_on()) return;
     int fd = open(LOG_PATH, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd < 0) return;
     char line[400];

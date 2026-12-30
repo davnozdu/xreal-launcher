@@ -33,4 +33,9 @@ set_range performance 100000 1584000; at 390 62; ck 1272000 1272000 "again"
 echo "cpu_temp_limit=0" > $T/conf; at 400 90; ck 1584000 0 "limit off gives the clock back"
 echo garbage > $T/soc; echo "500.0 1" > $T/proc/uptime; therm_tick; ck 1584000 0 "bad sensor ignored"
 set -- $(cat $T/out); [ "$2 $3" = "49 37" ] || [ "$2 $3" = "48 37" ] && echo "ok   NTC $2 $3" || { echo "FAIL ntc $*"; fail=1; }
+at 510 50; [ ! -e $T/b/var/log/temp.tsv ] && [ ! -e $T/b/var/temp-history.tsv ] && echo "ok   no log unless switched on" || { echo "FAIL log written"; fail=1; }
+: > $T/b/var/debug-logs; for i in $(seq 31); do at $((600 + i * 10)) 50; done
+[ -s $T/b/var/log/temp.tsv ] && [ ! -e $T/b/var/temp-history.tsv ] && echo "ok   the switch logs to RAM only" || { echo "FAIL switch"; fail=1; }
+: > $T/b/var/log-on-flash; for i in $(seq 31); do at $((1000 + i * 10)) 50; done
+[ -s $T/b/var/temp-history.tsv ] && echo "ok   history with log-on-flash" || { echo "FAIL history"; fail=1; }
 exit $fail

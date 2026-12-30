@@ -9,10 +9,12 @@ INITDIR=$OPT/init.d
 LOG=$OPT/var/log/boot.log
 
 # Logs live in RAM (flash wear): a small tmpfs over var/log, wiped at power-off.
-# To keep logs across reboots for debugging: touch /usrdata/opt/var/log-on-flash.
+# To keep logs across reboots (with Debug Logs on): touch /usrdata/opt/var/log-on-flash.
 if [ ! -e "$OPT/var/log-on-flash" ] && ! grep -q " $OPT/var/log " /proc/mounts; then
     mount -t tmpfs -o size=8m,mode=755 xreal-logs "$OPT/var/log" 2>/dev/null
 fi
+# No logs at all unless Settings -> System -> Debug Logs is on.
+[ -x "$OPT/bin/debug-logs.sh" ] && "$OPT/bin/debug-logs.sh" apply
 
 # Mount the 2 GB user partition (media_data, exFAT) in the background so it does not
 # delay S47-dp or S50-launcher startup.

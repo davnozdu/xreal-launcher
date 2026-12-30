@@ -5,6 +5,7 @@
 # files that were being appended to: net.log had grown to 110k "empty lines" and
 # boot.log to 2 MB. A log over MAX bytes, or with NULs in it, is rewritten without
 # the NULs and cut to its last KEEP lines.
+[ -x /usrdata/opt/bin/debug-logs.sh ] && /usrdata/opt/bin/debug-logs.sh early   # vendor's logs to RAM
 MAX=262144
 KEEP=1000
 has_nul() { [ -n "$(tr -dc '\000' < "$1" | head -c 1)" ]; }

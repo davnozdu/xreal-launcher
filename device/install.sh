@@ -54,7 +54,7 @@ for f in net.sh udhcpc.script net-event.sh timesync.sh; do
     cp -f "$HERE/opt/$f" "$B/$f" && chmod +x "$B/$f" || exit 1
 done
 # menu entries and the launcher call these from /usrdata/opt/bin
-for f in airmouse.sh sensors.sh sensors-follow.sh portal-sync.sh portal-browser.sh portal-demo.sh kb-ask.sh pilot-off.sh cloud-open.sh dp-edid.sh dp-fps.sh boot-guard.sh early-telnet.sh; do
+for f in airmouse.sh sensors.sh sensors-follow.sh portal-sync.sh portal-browser.sh portal-demo.sh kb-ask.sh pilot-off.sh cloud-open.sh dp-edid.sh dp-fps.sh boot-guard.sh early-telnet.sh debug-logs.sh; do
     cp -f "$HERE/opt/bin/$f" "$B/bin/$f" && chmod +x "$B/bin/$f" || exit 1
 done
 cp -f "$HERE/opt/lib/scan_apps.sh" "$B/lib/scan_apps.sh" && chmod +x "$B/lib/scan_apps.sh"

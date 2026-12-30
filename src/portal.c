@@ -68,7 +68,7 @@ struct thumb {
 /* Пишем в тот же лог, что и лаунчер: stdout у демона уходит в /dev/null. */
 static void plog(const char *fmt, ...) {
     va_list ap;
-    FILE *f = fopen("/usrdata/opt/var/log/launcher.log", "a");
+    FILE *f = access("/usrdata/opt/var/debug-logs", F_OK) == 0 ? fopen("/usrdata/opt/var/log/launcher.log", "a") : NULL;
     if (!f) return;
     fprintf(f, "[portal] ");
     va_start(ap, fmt);
