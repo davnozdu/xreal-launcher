@@ -5,11 +5,12 @@ cd "$(dirname "$0")/.."
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 export USR=$T/usrdata OPT=$T/usrdata/opt TMP_DIR=$T/tmp CORE=$T/core
 mkdir -p $OPT/var/log $USR/iptv $USR/xtorr $TMP_DIR
+mkdir -p $USR/log/log_07; echo vendor > $USR/log/log_07/tcpm.log; ln -s $USR/log/log_07 $USR/log/current_log_dir
 echo old > $USR/iptv/iptv.log; echo vendor > $CORE; echo early > $TMP_DIR/boot.log
 S=device/opt/bin/debug-logs.sh
 fail() { echo "FAIL: $*"; exit 1; }
 write_all() { for f in $USR/iptv/iptv.log $USR/xtorr/portal-worker.log $OPT/var/htd.log $OPT/var/log/dpgdc.log $TMP_DIR/posed.log $TMP_DIR/xreal-plex/player.log; do echo line >> $f; done; }
-bytes() { find "$1" -type f ! -name '*.old' ! -name debug-logs -exec cat {} + | wc -c | tr -d ' '; }
+bytes() { find "$1" -type f ! -path '*.old*' ! -name debug-logs -exec cat {} + | wc -c | tr -d ' '; }
 
 sh $S apply; write_all                                   # off is the default
 [ "$(sh $S status)" = off ] || fail "not off by default"
@@ -17,6 +18,20 @@ sh $S apply; write_all                                   # off is the default
 [ "$(cat $USR/iptv/iptv.log.old)" = old ] || fail "the old log is lost"
 [ "$(cat $CORE)" = /nonexistent/core ] || fail "core dumps still go to the storage"
 [ ! -e $USR/ilook ] || fail "made a folder for an app that is not installed"
+
+[ "$(cat $USR/log.old/*/log_07/tcpm.log)" = vendor ] || fail "the vendor's old logs are lost"
+rm -rf $USR/log.old
+
+# the next boot: RAM is empty; the vendor's log_createpath.sh runs first, then ours, then the copy
+rm -rf $TMP_DIR; mkdir $TMP_DIR
+( N=$USR/log/log_08; [ -d $N ] && rm -rf $N; mkdir -p $N; [ -L $USR/log/current_log_dir ] && rm $USR/log/current_log_dir
+  ln -s $N $USR/log/current_log_dir ) 2>/dev/null || true
+sh $S early
+[ -d $USR/log/current_log_dir ] || fail "no folder for the vendor's logs"
+echo usb > $USR/log/current_log_dir/tcpm.log
+[ "$(cat $TMP_DIR/vendor-log/log_00/tcpm.log)" = usb ] || fail "the vendor's log is not in RAM"
+sh $S apply; rm $TMP_DIR/vendor-log/log_00/tcpm.log
+[ "$(find $USR/log/ -name 'log_*' | wc -l | tr -d ' ')" = 1 ] || fail "folders pile up"
 
 before=$(find $USR -exec stat -f '%N %m %i' {} + 2>/dev/null || find $USR -exec stat -c '%n %Y %i' {} +)
 sleep 1; sh $S apply                                     # every boot: nothing to write any more

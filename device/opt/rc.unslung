@@ -16,10 +16,6 @@ fi
 # No logs at all unless Settings -> System -> Debug Logs is on.
 [ -x "$OPT/bin/debug-logs.sh" ] && "$OPT/bin/debug-logs.sh" apply
 
-# Reading a file or passing a byte through a pipe must not write its time to the flash.
-mount -o remount,noatime,lazytime /usrdata
-mount -o remount,noatime /
-
 # Mount the 2 GB user partition (media_data, exFAT) in the background so it does not
 # delay S47-dp or S50-launcher startup.
 if ! grep -q " /media_data " /proc/mounts; then
